@@ -240,7 +240,7 @@ def _best_mode(decision: Any, state: dict[str, Any], group: list[Any], compariso
 
 
 def _x_choice(group: list[Any], decision: Any, state: dict[str, Any]) -> tuple[str, str]:
-    from arenamcp.play_safety import affordable_x, numeric_option_source, x_body_dies_at
+    from arenamcp.play_safety import affordable_x, numeric_option_source, x_body_dies_at, x_choice_reason
 
     values = sorted(
         (_int((option.meta or {}).get("numericValue")), option.option_id)
@@ -251,12 +251,19 @@ def _x_choice(group: list[Any], decision: Any, state: dict[str, Any]) -> tuple[s
         return "", ""
     card = numeric_option_source(state, decision)
     maximum = affordable_x(state, card) if card else None
-    alive = [(value, oid) for value, oid in values if not (card and x_body_dies_at(card, value))] or values
+    safe = [(value, oid) for value, oid in values if not (card and x_choice_reason(state, card, value))]
+    if not safe:
+        if getattr(decision, "can_cancel", True):
+            return "", ""
+        safe = [(value, oid) for value, oid in values if not (card and x_body_dies_at(card, value))] or values
     if maximum is not None:
-        paid = [(value, oid) for value, oid in alive if value <= maximum]
+        paid = [(value, oid) for value, oid in safe if value <= maximum]
         if paid:
             return paid[-1][1], f"X={paid[-1][0]}, the largest our mana pays for"
-    return alive[0][1], f"X={alive[0][0]}, the smallest offered (our mana is not exactly known)"
+        if getattr(decision, "can_cancel", True):
+            return "", ""
+        return safe[0][1], f"X={safe[0][0]}, the smallest forced option (mana covers up to X={maximum})"
+    return safe[0][1], f"X={safe[0][0]}, the smallest offered (our mana is not exactly known)"
 
 
 def casting_fallback_choice(
@@ -313,6 +320,7 @@ def casting_fallback_choice(
         option_id, why = _x_choice(numeric, decision, state)
         if option_id and decision.selection_is_valid([option_id]):
             return [option_id], f"cast {name} with {why}"
+        return [], ""
     required = [group for group in groups if _kind(group) not in _OPTIONAL_KINDS]
     for group in [*required, *(group for group in groups if group not in required)]:
         minimum = casting_selection_bounds(group[0].meta or {})[0]

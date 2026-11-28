@@ -1367,12 +1367,13 @@ class RulesEngine:
         except (TypeError, ValueError):
             pass
         max_x = min(max(max_x, min_x), min_x + 20)
-        from arenamcp.play_safety import useful_tutor_x
+        from arenamcp.play_safety import useful_tutor_x, x_choice_reason
 
         return [
             f"X = {value}"
             for value in range(min_x, max_x + 1)
             if useful_tutor_x(game_state, card or {}, value)
+            and not (card and x_choice_reason(game_state, card, value))
         ] or ["No useful X values"]
 
     @staticmethod

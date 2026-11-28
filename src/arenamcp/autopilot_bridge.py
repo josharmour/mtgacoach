@@ -305,11 +305,14 @@ class _BridgeSubmitMixin:
         # MANUAL REQUIRED three times because 0 was read as "no value").
         if action.action_type == ActionType.NUMERIC_INPUT and action.numeric_value is not None:
             value = int(action.numeric_value)
-            from arenamcp.play_safety import pending_x_source, useful_tutor_x
+            from arenamcp.play_safety import pending_x_source, useful_tutor_x, x_choice_reason
 
-            if not useful_tutor_x(game_state, pending_x_source(game_state), value):
-                self._pause_for_manual("X value has no useful tutor target", game_state)
-                return ClickResult(False, 0, 0, f"X={value}", "No useful tutor target")
+            source = pending_x_source(game_state)
+            if not useful_tutor_x(game_state, source, value) or (
+                source and x_choice_reason(game_state, source, value)
+            ):
+                self._pause_for_manual("X value has no useful effect", game_state)
+                return ClickResult(False, 0, 0, f"X={value}", "No useful X effect")
             if bridge.submit_x(value) or bridge.submit_numeric(value):
                 self._log_execution_path(ExecutionPath.GRE_AWARE, f"numeric_input: X={value} via GRE bridge")
                 return ClickResult(True, 0, 0, f"X={value}", "GRE bridge")
@@ -2911,12 +2914,7 @@ class _BridgeSubmitMixin:
         btype = str(game_state.get("_bridge_request_type") or pending.get("request_type") or "")
         bclass = str(game_state.get("_bridge_request_class") or pending.get("request_class") or "")
         label = btype or bclass or dec_type or "interactive"
-        from arenamcp.play_safety import pending_x_source, useful_tutor_x
-        from arenamcp.rules_engine import RulesEngine
-
-        x_choices = RulesEngine._choose_x_options(game_state, game_state.get("decision_context") or {})
-        if x_choices == ["No useful X values"]:
-            return False
+        from arenamcp.play_safety import pending_x_source, useful_tutor_x, x_choice_reason
 
         def _ok(detail: str) -> bool:
             self._log_execution_path(ExecutionPath.GRE_AWARE, f"{label}: safe-default submission ({detail})")
@@ -3025,7 +3023,12 @@ class _BridgeSubmitMixin:
         # NumericInput: min (or first suggested) legal value.
         if dec_type == "numeric_input" or "Numeric" in btype or "Numeric" in bclass:
             value = self._safe_default_numeric(pending)
-            if not useful_tutor_x(game_state, pending_x_source(game_state), value):
+            source = pending_x_source(game_state)
+            if not useful_tutor_x(game_state, source, value) or (
+                source and x_choice_reason(game_state, source, value)
+            ):
+                if pending.get("can_cancel") and bridge.cancel_action():
+                    return _ok("cancelled: no useful X value")
                 return False
             if bridge.submit_numeric(value):
                 return _ok(f"numeric={value}")

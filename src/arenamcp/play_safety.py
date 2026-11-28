@@ -915,8 +915,10 @@ def exact_mana_total(state: dict) -> int | None:
 
 
 def affordable_x(state: dict, card: dict) -> int | None:
-    """The largest X our mana pays for ``card``, or None (no X, or mana not exactly known)."""
+    """The largest X our mana pays for ``card``, or None (no X, split cost, or mana not exactly known)."""
     cost = str(card.get("mana_cost") or "")
+    if "//" in cost:
+        return None
     x_count = cost.upper().count("{X}")
     if not x_count:
         return None
@@ -924,6 +926,239 @@ def affordable_x(state: dict, card: dict) -> int | None:
     if total is None:
         return None
     return max(0, (total - RulesEngine._parse_cmc(cost)) // x_count)
+
+
+def _creature_has_haste(card: dict) -> bool:
+    """Whether ``card`` currently has haste (printed, keyword list, or granted)."""
+    return has_combat_keyword(card, "haste") or any(
+        "haste" in str(grant).lower() for grant in (card.get("granted_abilities") or ())
+    )
+
+
+_EXTERNAL_TAP_GRANT_RE = re.compile(
+    r"(?:creatures you control|each creature you control|(?:enchanted|equipped) creature)\s+"
+    r"(?:have|has)\b[^.\n]*\{o?t\}",
+    re.IGNORECASE,
+)
+
+
+def _haste_grant_has_value(state: dict) -> bool:
+    """Whether granting haste until end of turn to creatures you control adds value now.
+
+    Conservative: returns True (do not block) if the board is missing, local seat
+    is unknown, or any summoning-sick untapped creature without haste has unreadable
+    oracle text or could attack / activate a ``{T}`` ability this turn.
+    """
+    if "battlefield" not in state:
+        return True
+    local = _local_seat(state)
+    if local is None:
+        return True
+    turn = state.get("turn") or {}
+    turn_number = turn.get("turn_number")
+    active = turn.get("active_player")
+    phase = str(turn.get("phase") or "").removeprefix("Phase_")
+    step = str(turn.get("step") or "").removeprefix("Step_")
+    pre_combat_attack_window = active in (None, local) and (
+        phase in ("", "Beginning", "Main1")
+        or (
+            phase == "Combat"
+            and step not in ("DeclareBlock", "CombatDamage", "FirstStrikeDamage", "EndCombat")
+        )
+    )
+    board = state.get("battlefield") or []
+    board_grants_tap = False
+    for perm in board:
+        if not isinstance(perm, dict) or perm.get("is_phased_out"):
+            continue
+        pseat = perm.get("controller_seat_id")
+        if pseat is None:
+            pseat = perm.get("owner_seat_id")
+        if pseat != local:
+            continue
+        raw_oracle = perm.get("oracle_text")
+        if raw_oracle is None:
+            board_grants_tap = True
+            break
+        if _EXTERNAL_TAP_GRANT_RE.search(_normalize_mana_symbols(str(raw_oracle))):
+            board_grants_tap = True
+            break
+
+    for card in board:
+        if not isinstance(card, dict) or card.get("is_phased_out"):
+            continue
+        seat = card.get("controller_seat_id")
+        if seat is None:
+            seat = card.get("owner_seat_id")
+        if seat != local:
+            continue
+        if not is_creature_now(card) or _creature_has_haste(card) or card.get("is_tapped"):
+            continue
+        sick_flag = card.get("summoning_sickness")
+        entered = card.get("turn_entered_battlefield")
+        possibly_sick = (
+            sick_flag is True
+            or (turn_number is not None and entered == turn_number)
+            or (sick_flag is None and (entered is None or turn_number is None))
+        )
+        if not possibly_sick:
+            continue
+        if card.get("oracle_text") is None:
+            return True
+        text = _plain_text(card)
+        has_tap_ability = (
+            board_grants_tap
+            or "{t}" in text
+            or any(
+                "{t}" in str(grant).lower() or "{ot}" in str(grant).lower()
+                for grant in (card.get("granted_abilities") or ())
+            )
+        )
+        can_attack = (
+            pre_combat_attack_window
+            and not has_combat_keyword(card, "defender")
+            and "can't attack" not in text
+        )
+        if can_attack or has_tap_ability:
+            return True
+    return False
+
+
+_CAST_PAYOFF_KEYWORDS = frozenset({"prowess", "storm", "flurry", "magecraft", "opus", "increment", "cascade"})
+_CAST_PAYOFF_KEYWORD_RE = re.compile(r"\b(?:prowess|storm|flurry|magecraft|opus|increment|cascade)\b")
+_OWN_CAST_CLAUSE_RE = re.compile(r"\bwhen(?:ever)? (?:you|a player) casts? (?:or cop(?:y|ies) )?([^.,;\n]+)")
+
+
+def _clean_oracle_for_x(text: str) -> str:
+    cleaned = re.sub(r"<[^>]*>", "", _normalize_mana_symbols(text)).lower()
+    while re.search(r"\([^()]*\)", cleaned):
+        cleaned = re.sub(r"\([^()]*\)", "", cleaned)
+    return cleaned
+
+
+def _has_spell_cast_payoff(state: dict, card: dict) -> bool:
+    """Whether casting ``card`` (even at X=0) triggers a visible spell-cast payoff."""
+    card_text = _clean_oracle_for_x(str(card.get("oracle_text") or ""))
+    if re.search(r"\bwhen(?:ever)? you cast\b|\b(?:storm|cascade|discover|rebound|paradigm)\b", card_text):
+        return True
+    types = (
+        f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+    )
+    is_instant = "instant" in types
+    is_sorcery = "sorcery" in types
+    local = _local_seat(state)
+    if local is None or "battlefield" not in state:
+        return True
+    from arenamcp.cast_triggers import has_cast_trigger
+
+    for perm in state.get("battlefield") or []:
+        if not isinstance(perm, dict) or perm.get("is_phased_out"):
+            continue
+        seat = perm.get("controller_seat_id")
+        if seat is None:
+            seat = perm.get("owner_seat_id")
+        if seat != local:
+            continue
+        if has_cast_trigger(perm):
+            return True
+        if any(str(kw).lower() in _CAST_PAYOFF_KEYWORDS for kw in (perm.get("keywords") or ())):
+            return True
+        raw_oracle = perm.get("oracle_text")
+        if raw_oracle is None:
+            return True
+        ptext = _clean_oracle_for_x(str(raw_oracle))
+        if _CAST_PAYOFF_KEYWORD_RE.search(ptext):
+            return True
+        for match in _OWN_CAST_CLAUSE_RE.finditer(ptext):
+            clause = match.group(1)
+            if re.search(r"\bcreature spell\b", clause) and "noncreature" not in clause:
+                continue
+            if re.search(r"\binstant spell\b", clause) and "sorcery" not in clause and not is_instant:
+                continue
+            if re.search(r"\bsorcery spell\b", clause) and "instant" not in clause and not is_sorcery:
+                continue
+            return True
+    for gy in state.get("graveyard") or []:
+        if not isinstance(gy, dict) or gy.get("owner_seat_id") != local:
+            continue
+        gtext = _clean_oracle_for_x(str(gy.get("oracle_text") or ""))
+        if re.search(r"\bcast\b", gtext) and re.search(r"\bthis turn\b", gtext):
+            return True
+    return False
+
+
+_X_ZERO_TOKEN_RE = re.compile(
+    r"^create (?:twice )?x (?:[a-z0-9/+-]+\s+){0,6}(?:creature )?tokens?"
+    r"(?:\s+(?:that are\s+)?tapped(?:\s+and\s+attacking)?)?$"
+)
+_X_ZERO_SIMPLE_SCALAR_RE = re.compile(
+    r"^(?:you )?(?:gain (?:twice )?x life|draw (?:twice )?x cards?|scry x|surveil x|mill (?:twice )?x cards?)$"
+)
+_X_ZERO_DAMAGE_OR_LOSS_RE = re.compile(
+    r"^(?:this spell|~|[a-z0-9', -]+) deals (?:twice )?x damage to each (?:opponent|player|creature(?: [^.;]*)?)$"
+    r"|^each (?:opponent|player) loses (?:twice )?x life$"
+)
+_X_ZERO_BUFF_RE = re.compile(
+    r"^(?:each creature|creatures) you control gets? \+x/\+(?:x|0) until end of turn$"
+    r"|^put x \+1/\+1 counters? on (?:each )?creatures? you control$"
+)
+_X_THRESHOLD_RE = re.compile(r"^if x is ([1-9]\d*) or more\b")
+_TEAM_HASTE_GRANT_RE = re.compile(
+    r"^(?:each creature|(?:other )?creatures) you control gains? haste(?: until end of turn)?$"
+)
+
+
+def x_spell_worthless_at_zero(state: dict, card: dict) -> str:
+    """Return a reason when a non-permanent X spell at X=0 produces zero value, else ''.
+
+    Strict allowlist: abstains (returns '') on missing/unrecognized clauses,
+    targeted spells, or any visible cast trigger / haste beneficiary.
+    """
+    if not isinstance(card, dict) or "{X}" not in str(card.get("mana_cost") or "").upper():
+        return ""
+    types = (
+        f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+    )
+    if not ("instant" in types or "sorcery" in types) or any(
+        perm in types for perm in ("creature", "artifact", "enchantment", "planeswalker", "land", "battle")
+    ):
+        return ""
+    cleaned = _clean_oracle_for_x(str(card.get("oracle_text") or ""))
+    cleaned = re.sub(
+        r'(?:\s+with)?\s*"[^"]*"',
+        lambda m: "." if m.group(0).rstrip('"').endswith((".", "!", "?")) else "",
+        cleaned,
+    ).strip()
+    if not cleaned or "target" in cleaned:
+        return ""
+    if _has_spell_cast_payoff(state, card):
+        return ""
+    sentences = [s.strip() for s in re.split(r"[.;\n]+", cleaned) if s.strip()]
+    if not sentences:
+        return ""
+    has_zero_x_clause = False
+    saw_redundant_haste = False
+    for sentence in sentences:
+        if (
+            _X_ZERO_TOKEN_RE.match(sentence)
+            or _X_ZERO_SIMPLE_SCALAR_RE.match(sentence)
+            or _X_ZERO_DAMAGE_OR_LOSS_RE.match(sentence)
+            or _X_ZERO_BUFF_RE.match(sentence)
+            or _X_THRESHOLD_RE.match(sentence)
+        ):
+            has_zero_x_clause = True
+        elif _TEAM_HASTE_GRANT_RE.match(sentence):
+            if _haste_grant_has_value(state):
+                return ""
+            saw_redundant_haste = True
+        else:
+            return ""
+    if not has_zero_x_clause:
+        return ""
+    name = card.get("name") or "this X spell"
+    if saw_redundant_haste:
+        return f"{name} at X=0 has no X effect and haste adds no value on the current board"
+    return f"{name} at X=0 has no effect"
 
 
 def x_body_dies_at(card: dict, value: int) -> bool:
@@ -937,10 +1172,12 @@ def x_body_dies_at(card: dict, value: int) -> bool:
 
 
 def x_spell_dead_at_affordable_x(state: dict, card: dict) -> str:
-    """Withhold an X creature whose only affordable X leaves it a dying 0/0."""
+    """Withhold an X creature whose only affordable X leaves it a dying 0/0, or a worthless X=0 spell."""
     maximum = affordable_x(state, card)
-    if maximum == 0 and x_body_dies_at(card, 0):
-        return f"{card.get('name') or 'this X creature'} would enter as a 0/0 at the affordable X=0"
+    if maximum == 0:
+        if x_body_dies_at(card, 0):
+            return f"{card.get('name') or 'this X creature'} would enter as a 0/0 at the affordable X=0"
+        return x_spell_worthless_at_zero(state, card)
     return ""
 
 
@@ -951,6 +1188,9 @@ def x_choice_reason(state: dict, card: dict, value: int) -> str:
         return f"X={value} is more than our mana pays for (largest affordable X is {maximum})"
     if x_body_dies_at(card, value):
         return f"{card.get('name') or 'the creature'} would enter as a 0/0 and die"
+    if value == 0:
+        if reason := x_spell_worthless_at_zero(state, card):
+            return reason
     return ""
 
 
@@ -3592,16 +3832,32 @@ def filter_play_options(decision: Any, state: dict) -> Any:
     if decision.request_type == "CastingTimeOptions":
         source = numeric_option_source(state, decision)
         kept_options = []
+        fallback_zero_options = []
         for option in decision.options:
             value = option.meta.get("numericValue")
             if value is None:
                 kept_options.append(option)
                 continue
-            why = x_choice_reason(state, source, int(value)) if source else ""
+            int_val = int(value)
+            why = x_choice_reason(state, source, int_val) if source else ""
             if why:
-                logger.info("Withholding %s: %s", option.label, why)
-            elif useful_tutor_x(state, source, int(value)):
+                if (
+                    not decision.can_cancel
+                    and int_val == 0
+                    and source
+                    and not x_body_dies_at(source, 0)
+                    and useful_tutor_x(state, source, 0)
+                ):
+                    fallback_zero_options.append((option, why))
+                else:
+                    logger.info("Withholding %s: %s", option.label, why)
+            elif useful_tutor_x(state, source, int_val):
                 kept_options.append(option)
+        if not kept_options and fallback_zero_options:
+            kept_options = [option for option, _why in fallback_zero_options]
+        else:
+            for option, why in fallback_zero_options:
+                logger.info("Withholding %s: %s", option.label, why)
         options = tuple(kept_options)
         # A -N/-0 mode with no attacker or blocker to shrink wastes the card;
         # with nothing left, the planner declines and the cast is cancelled.

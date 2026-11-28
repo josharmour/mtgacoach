@@ -162,6 +162,7 @@ from arenamcp.match_context import (
     with_deck_reference,
 )
 from arenamcp.play_safety import (
+    affordable_x,
     attack_trigger_damage,
     each_opponent_damage,
     exiles_graveyard_card,
@@ -5699,7 +5700,9 @@ class ActionPlanner(_ActionLegalityMixin):
                 if kind in ("false_lethal", "attack_only", "damage_attribution", "false_combat_board")
             ]
             premise = [
-                text for kind, text in concerns if kind in ("false_cast_premise", "unevaluated_outcome")
+                text
+                for kind, text in concerns
+                if kind in ("false_cast_premise", "unevaluated_outcome", "unpayable_x_cast")
             ]
             if not hard and not premise:
                 logger.info(
@@ -5791,6 +5794,18 @@ class ActionPlanner(_ActionLegalityMixin):
                 "refuted_claims": lingering,
             }
             raise SecondLookError(f"second look still rests on a false cast premise: {lingering[0][:160]}")
+        lingering_x = self._unpayable_x_cast_concern(
+            decision, game_state, new_chosen, str(new_data.get("reasoning") or "")
+        )
+        if lingering_x:
+            trace["outcome_rejected_ids"] = list(set(trace.get("outcome_rejected_ids", [])) | set(new_chosen))
+            trace["second_look"] = {
+                "concerns": [text for _kind, text in concerns],
+                "first": chosen,
+                "final": "fallback",
+                "refuted_claims": [lingering_x],
+            }
+            raise SecondLookError(f"second look still proposes unpayable X: {lingering_x[:160]}")
         unresolved = [
             text for kind, text in concerns_for(new_chosen, new_data) if kind == "unevaluated_outcome"
         ]
@@ -6914,6 +6929,8 @@ class ActionPlanner(_ActionLegalityMixin):
                     + " Re-evaluate the play and target without attributing extra damage to this effect.",
                 )
             ]
+        if unpayable_x := self._unpayable_x_cast_concern(decision, game_state, chosen, reasoning):
+            return [("unpayable_x_cast", unpayable_x)]
         if (
             decision.request_type != "ActionsAvailable"
             or len(chosen or []) != 1
@@ -8165,6 +8182,77 @@ class ActionPlanner(_ActionLegalityMixin):
     _CHOSEN_X_TTL_S = 60.0
     _EXPLICIT_X_VALUE_RE = re.compile(r"(?<![<>=!])\bX\s*=\s*(\d+)\b", re.IGNORECASE)
 
+    _POST_X_DISMISSAL_RE = re.compile(
+        r"^\s*(?:is|are)\s+(?:not\s+(?:payable|affordable|offered|available)|"
+        r"unpayable|unaffordable|impossible)\b"
+        r"|^\s*(?:isn't|aren't)\s+(?:payable|affordable|offered|available)\b"
+        r"|^\s*(?:can(?:not|'t))\s+be\s+paid\b",
+        re.IGNORECASE,
+    )
+    _CONTRASTIVE_X_RE = re.compile(
+        r"(?:instead\s+of|rather\s+than)\s*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _positive_claimed_x_values(cls, reasoning: str) -> list[int]:
+        """Explicit ``X=<N>`` values positively claimed in ``reasoning``."""
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            return []
+        from arenamcp.claim_language import conditional_claim, negated_claim
+
+        low = reasoning.lower()
+        values: list[int] = []
+        for match in cls._EXPLICIT_X_VALUE_RE.finditer(low):
+            start, end = match.span()
+            clause_start = 0
+            for sep in re.finditer(r"[.!?;|\n]", low[:start]):
+                clause_start = sep.end()
+            if (
+                negated_claim(low, clause_start, end)
+                or conditional_claim(low, start, end)
+                or cls._CONTRASTIVE_X_RE.search(low[clause_start:start])
+            ):
+                continue
+            after = re.split(r"[.!?;|\n]|\b(?:but|however|yet)\b", low[end:], maxsplit=1)[0]
+            if cls._POST_X_DISMISSAL_RE.match(after):
+                continue
+            values.append(int(match.group(1)))
+        return values
+
+    def _unpayable_x_cast_concern(
+        self,
+        decision: Any,
+        game_state: dict[str, Any],
+        chosen: list[str],
+        reasoning: str,
+    ) -> str:
+        """Challenge an ``ActionsAvailable`` X-spell cast whose reasoning claims an unaffordable X."""
+        if getattr(decision, "request_type", None) != "ActionsAvailable" or len(chosen or []) != 1:
+            return ""
+        option = decision.find(chosen[0])
+        meta = (option.meta if option is not None else None) or {}
+        action_kind = str(meta.get("actionType") or "").removeprefix("ActionType_")
+        if action_kind not in SPELL_CAST_TYPES:
+            return ""
+        card = find_source(game_state, meta)
+        if not card or "{X}" not in str(card.get("mana_cost") or "").upper():
+            return ""
+        max_x = affordable_x(game_state, card)
+        if max_x is None:
+            return ""
+        claimed = [v for v in self._positive_claimed_x_values(reasoning) if v > max_x]
+        if not claimed:
+            return ""
+        name = str(card.get("name") or option.label or "this X spell")
+        cost = str(card.get("mana_cost") or "")
+        extra = " At X=0, X-scaled effects produce 0." if max_x == 0 else ""
+        return (
+            f"Your reasoning assumes X={max(claimed)} for {name} ({cost}), "
+            f"but current exact mana only pays up to X={max_x}.{extra} "
+            f"Re-evaluate whether casting {name} at X={max_x} is still better than passing or another play."
+        )
+
     @classmethod
     def _align_numeric_x_choice(
         cls,
@@ -8184,7 +8272,7 @@ class ActionPlanner(_ActionLegalityMixin):
         reasoning = data.get("reasoning")
         if not isinstance(reasoning, str) or not reasoning.strip():
             return chosen
-        mentioned = {int(m) for m in cls._EXPLICIT_X_VALUE_RE.findall(reasoning)}
+        mentioned = set(cls._positive_claimed_x_values(reasoning))
         if current in mentioned or len(mentioned) != 1:
             return chosen
         target_x = next(iter(mentioned))
@@ -8205,6 +8293,13 @@ class ActionPlanner(_ActionLegalityMixin):
                 )
                 trace["x_value_repaired"] = {"from": current, "to": target_x}
                 return [option.option_id]
+        if current == 0 and target_x > 0 and getattr(decision, "can_cancel", False):
+            logger.warning(
+                "CastingTimeOptions X-value mismatch: reasoning demands unaffordable X=%d while X=0 was picked; declining cast",
+                target_x,
+            )
+            trace["x_value_declined"] = {"picked": current, "wanted": target_x}
+            return [DECLINE_DECISION]
         return chosen
 
     def _remember_chosen_x(self, decision: Any, chosen: list[str]) -> None:
@@ -10716,6 +10811,17 @@ class ActionPlanner(_ActionLegalityMixin):
                 note += creature_payment_note(o.meta.get("autoTapActions"), battlefield_by_id, local_seat)
             if o.meta.get("actionType") in LAND_PLAY_ACTION_TYPES:
                 note += channel_land_note(find_source(game_state, o.meta) or {})
+            if o.meta.get("actionType") == "ActionType_Cast" or action_kind in SPELL_CAST_TYPES:
+                source_card = find_source(game_state, o.meta) or {}
+                if o.payable is not False and "{X}" in str(source_card.get("mana_cost") or "").upper():
+                    max_x = affordable_x(game_state, source_card)
+                    if max_x == 0:
+                        note += (
+                            "  [X spell: max affordable X=0 right now — X-scaled effects produce 0; "
+                            "cast only if a non-X effect or cast trigger is worth it]"
+                        )
+                    elif max_x is not None:
+                        note += f"  [X spell: max affordable X={max_x} right now]"
             if o.meta.get("actionType") == "ActionType_Cast":
                 source_card = find_source(game_state, o.meta) or {}
                 from arenamcp.legend_rule import cast_note as legend_cast_note
