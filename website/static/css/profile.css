@@ -420,3 +420,574 @@ dialog input:is(:user-invalid, .user-invalid-fallback) + .error-msg {
     border: 0 !important;
     white-space: nowrap !important;
 }
+
+/* ---- Performance & Analytics Board ------------------------------------ */
+:root {
+    --in-oklab: ;
+    --ana-loss: #c96852;
+    --ana-man: #6099c4;
+}
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+    :root {
+        --in-oklab: in oklab;
+    }
+}
+
+.analytics-board {
+    container-type: inline-size;
+    display: grid;
+    gap: 16px;
+    margin-bottom: 24px;
+}
+
+.ana-header-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 12px 18px;
+}
+
+.ana-title {
+    margin: 0 0 2px;
+    font-size: clamp(1.15rem, 0.95rem + 0.8vw, 1.55rem);
+}
+
+.ana-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--sans);
+}
+
+.pill-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 3px;
+    background: var(--bg-3);
+    border: 1px solid var(--rule);
+    border-radius: 8px;
+}
+
+.pill-btn {
+    min-block-size: 30px;
+    min-inline-size: 38px;
+    padding: 5px 11px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--faint);
+    font-family: var(--sans);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.pill-btn:hover {
+    color: var(--ink);
+}
+
+.pill-btn[aria-pressed="true"] {
+    background: var(--accent);
+    color: var(--accent-ink);
+}
+
+.ana-select {
+    width: auto;
+    min-block-size: 36px;
+    padding: 6px 10px;
+    font-size: 0.84rem;
+    border-radius: 8px;
+}
+
+.ana-clear-btn {
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    background: rgba(212, 161, 60, 0.12);
+    padding: 6px 12px;
+    min-block-size: 36px;
+}
+
+.ana-card {
+    background: linear-gradient(to bottom var(--in-oklab), var(--bg-2), var(--bg-3));
+    display: grid;
+    gap: 10px;
+    align-content: start;
+}
+
+.ana-card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+}
+
+.ana-card-head .stat-label {
+    margin-bottom: 0;
+}
+
+.ana-kpi-strip {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 14px;
+}
+
+@container (min-width: 620px) {
+    .ana-kpi-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@container (min-width: 900px) {
+    .ana-kpi-strip {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}
+
+.ana-gauge-card {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+}
+
+.ana-gauge-wrap {
+    position: relative;
+    width: 96px;
+    height: 96px;
+    flex: none;
+}
+
+.ana-ring {
+    width: 100%;
+    height: 100%;
+    transform: rotate(-90deg);
+}
+
+.ana-ring-track {
+    fill: none;
+    stroke: var(--bg-3);
+    stroke-width: 10;
+}
+
+.ana-ring-fill {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 10;
+    stroke-linecap: round;
+    transition: stroke-dashoffset 0.3s ease;
+}
+
+.ana-ring-center {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-content: center;
+    text-align: center;
+    font-family: var(--sans);
+}
+
+.ana-ring-pct {
+    font-size: 1.15rem;
+    line-height: 1.1;
+    color: var(--ink);
+}
+
+.ana-ring-sub {
+    font-size: 0.72rem;
+    color: var(--faint);
+}
+
+.ana-gauge-meta {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+}
+
+.ana-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.ana-chip {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--rule);
+    background: var(--bg-3);
+    font-family: var(--sans);
+    font-size: 0.76rem;
+    color: var(--ink);
+    white-space: nowrap;
+}
+
+.ana-chip.accent {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: rgba(212, 161, 60, 0.12);
+}
+
+.ana-split-bars {
+    display: grid;
+    gap: 8px;
+    font-family: var(--sans);
+}
+
+.ana-split-row {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.82rem;
+}
+
+.ana-split-name {
+    color: var(--faint);
+}
+
+.ana-split-val {
+    color: var(--ink);
+    white-space: nowrap;
+}
+
+.ana-hbar {
+    width: 100%;
+    height: 10px;
+    display: block;
+}
+
+.ana-hbar-bg {
+    fill: var(--bg);
+}
+
+.ana-hbar-ap {
+    fill: var(--accent);
+}
+
+.ana-hbar-man {
+    fill: var(--ana-man);
+}
+
+.ana-form-ribbon {
+    display: grid;
+    grid-template-columns: repeat(20, minmax(0, 1fr));
+    gap: 3px;
+    min-height: 16px;
+}
+
+.ana-pip {
+    height: 16px;
+    border-radius: 3px;
+    background: var(--bg-3);
+    border: 1px solid var(--rule);
+}
+
+.ana-pip.is-win {
+    background: var(--good);
+    border-color: var(--good);
+}
+
+.ana-pip.is-loss {
+    background: var(--ana-loss);
+    border-color: var(--ana-loss);
+}
+
+.ana-fmt-bars {
+    display: grid;
+    gap: 5px;
+    font-family: var(--sans);
+    font-size: 0.78rem;
+}
+
+.ana-fmt-row {
+    display: grid;
+    grid-template-columns: 74px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+}
+
+.ana-fmt-label {
+    color: var(--faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ana-fmt-fill {
+    fill: var(--good);
+}
+
+.ana-main-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 14px;
+    align-items: stretch;
+}
+
+@container (min-width: 780px) {
+    .ana-main-grid {
+        grid-template-columns: 280px minmax(0, 1fr);
+    }
+}
+
+.ana-deck-rail {
+    display: grid;
+    gap: 8px;
+    align-content: start;
+    max-block-size: 380px;
+    overflow: hidden;
+}
+
+.ana-rail-title {
+    font-size: 1rem;
+    margin: 0;
+}
+
+.ana-deck-list {
+    list-style: none;
+    display: grid;
+    gap: 6px;
+    overflow-y: auto;
+    max-block-size: 285px;
+    padding-right: 2px;
+}
+
+.ana-deck-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: stretch;
+    gap: 4px;
+}
+
+.ana-deck-btn {
+    min-block-size: 40px;
+    text-align: left;
+    background: var(--bg-3);
+    border: 1px solid var(--rule);
+    border-radius: 7px;
+    padding: 7px 10px;
+    color: var(--ink);
+    font-family: var(--sans);
+    cursor: pointer;
+    display: grid;
+    gap: 4px;
+}
+
+.ana-deck-btn:hover {
+    border-color: var(--accent);
+}
+
+.ana-deck-btn[aria-pressed="true"] {
+    border-color: var(--accent);
+    background: rgba(212, 161, 60, 0.14);
+}
+
+.ana-deck-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 0.84rem;
+}
+
+.ana-deck-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ana-deck-wr {
+    font-weight: 700;
+    color: var(--accent);
+    flex: none;
+}
+
+.ana-deck-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.74rem;
+    color: var(--faint);
+}
+
+.ana-deck-open {
+    display: inline-grid;
+    place-items: center;
+    min-inline-size: 30px;
+    border-radius: 7px;
+    border: 1px solid var(--rule);
+    background: var(--bg-3);
+    color: var(--faint);
+    font-family: var(--sans);
+    font-size: 0.85rem;
+}
+
+.ana-deck-open:hover {
+    color: var(--ink);
+    border-color: var(--accent);
+    text-decoration: none;
+}
+
+.ana-chart-card {
+    margin: 0;
+    display: grid;
+    gap: 10px;
+    align-content: start;
+}
+
+.ana-chart-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px 12px;
+}
+
+.ana-hover-readout {
+    font-family: var(--sans);
+    font-size: 0.8rem;
+    color: var(--ink);
+    background: var(--bg-3);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    padding: 5px 10px;
+    min-block-size: 30px;
+    display: flex;
+    align-items: center;
+}
+
+.ana-svg-host {
+    width: 100%;
+    min-height: 220px;
+}
+
+.ana-chart-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    overflow: visible;
+    outline: none;
+}
+
+.ana-chart-svg:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    border-radius: 4px;
+}
+
+.ana-grid-line {
+    stroke: var(--rule);
+    stroke-width: 1;
+    stroke-dasharray: 3 4;
+}
+
+.ana-zero-line {
+    stroke: var(--faint);
+    stroke-width: 1;
+    stroke-dasharray: 5 4;
+    opacity: 0.65;
+}
+
+.ana-axis-text {
+    fill: var(--faint);
+    font-family: var(--sans);
+    font-size: 11px;
+}
+
+.ana-area-pos {
+    fill: rgba(127, 176, 105, 0.16);
+}
+
+.ana-area-rank {
+    fill: rgba(212, 161, 60, 0.18);
+}
+
+.ana-line-main {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2.5;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+}
+
+.ana-line-good {
+    fill: none;
+    stroke: var(--good);
+    stroke-width: 2.5;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+}
+
+.ana-bar-win {
+    fill: var(--good);
+}
+
+.ana-bar-loss {
+    fill: var(--ana-loss);
+}
+
+.ana-bar-bg {
+    fill: var(--bg-3);
+}
+
+.ana-crosshair {
+    stroke: var(--ink);
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+    opacity: 0.55;
+}
+
+.ana-dot-active {
+    fill: var(--accent);
+    stroke: var(--bg);
+    stroke-width: 2;
+}
+
+.ana-hit-rect {
+    fill: transparent;
+    cursor: crosshair;
+}
+
+.ana-empty-note {
+    padding: 48px 16px;
+    text-align: center;
+    font-family: var(--sans);
+    color: var(--faint);
+    font-size: 0.9rem;
+    border: 1px dashed var(--rule);
+    border-radius: 8px;
+}
+
+.ana-figcaption {
+    margin-top: 2px;
+}
+
+.ana-collection-card {
+    display: grid;
+    gap: 10px;
+}
+
+.ana-rarity-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+    font-family: var(--sans);
+}
+
+.ana-rarity-item {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--rule);
+    background: var(--bg-3);
+    display: grid;
+    gap: 4px;
+    font-size: 0.82rem;
+}
+
+.ana-rarity-item strong {
+    color: var(--ink);
+}

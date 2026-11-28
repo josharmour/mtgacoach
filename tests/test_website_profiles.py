@@ -676,3 +676,141 @@ def test_clickable_top_decks_player_profiles_and_two_clone_actions(site) -> None
     )
     assert client.get("/players/ArmourTest").status_code == 404
     assert client.get(f"/decks/{auras['slug']}").status_code == 404
+
+
+def test_profile_and_public_analytics_privacy_rank_stamping_and_csp(site, tmp_path) -> None:
+    client, db, _app = site
+    profiles = client.app  # app instance
+    assert profiles is not None
+
+    # Auth required on /v1/profile/analytics
+    assert client.get("/v1/profile/analytics").status_code == 401
+
+    now = time.time()
+    sync_resp = client.post(
+        "/v1/sync/push",
+        headers=_auth_header(PATRON_KEY),
+        json={
+            "ranks": {
+                "constructed": {
+                    "rank_class": "Mythic",
+                    "tier": 1,
+                    "step": 0,
+                    "mythic_pct": 94.2,
+                }
+            },
+            "catalog_entries": [
+                {"name": "Lightning Bolt", "rarity": "rare", "grp_id": 101, "colors": "R"},
+                {"name": "Mountain", "rarity": "common", "grp_id": 102, "colors": ""},
+            ],
+            "collection": {
+                "cards_by_name": {"Lightning Bolt": 4, "Mountain": 20},
+                "wildcards": {"common": 10, "uncommon": 5, "rare": 3, "mythic": 2},
+                "gold": 4200,
+                "gems": 800,
+            },
+            "decks": [
+                {
+                    "name": "Public Burn",
+                    "format": "standard",
+                    "is_public": True,
+                    "main": [{"name": "Lightning Bolt", "count": 4}, {"name": "Mountain", "count": 20}],
+                },
+                {
+                    "name": "Hidden Spicy Brew",
+                    "format": "standard",
+                    "is_public": False,
+                    "main": [{"name": "Lightning Bolt", "count": 4}, {"name": "Mountain", "count": 20}],
+                },
+            ],
+            "matches": [
+                {
+                    "match_id": "m-ana-1",
+                    "played_at": now - 600,
+                    "result": "win",
+                    "format_name": "Ladder",
+                    "deck_name": "Public Burn",
+                    "turns": 6,
+                    "autopilot": True,
+                },
+                {
+                    "match_id": "m-ana-2",
+                    "played_at": now - 300,
+                    "result": "loss",
+                    "format_name": "Ladder",
+                    "deck_name": "Hidden Spicy Brew",
+                    "turns": 8,
+                    "autopilot": False,
+                    "rank_class": "Mythic",
+                    "rank_tier": 1,
+                    "mythic_pct": 95.5,
+                },
+            ],
+        },
+    )
+    assert sync_resp.status_code == 200
+
+    client.patch(
+        "/v1/profile/settings",
+        headers=_auth_header(PATRON_KEY),
+        json={"display_name": "AnalyticsAce", "leaderboard_opt_in": True},
+    )
+
+    # Private /v1/profile/analytics includes collection summary, private deck name, and rank stamping
+    priv = client.get("/v1/profile/analytics", headers=_auth_header(PATRON_KEY))
+    assert priv.status_code == 200
+    assert priv.headers["cache-control"] == "no-store"
+    pj = priv.json()
+    assert pj["handle"] == "AnalyticsAce"
+    assert pj["peak_constructed_rank"] == "Mythic 95.5%"
+    assert pj["collection_summary"]["unique_cards"] == 2
+    assert pj["collection_summary"]["gold"] == 4200
+    assert pj["collection_summary"]["by_rarity"]["rare"]["copies"] == 4
+    assert len(pj["matches"]) == 2
+    assert pj["matches"][0]["ts"] <= pj["matches"][1]["ts"]
+    # First match lacked explicit rank -> stamped with synced Mythic 94.2%
+    assert pj["matches"][0]["rank_label"] == "Mythic 94.2%"
+    assert pj["matches"][0]["rank_score"] > 1000.0
+    assert pj["matches"][1]["rank_label"] == "Mythic 95.5%"
+    assert {m["deck"] for m in pj["matches"]} == {"Public Burn", "Hidden Spicy Brew"}
+
+    # Public /v1/players/{handle}/analytics masks private deck & omits owner/collection
+    pub = client.get("/v1/players/AnalyticsAce/analytics")
+    assert pub.status_code == 200
+    pub_text = pub.text
+    assert "Hidden Spicy Brew" not in pub_text
+    assert "collection_summary" not in pub_text
+    assert "wildcards" not in pub_text
+    assert "patron1@example.com" not in pub_text
+    pub_j = pub.json()
+    assert "owner" not in pub_j
+    assert len(pub_j["decks"]) == 1
+    assert pub_j["decks"][0]["name"] == "Public Burn"
+    assert [m["deck"] for m in pub_j["matches"]] == ["Public Burn", "Private Deck"]
+
+    # Both /players/{handle} and /profile render analytics-board cleanly with zero inline script/style
+    pp_html = client.get("/players/AnalyticsAce")
+    assert pp_html.status_code == 200
+    assert 'id="analytics-board"' in pp_html.text
+    assert "/static/js/analytics.js" in pp_html.text
+    assert "style=" not in pp_html.text
+    assert "<script>" not in pp_html.text.lower()
+    assert client.get("/static/js/analytics.js").status_code == 200
+
+    mint = client.post("/v1/profile/login-token", headers=_auth_header(PATRON_KEY)).json()
+    tok = parse_qs(urlparse(mint["login_url"]).query)["token"][0]
+    client.get(f"/profile/auth/exchange?token={tok}", follow_redirects=False)
+    prof_html = client.get("/profile")
+    assert prof_html.status_code == 200
+    assert 'id="analytics-board"' in prof_html.text
+    assert "/static/js/analytics.js" in prof_html.text
+    assert "style=" not in prof_html.text
+    assert "<script>" not in prof_html.text.lower()
+
+    # Opted-out player's public analytics returns 404
+    client.patch(
+        "/v1/profile/settings",
+        headers=_auth_header(PATRON_KEY),
+        json={"leaderboard_opt_in": False},
+    )
+    assert client.get("/v1/players/AnalyticsAce/analytics").status_code == 404

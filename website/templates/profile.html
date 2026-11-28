@@ -4,8 +4,9 @@
 {% block description %}Your mtgacoach.com performance stats, wildcard deck builder, community deck discovery, and leaderboard.{% endblock %}
 
 {% block head %}
-    <link rel="stylesheet" href="/static/css/profile.css?v=5">
-    <script src="/static/js/profile.js?v=5" defer></script>
+    <link rel="stylesheet" href="/static/css/profile.css?v=6">
+    <script src="/static/js/profile.js?v=6" defer></script>
+    <script src="/static/js/analytics.js?v=6" defer></script>
 {% endblock %}
 
 {% block nav %}
@@ -67,6 +68,7 @@
         <!-- TAB 1: OVERVIEW -->
         <section role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0">
             <div class="panel-inner">
+                {% include "_analytics_board.html" %}
                 <div class="stat-grid" id="overview-stats">
                     <div class="stat-card">
                         <span class="stat-label">All-Time Record</span>

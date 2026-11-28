@@ -131,6 +131,10 @@ def init_db() -> None:
                 autopilot INTEGER,
                 rank_class TEXT NOT NULL DEFAULT '',
                 rank_tier INTEGER NOT NULL DEFAULT 0,
+                rank_step INTEGER NOT NULL DEFAULT 0,
+                mythic_pct REAL,
+                mythic_place INTEGER,
+                rank_score REAL NOT NULL DEFAULT 0,
                 UNIQUE(owner, match_id)
             );
             CREATE INDEX IF NOT EXISTS idx_player_matches_owner_ts
@@ -223,6 +227,15 @@ def init_db() -> None:
                 ON web_sessions(expires_at);
             """
         )
+        match_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(player_matches)").fetchall()}
+        for col_name, col_def in (
+            ("rank_step", "INTEGER NOT NULL DEFAULT 0"),
+            ("mythic_pct", "REAL"),
+            ("mythic_place", "INTEGER"),
+            ("rank_score", "REAL NOT NULL DEFAULT 0"),
+        ):
+            if col_name not in match_cols:
+                conn.execute(f"ALTER TABLE player_matches ADD COLUMN {col_name} {col_def}")
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(synced_decks)").fetchall()}
         if "list_hash" not in cols:
             conn.execute("ALTER TABLE synced_decks ADD COLUMN list_hash TEXT NOT NULL DEFAULT ''")
@@ -1621,6 +1634,202 @@ def _build_profile_summary(conn, owner: str) -> dict[str, Any]:
     }
 
 
+def _build_analytics_payload(conn, owner: str, *, include_private: bool = False) -> dict[str, Any]:
+    """Build chronological match, deck, rank, and optional collection analytics."""
+    prof_row = conn.execute("SELECT * FROM player_profiles WHERE owner = ?", (owner,)).fetchone()
+    if prof_row is None:
+        raise HTTPException(404, "Player profile not found")
+    prof = dict(prof_row)
+
+    deck_rows = conn.execute(
+        """
+        SELECT id, slug, name, format, colors, deck_identity, is_public,
+               wins, losses, autopilot_wins, autopilot_losses
+        FROM synced_decks
+        WHERE owner = ?
+        ORDER BY (wins + losses) DESC, updated_at DESC
+        """,
+        (owner,),
+    ).fetchall()
+
+    deck_by_ident: dict[str, dict[str, Any]] = {}
+    deck_by_name: dict[str, dict[str, Any]] = {}
+    decks_out: list[dict[str, Any]] = []
+    for dr in deck_rows:
+        is_pub = bool(dr["is_public"])
+        w = int(dr["wins"] or 0)
+        l = int(dr["losses"] or 0)
+        aw = int(dr["autopilot_wins"] or 0)
+        al = int(dr["autopilot_losses"] or 0)
+        tot = w + l
+        entry = {
+            "name": str(dr["name"] or "Unnamed Deck"),
+            "slug": str(dr["slug"] or ""),
+            "format": str(dr["format"] or "standard"),
+            "colors": str(dr["colors"] or ""),
+            "is_public": is_pub,
+            "wins": w,
+            "losses": l,
+            "games": tot,
+            "win_rate": round(w / tot, 4) if tot > 0 else None,
+            "ap_wins": aw,
+            "ap_losses": al,
+        }
+        ident = str(dr["deck_identity"] or "").strip()
+        dname = str(dr["name"] or "").strip().lower()
+        if ident and ident not in deck_by_ident:
+            deck_by_ident[ident] = entry
+        if dname and dname not in deck_by_name:
+            deck_by_name[dname] = entry
+        if (include_private or is_pub) and tot > 0 and len(decks_out) < 40:
+            decks_out.append(entry)
+
+    match_rows = conn.execute(
+        """
+        SELECT * FROM (
+            SELECT id, match_id, played_at, result, format_name, format_bucket,
+                   deck_identity, deck_name, turns, autopilot,
+                   rank_class, rank_tier, rank_step, mythic_pct, mythic_place, rank_score
+            FROM player_matches
+            WHERE owner = ? AND result IN ('win', 'loss')
+            ORDER BY played_at DESC, id DESC
+            LIMIT 1500
+        ) sub
+        ORDER BY played_at ASC, id ASC
+        """,
+        (owner,),
+    ).fetchall()
+
+    peak_c_score = float(prof.get("constructed_rank_score") or 0.0)
+    peak_c_label = format_rank_label(
+        prof.get("constructed_rank_class", ""),
+        int(prof.get("constructed_rank_tier") or 0),
+        int(prof.get("constructed_rank_step") or 0),
+        prof.get("constructed_mythic_pct"),
+        prof.get("constructed_mythic_place"),
+    )
+    peak_l_score = float(prof.get("limited_rank_score") or 0.0)
+    peak_l_label = format_rank_label(
+        prof.get("limited_rank_class", ""),
+        int(prof.get("limited_rank_tier") or 0),
+        int(prof.get("limited_rank_step") or 0),
+        prof.get("limited_mythic_pct"),
+        prof.get("limited_mythic_place"),
+    )
+
+    matches_out: list[dict[str, Any]] = []
+    for m in match_rows:
+        ident = str(m["deck_identity"] or "").strip()
+        raw_dname = str(m["deck_name"] or "").strip()
+        matched = (ident and deck_by_ident.get(ident)) or (
+            raw_dname and deck_by_name.get(raw_dname.lower())
+        )
+        if matched and not include_private and not matched["is_public"]:
+            dname_out = "Private Deck"
+            slug_out = ""
+        else:
+            dname_out = raw_dname or (matched["name"] if matched else "") or "Unknown Deck"
+            slug_out = (
+                matched["slug"] if matched and (include_private or matched["is_public"]) else ""
+            )
+
+        r_cls = str(m["rank_class"] or "").strip()
+        r_score = float(m["rank_score"] or 0.0)
+        if r_cls and r_score <= 0.0:
+            r_score = compute_rank_score(
+                r_cls,
+                int(m["rank_tier"] or 0),
+                int(m["rank_step"] or 0),
+                m["mythic_pct"],
+                m["mythic_place"],
+            )
+        r_label = (
+            format_rank_label(
+                r_cls,
+                int(m["rank_tier"] or 0),
+                int(m["rank_step"] or 0),
+                m["mythic_pct"],
+                m["mythic_place"],
+            )
+            if r_cls
+            else ""
+        )
+        bucket = str(m["format_bucket"] or "other")
+        if r_score > 0.0:
+            if bucket == "limited":
+                if r_score > peak_l_score:
+                    peak_l_score = r_score
+                    peak_l_label = r_label
+            elif r_score > peak_c_score:
+                peak_c_score = r_score
+                peak_c_label = r_label
+
+        matches_out.append(
+            {
+                "ts": int(float(m["played_at"] or 0.0)),
+                "win": 1 if str(m["result"] or "").lower() == "win" else 0,
+                "fmt": bucket,
+                "ap": None if m["autopilot"] is None else (1 if m["autopilot"] == 1 else 0),
+                "turns": int(m["turns"] or 0),
+                "deck": dname_out,
+                "slug": slug_out,
+                "rank_score": round(r_score, 2) if r_score > 0.0 else 0.0,
+                "rank_label": r_label,
+            }
+        )
+
+    constructed_label = format_rank_label(
+        prof.get("constructed_rank_class", ""),
+        int(prof.get("constructed_rank_tier") or 0),
+        int(prof.get("constructed_rank_step") or 0),
+        prof.get("constructed_mythic_pct"),
+        prof.get("constructed_mythic_place"),
+    )
+    limited_label = format_rank_label(
+        prof.get("limited_rank_class", ""),
+        int(prof.get("limited_rank_tier") or 0),
+        int(prof.get("limited_rank_step") or 0),
+        prof.get("limited_mythic_pct"),
+        prof.get("limited_mythic_place"),
+    )
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "handle": str(prof.get("display_name") or "").strip() or anonymous_handle(owner),
+        "is_patron": bool(prof.get("is_patron")),
+        "constructed_rank": constructed_label,
+        "limited_rank": limited_label,
+        "peak_constructed_rank": peak_c_label,
+        "peak_limited_rank": peak_l_label,
+        "matches": matches_out,
+        "decks": decks_out,
+    }
+
+    if include_private:
+        wildcards = json.loads(prof.get("wildcards_json") or "{}")
+        collection = json.loads(prof.get("collection_json") or "{}")
+        rarities = _catalog_rarities_for_cards(conn, set(collection.keys()))
+        by_rarity = {r: {"unique": 0, "copies": 0} for r in RARITIES}
+        for cname, qty in collection.items():
+            q = int(qty or 0)
+            if q <= 0:
+                continue
+            r = rarities.get(_name_key(cname), "")
+            if r in by_rarity:
+                by_rarity[r]["unique"] += 1
+                by_rarity[r]["copies"] += q
+        result["collection_summary"] = {
+            "unique_cards": len(collection),
+            "total_copies": int(prof.get("collection_card_count") or 0),
+            "gold": int(prof.get("gold") or 0),
+            "gems": int(prof.get("gems") or 0),
+            "wildcards": {r: int(wildcards.get(r) or 0) for r in RARITIES},
+            "by_rarity": by_rarity,
+        }
+
+    return result
+
+
 def _upsert_deck_record(
     conn,
     owner: str,
@@ -2127,6 +2336,24 @@ async def api_profile_me(request: Request):
     return JSONResponse(summary, headers={"Cache-Control": "no-store"})
 
 
+@router.get("/v1/profile/analytics")
+async def api_profile_analytics(request: Request):
+    auth = await resolve_auth(request, required=True)
+    with _get_db().get_db() as conn:
+        payload = _build_analytics_payload(conn, auth["owner"], include_private=True)
+    return _apply_security_headers(JSONResponse(payload), no_store=True)
+
+
+@router.get("/v1/players/{handle}/analytics")
+async def api_public_player_analytics(request: Request, handle: str):
+    with _get_db().get_db() as conn:
+        target = _resolve_public_player_row(conn, handle)
+        if target is None:
+            raise HTTPException(404, "Player profile not found")
+        payload = _build_analytics_payload(conn, target["owner"], include_private=False)
+    return _apply_security_headers(JSONResponse(payload))
+
+
 def _notify_discord_feed() -> None:
     try:
         import discord_feed
@@ -2329,6 +2556,19 @@ async def api_sync_push(request: Request):
         # 4. Matches
         matches = body.get("matches")
         if isinstance(matches, list):
+            prof_ranks = dict(
+                conn.execute(
+                    """
+                    SELECT constructed_rank_class, constructed_rank_tier, constructed_rank_step,
+                           constructed_mythic_pct, constructed_mythic_place,
+                           limited_rank_class, limited_rank_tier, limited_rank_step,
+                           limited_mythic_pct, limited_mythic_place
+                    FROM player_profiles WHERE owner = ?
+                    """,
+                    (owner,),
+                ).fetchone()
+                or {}
+            )
             for m in matches[:MAX_MATCHES_PER_SYNC]:
                 if not isinstance(m, dict):
                     continue
@@ -2357,13 +2597,39 @@ async def api_sync_push(request: Request):
                     ).fetchone()
                     is not None
                 )
+                played_ts = _parse_iso_ts(m.get("played_at") or m.get("timestamp"))
+                r_cls = str(m.get("rank_class") or "")[:32]
+                r_tier = _safe_int(m.get("rank_tier"), 0)
+                r_step = _safe_int(m.get("rank_step"), 0)
+                r_pct = _safe_opt_float(m.get("mythic_pct"))
+                r_place = _safe_opt_int(m.get("mythic_place"))
+                if not r_cls and not existed and (now - played_ts) <= 86400.0:
+                    fmt_lower = fmt_name.lower()
+                    if fmt_bucket == "limited" and prof_ranks.get("limited_rank_class"):
+                        r_cls = str(prof_ranks["limited_rank_class"] or "")[:32]
+                        r_tier = int(prof_ranks["limited_rank_tier"] or 0)
+                        r_step = int(prof_ranks["limited_rank_step"] or 0)
+                        r_pct = prof_ranks.get("limited_mythic_pct")
+                        r_place = prof_ranks.get("limited_mythic_place")
+                    elif (
+                        fmt_bucket in ("standard", "historic", "alchemy", "other")
+                        and ("ladder" in fmt_lower or "ranked" in fmt_lower)
+                        and prof_ranks.get("constructed_rank_class")
+                    ):
+                        r_cls = str(prof_ranks["constructed_rank_class"] or "")[:32]
+                        r_tier = int(prof_ranks["constructed_rank_tier"] or 0)
+                        r_step = int(prof_ranks["constructed_rank_step"] or 0)
+                        r_pct = prof_ranks.get("constructed_mythic_pct")
+                        r_place = prof_ranks.get("constructed_mythic_place")
+                r_score = compute_rank_score(r_cls, r_tier, r_step, r_pct, r_place) if r_cls else 0.0
+
                 cur = conn.execute(
                     """
                     INSERT INTO player_matches (
                         owner, match_id, played_at, result, format_name, format_bucket,
                         deck_identity, deck_name, deck_colors, opponent_colors, turns,
-                        autopilot, rank_class, rank_tier
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        autopilot, rank_class, rank_tier, rank_step, mythic_pct, mythic_place, rank_score
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(owner, match_id) DO UPDATE SET
                         format_name = CASE WHEN excluded.format_name != '' THEN excluded.format_name ELSE player_matches.format_name END,
                         format_bucket = CASE WHEN excluded.format_bucket != 'other' THEN excluded.format_bucket ELSE player_matches.format_bucket END,
@@ -2374,12 +2640,16 @@ async def api_sync_push(request: Request):
                         turns = CASE WHEN excluded.turns > 0 THEN excluded.turns ELSE player_matches.turns END,
                         autopilot = COALESCE(excluded.autopilot, player_matches.autopilot),
                         rank_class = CASE WHEN excluded.rank_class != '' THEN excluded.rank_class ELSE player_matches.rank_class END,
-                        rank_tier = CASE WHEN excluded.rank_tier > 0 THEN excluded.rank_tier ELSE player_matches.rank_tier END
+                        rank_tier = CASE WHEN excluded.rank_tier > 0 THEN excluded.rank_tier ELSE player_matches.rank_tier END,
+                        rank_step = CASE WHEN excluded.rank_class != '' THEN excluded.rank_step ELSE player_matches.rank_step END,
+                        mythic_pct = COALESCE(excluded.mythic_pct, player_matches.mythic_pct),
+                        mythic_place = COALESCE(excluded.mythic_place, player_matches.mythic_place),
+                        rank_score = CASE WHEN excluded.rank_score > 0 THEN excluded.rank_score ELSE player_matches.rank_score END
                     """,
                     (
                         owner,
                         mid,
-                        _parse_iso_ts(m.get("played_at") or m.get("timestamp")),
+                        played_ts,
                         res,
                         fmt_name,
                         fmt_bucket,
@@ -2389,8 +2659,12 @@ async def api_sync_push(request: Request):
                         opp_colors,
                         max(0, _safe_int(m.get("turns"), 0)),
                         ap_val,
-                        str(m.get("rank_class") or "")[:32],
-                        _safe_int(m.get("rank_tier"), 0),
+                        r_cls,
+                        r_tier,
+                        r_step,
+                        r_pct,
+                        r_place,
+                        r_score,
                     ),
                 )
                 if not existed and cur.rowcount > 0:

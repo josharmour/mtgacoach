@@ -1,0 +1,128 @@
+<section id="analytics-board" class="analytics-board" aria-labelledby="analytics-heading">
+    <div class="ana-header-row">
+        <div>
+            <h2 id="analytics-heading" class="section-sub ana-title">Performance &amp; Trends</h2>
+            <p class="muted small" id="ana-subtitle">Loading match analytics&hellip;</p>
+        </div>
+        <div class="ana-toolbar" role="group" aria-label="Analytics filters">
+            <div class="pill-group" role="group" aria-label="Timeframe">
+                <button type="button" class="pill-btn" data-window="7d" aria-pressed="false">7D</button>
+                <button type="button" class="pill-btn" data-window="30d" aria-pressed="true">30D</button>
+                <button type="button" class="pill-btn" data-window="90d" aria-pressed="false">90D</button>
+                <button type="button" class="pill-btn" data-window="all" aria-pressed="false">All</button>
+            </div>
+            <div class="ana-select-wrap">
+                <label for="ana-format" class="visually-hidden">Filter by format</label>
+                <select id="ana-format" class="ana-select">
+                    <option value="all">All Formats</option>
+                    <option value="standard">Standard</option>
+                    <option value="brawl">Brawl</option>
+                    <option value="historic">Historic</option>
+                    <option value="alchemy">Alchemy</option>
+                    <option value="limited">Limited</option>
+                    <option value="other">Other</option>
+                </select>
+            </div>
+            <div class="ana-select-wrap">
+                <label for="ana-mode" class="visually-hidden">Filter by play mode</label>
+                <select id="ana-mode" class="ana-select">
+                    <option value="all">All Modes</option>
+                    <option value="autopilot">Autoplay</option>
+                    <option value="manual">Manual</option>
+                </select>
+            </div>
+            <button type="button" id="ana-clear-deck" class="pill-btn ana-clear-btn" hidden>All Decks &times;</button>
+        </div>
+    </div>
+
+    <div class="ana-kpi-strip" id="ana-kpi-strip">
+        <article class="panel-card ana-card ana-gauge-card">
+            <div class="ana-gauge-wrap">
+                <svg class="ana-ring" viewBox="0 0 120 120" role="img" aria-labelledby="ana-ring-title">
+                    <title id="ana-ring-title">Win rate ring gauge</title>
+                    <circle class="ana-ring-track" cx="60" cy="60" r="48" />
+                    <circle class="ana-ring-fill" id="ana-ring-fill" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="301.59" />
+                </svg>
+                <div class="ana-ring-center">
+                    <strong class="ana-ring-pct" id="ana-ring-pct">&mdash;</strong>
+                    <span class="ana-ring-sub" id="ana-ring-wl">0W-0L</span>
+                </div>
+            </div>
+            <div class="ana-gauge-meta">
+                <span class="stat-label">Window Win Rate</span>
+                <div class="ana-badges">
+                    <span class="ana-chip" id="ana-streak-chip">Streak: &mdash;</span>
+                    <span class="ana-chip accent" id="ana-peak-chip">Peak: &mdash;</span>
+                </div>
+                <p class="muted small" id="ana-games-note">0 matches in view</p>
+            </div>
+        </article>
+
+        <article class="panel-card ana-card">
+            <div class="ana-card-head">
+                <span class="stat-label">Autoplay vs. Manual</span>
+                <span class="muted small" id="ana-turns-meta">Avg &mdash; turns</span>
+            </div>
+            <div class="ana-split-bars" id="ana-split-bars">
+                <div class="ana-split-row">
+                    <span class="ana-split-name">Autoplay</span>
+                    <svg class="ana-hbar" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true">
+                        <rect class="ana-hbar-bg" x="0" y="0" width="100" height="10" rx="5" />
+                        <rect class="ana-hbar-ap" id="ana-ap-bar" x="0" y="0" width="0" height="10" rx="5" />
+                    </svg>
+                    <strong class="ana-split-val" id="ana-ap-val">&mdash;</strong>
+                </div>
+                <div class="ana-split-row">
+                    <span class="ana-split-name">Manual</span>
+                    <svg class="ana-hbar" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true">
+                        <rect class="ana-hbar-bg" x="0" y="0" width="100" height="10" rx="5" />
+                        <rect class="ana-hbar-man" id="ana-man-bar" x="0" y="0" width="0" height="10" rx="5" />
+                    </svg>
+                    <strong class="ana-split-val" id="ana-man-val">&mdash;</strong>
+                </div>
+            </div>
+            <p class="muted small" id="ana-split-caption">&mdash;</p>
+        </article>
+
+        <article class="panel-card ana-card">
+            <div class="ana-card-head">
+                <span class="stat-label">Recent Form (Last 20)</span>
+                <span class="muted small" id="ana-form-summary">&mdash;</span>
+            </div>
+            <div class="ana-form-ribbon" id="ana-form-ribbon" aria-label="Last 20 match outcomes"></div>
+            <div class="ana-fmt-bars" id="ana-fmt-bars" aria-label="Format breakdown"></div>
+        </article>
+    </div>
+
+    <div class="ana-main-grid">
+        <aside class="panel-card ana-deck-rail" aria-label="Filter by deck">
+            <div class="ana-card-head">
+                <h3 class="ana-rail-title">Decks Played</h3>
+                <span class="muted small" id="ana-deck-count">0</span>
+            </div>
+            <p class="muted small">Select any deck to filter graphs &amp; stats.</p>
+            <ul class="ana-deck-list" id="ana-deck-list"></ul>
+        </aside>
+
+        <figure class="panel-card ana-chart-card">
+            <div class="ana-chart-top">
+                <div class="pill-group" role="group" aria-label="Chart view">
+                    <button type="button" class="pill-btn" data-chart="trend" aria-pressed="true">Win Trend</button>
+                    <button type="button" class="pill-btn" data-chart="daily" aria-pressed="false">Daily Activity</button>
+                    <button type="button" class="pill-btn" data-chart="rank" aria-pressed="false">Ladder Climb</button>
+                </div>
+                <div class="ana-hover-readout" id="ana-readout" aria-live="polite">Hover or use Left/Right keys on chart</div>
+            </div>
+            <div class="ana-svg-host" id="ana-svg-host"></div>
+            <figcaption id="ana-chart-caption" class="muted small ana-figcaption">Win trend across filtered matches.</figcaption>
+        </figure>
+    </div>
+
+    <div id="ana-collection-card" class="panel-card ana-collection-card" hidden>
+        <div class="ana-card-head">
+            <h3 class="ana-rail-title">Collection &amp; Economy</h3>
+            <span class="muted small" id="ana-collection-totals"></span>
+        </div>
+        <div class="ana-rarity-grid" id="ana-rarity-grid"></div>
+    </div>
+</section>

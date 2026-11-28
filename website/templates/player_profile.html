@@ -4,8 +4,9 @@
 {% block description %}{{ player.handle }} MTG Arena rank, match record, and shared decks on mtgacoach.com.{% endblock %}
 
 {% block head %}
-    <link rel="stylesheet" href="/static/css/profile.css?v=5">
-    <script src="/static/js/profile.js?v=5" defer></script>
+    <link rel="stylesheet" href="/static/css/profile.css?v=6">
+    <script src="/static/js/profile.js?v=6" defer></script>
+    <script src="/static/js/analytics.js?v=6" defer></script>
 {% endblock %}
 
 {% block nav %}
@@ -19,6 +20,7 @@
 <div id="profile-app"
      class="wrap profile-shell"
      data-page="player_profile"
+     data-player-handle="{{ player.handle }}"
      data-csrf="{{ csrf_token }}"
      data-signed-in="{{ '1' if signed_in else '0' }}">
 
@@ -47,6 +49,8 @@
     </header>
 
     <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+    {% include "_analytics_board.html" %}
 
     <div class="stat-grid">
         <div class="stat-card">
