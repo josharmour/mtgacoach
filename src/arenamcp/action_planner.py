@@ -165,6 +165,7 @@ from arenamcp.play_safety import (
     affordable_x,
     attack_trigger_damage,
     each_opponent_damage,
+    exact_mana_total,
     exiles_graveyard_card,
     face_burn_damage,
     filter_play_options,
@@ -8220,6 +8221,21 @@ class ActionPlanner(_ActionLegalityMixin):
             values.append(int(match.group(1)))
         return values
 
+    @staticmethod
+    def _payable_cast_max_x(game_state: dict[str, Any], card: dict[str, Any], option: Any) -> int | None:
+        """Return ``affordable_x(game_state, card)`` when the board snapshot supports the base cost."""
+        max_x = affordable_x(game_state, card)
+        if max_x is None:
+            return None
+        if option is not None and getattr(option, "payable", None) is True:
+            from arenamcp.rules_engine import RulesEngine
+
+            total = exact_mana_total(game_state)
+            base_cmc = RulesEngine._parse_cmc(str(card.get("mana_cost") or ""))
+            if total is None or total < base_cmc:
+                return None
+        return max_x
+
     def _unpayable_x_cast_concern(
         self,
         decision: Any,
@@ -8230,6 +8246,10 @@ class ActionPlanner(_ActionLegalityMixin):
         """Challenge an ``ActionsAvailable`` X-spell cast whose reasoning claims an unaffordable X."""
         if getattr(decision, "request_type", None) != "ActionsAvailable" or len(chosen or []) != 1:
             return ""
+        from arenamcp.decisions import reasoning_choice_conflict
+
+        if reasoning_choice_conflict(decision, chosen, reasoning):
+            return ""
         option = decision.find(chosen[0])
         meta = (option.meta if option is not None else None) or {}
         action_kind = str(meta.get("actionType") or "").removeprefix("ActionType_")
@@ -8238,7 +8258,7 @@ class ActionPlanner(_ActionLegalityMixin):
         card = find_source(game_state, meta)
         if not card or "{X}" not in str(card.get("mana_cost") or "").upper():
             return ""
-        max_x = affordable_x(game_state, card)
+        max_x = self._payable_cast_max_x(game_state, card, option)
         if max_x is None:
             return ""
         claimed = [v for v in self._positive_claimed_x_values(reasoning) if v > max_x]
@@ -10811,19 +10831,25 @@ class ActionPlanner(_ActionLegalityMixin):
                 note += creature_payment_note(o.meta.get("autoTapActions"), battlefield_by_id, local_seat)
             if o.meta.get("actionType") in LAND_PLAY_ACTION_TYPES:
                 note += channel_land_note(find_source(game_state, o.meta) or {})
-            if o.meta.get("actionType") == "ActionType_Cast" or action_kind in SPELL_CAST_TYPES:
-                source_card = find_source(game_state, o.meta) or {}
-                if o.payable is not False and "{X}" in str(source_card.get("mana_cost") or "").upper():
-                    max_x = affordable_x(game_state, source_card)
-                    if max_x == 0:
-                        note += (
-                            "  [X spell: max affordable X=0 right now — X-scaled effects produce 0; "
-                            "cast only if a non-X effect or cast trigger is worth it]"
-                        )
-                    elif max_x is not None:
-                        note += f"  [X spell: max affordable X={max_x} right now]"
+            source_card = (
+                find_source(game_state, o.meta) or {}
+                if o.meta.get("actionType") == "ActionType_Cast" or action_kind in SPELL_CAST_TYPES
+                else {}
+            )
+            if (
+                source_card
+                and o.payable is not False
+                and "{X}" in str(source_card.get("mana_cost") or "").upper()
+            ):
+                max_x = self._payable_cast_max_x(game_state, source_card, o)
+                if max_x == 0:
+                    note += (
+                        "  [X spell: max affordable X=0 right now — X-scaled effects produce 0; "
+                        "cast only if a non-X effect or cast trigger is worth it]"
+                    )
+                elif max_x is not None:
+                    note += f"  [X spell: max affordable X={max_x} right now]"
             if o.meta.get("actionType") == "ActionType_Cast":
-                source_card = find_source(game_state, o.meta) or {}
                 from arenamcp.legend_rule import cast_note as legend_cast_note
 
                 if payoff := aura_entry_payoff(source_card):

@@ -3840,17 +3840,11 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
 
             # Flag X-cost spells where X would be 0 — usually worthless
             has_x = "{X}" in cost or "{x}" in cost
-            if has_x and "land" not in type_line and castable == "OK":
-                if engine_casts is None:
-                    non_x_cost = cmc  # cmc already excludes X (parsed from {digit} and {color})
-                    x_value = max(0, total_mana - non_x_cost)
-                    if x_value == 0:
-                        castable = "OK,X=0"
-                else:
-                    from arenamcp.play_safety import affordable_x
-
-                    if affordable_x(game_state, card) == 0:
-                        castable = "OK,X=0"
+            if engine_casts is None and has_x and "land" not in type_line:
+                non_x_cost = cmc  # cmc already excludes X (parsed from {digit} and {color})
+                x_value = max(0, total_mana - non_x_cost)
+                if castable == "OK" and x_value == 0:
+                    castable = "OK,X=0"
 
             is_aura = "aura" in type_line and "enchantment" in type_line
             # A later triggered ability has separate targets from casting the Aura.

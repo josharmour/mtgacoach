@@ -493,17 +493,9 @@ def test_post_match_and_contrastive_x_negation_do_not_trigger_false_second_look(
         assert planner._unpayable_x_cast_concern(decision, state, ["idx:0"], reasoning) == ""
 
 
-def test_coach_tags_ok_x0_even_with_engine_casts_and_planner_prompt_shows_affordable_x():
+def test_coach_tags_ok_x0_for_local_estimates_and_planner_prompt_shows_affordable_x():
+    # Local estimate mode (no engine_casts) tags [S,OK,X=0] when only base cost {R} is available.
     state = _turn9_state(untapped_mountains=1)
-    state["legal_actions_raw"] = [
-        {
-            "actionType": "ActionType_Cast",
-            "grpId": 86852,
-            "instanceId": 454,
-            "hasAutoTap": True,
-            "autoTapActions": [{"instanceId": 458, "manaId": 0}],
-        }
-    ]
     hand_lines, _, _ = CoachEngine.__new__(CoachEngine)._format_hand_cards(
         state, ME, 1, {"R": 1, "total": 1}, [], state["battlefield"], True, "Phase_Main1", 9, []
     )
@@ -517,6 +509,20 @@ def test_coach_tags_ok_x0_even_with_engine_casts_and_planner_prompt_shows_afford
     planner = ActionPlanner(backend=backend)
     assert planner.plan_decision_options(_actions_decision(), four_mana_state) == ["idx:0"]
     assert "[X spell: max affordable X=3 right now]" in backend.prompts[0]
+
+    # When Arena marks payable=True but the snapshot lacks even the base {R}, omit the X cap note.
+    empty_board_state = _turn9_state(
+        untapped_mountains=0,
+        tapped_mountains=0,
+        extra_battlefield=[_goblin(500, turn_entered=9, haste=False)],
+        opp_life=30,
+    )
+    empty_backend = _ScriptedBackend(
+        [json.dumps({"option_ids": ["idx:0"], "reasoning": "Cast Song for X=1 using unmodeled mana."})]
+    )
+    empty_planner = ActionPlanner(backend=empty_backend)
+    assert empty_planner.plan_decision_options(_actions_decision(), empty_board_state) == ["idx:0"]
+    assert "[X spell: max affordable" not in empty_backend.prompts[0]
 
 
 def test_legacy_choose_x_and_bridge_numeric_paths_block_worthless_x0():
