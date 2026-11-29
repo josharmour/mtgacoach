@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import threading
 import time
 import uuid
 from dataclasses import replace
@@ -11,13 +10,11 @@ from dataclasses import replace
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from arenamcp import speech_journal
-from arenamcp.chatterbox_remote import HOSTED_BASE
 from arenamcp.commentary import qwen_public
 from arenamcp.commentary.config import CommentaryConfig, normalize_persona, speech_rate
 from arenamcp.commentary.contracts import TERMINAL_STATES, Epoch, SpeechCategory, Utterance
 from arenamcp.commentary.delivery import delivery_level
 from arenamcp.commentary.events import ObservationAdapter
-from arenamcp.commentary.setup import server_voices
 from arenamcp.commentary.timeline import valid_for
 from arenamcp.commentary.voices import VoicePairUnavailable, voice_pair
 from arenamcp.player_names import pronounce_players
@@ -30,14 +27,11 @@ logger = logging.getLogger(__name__)
 
 class CommentaryController(QObject):
     statusChanged = Signal(dict)
-    catalogReady = Signal(str, object)
     subtitleLine = Signal(str, str)  # text, speaker label
 
     def __init__(self, tts, send, spoken, parent=None):
         super().__init__(parent)
         self.tts, self.send, self.spoken = tts, send, spoken
-        self.catalogs, self.catalog_pending, self.catalog_retry = {}, set(), {}
-        self.catalogReady.connect(self._catalog_ready)
         settings = get_settings()
         self.config = CommentaryConfig.from_settings(settings)
         self.observation = None
@@ -63,7 +57,6 @@ class CommentaryController(QObject):
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.arbiter.tick)
         self.timer.start()
-        self._catalog(settings)
         if self.config.enabled and qwen_public.selected(settings) and not self.arbiter.muted:
             self.tts.warm_public_voice()
 
@@ -112,7 +105,7 @@ class CommentaryController(QObject):
             if threat_id not in self.private_removal_played and len(self.private_removal_played) < 100:
                 # Exact census lines are rendered on the desktop.
                 settings = get_settings()
-                if settings.get("tts_provider", "kokoro") != "kokoro" or not self.tts.private_render_ready:
+                if not self.tts.private_render_ready:
                     return
                 try:
                     pair = voice_pair(settings)
@@ -192,15 +185,11 @@ class CommentaryController(QObject):
                 }
             )
             return
-        provider = str(settings.get("tts_provider") or "kokoro")
-        if not public_only and provider != "chatterbox_remote":
-            provider = "kokoro"
         try:
             if qwen_public.selected(settings):
                 provider, pair = qwen_public.PROVIDER, qwen_public.PAIR
             else:
-                catalog = self._catalog(settings) if public_only or provider == "chatterbox_remote" else None
-                pair = voice_pair(settings, catalog, provider=provider)
+                provider, pair = "kokoro", voice_pair(settings)
             voice = pair[1 if item.role == "color_analyst" else 0]
         except VoicePairUnavailable as error:
             self.commentary_ids.add(item.utterance_id)
@@ -248,7 +237,6 @@ class CommentaryController(QObject):
             self._subtitled_uids.add(uid)
             self.subtitleLine.emit(text, "Coach")
         settings = get_settings()
-        provider = str(settings.get("tts_provider") or "kokoro")
         try:
             speed = speech_rate(settings)
             if not 0.5 <= speed <= 2:
@@ -262,10 +250,8 @@ class CommentaryController(QObject):
             category,
             self.arbiter.epoch or Epoch("desktop", 1),
             time.monotonic() + 300,
-            provider=provider,
-            voice=str(event.get("voice_id") or "af_heart")
-            if provider == "kokoro"
-            else self._chatterbox_voice(settings, provider),
+            provider="kokoro",
+            voice=str(event.get("voice_id") or "af_heart"),
             interruptible=category != SpeechCategory.WORKFLOW,
             speed=speed,
         )
@@ -273,68 +259,13 @@ class CommentaryController(QObject):
         if not self.arbiter.submit(item):
             self._status(uid, "failed")
 
-    @staticmethod
-    def _chatterbox_voice(settings, provider):
-        return str(settings.get("chatterbox_voice_override") or "server_default")
-
-    def _catalog(self, settings):
-        if not str(settings.get("tts_provider") or "").startswith("chatterbox"):
-            return None
-        supplied = settings.get("_commentary_voice_catalog")
-        if isinstance(supplied, dict):
-            return supplied
-        endpoint = HOSTED_BASE
-        api_key = str(get_settings().get("license_key") or "")
-        if endpoint in self.catalogs:
-            return self.catalogs[endpoint]
-        if (
-            endpoint
-            and endpoint not in self.catalog_pending
-            and time.monotonic() >= self.catalog_retry.get(endpoint, 0)
-        ):
-            self.catalog_pending.add(endpoint)
-
-            def read():
-                try:
-                    value = server_voices(api_key=api_key)
-                except Exception:
-                    value = None
-                try:
-                    self.catalogReady.emit(endpoint, value)
-                except RuntimeError:
-                    pass
-
-            threading.Thread(target=read, daemon=True, name="announcer-voices").start()
-        return None
-
-    def _catalog_ready(self, endpoint, value):
-        self.catalog_pending.discard(endpoint)
-        if value is None:
-            self.catalog_retry[endpoint] = time.monotonic() + 30
-            self.statusChanged.emit(
-                {
-                    "state": "voice",
-                    "message": "Can't load announcer voices. Check the speech server connection or choose Kokoro.",
-                }
-            )
-        else:
-            self.catalogs[endpoint] = value
-
     def preview(self, options):
         self.stop()
         uid = "preview:" + uuid.uuid4().hex
-        provider = str(options.get("tts_provider") or "kokoro")
+        provider = "kokoro"
         duo = options.get("autoplay_speech") == "commentary"
         try:
-            voices = (
-                voice_pair(options, self._catalog(options))
-                if duo
-                else (
-                    str(options.get("voice") or "am_adam")
-                    if provider == "kokoro"
-                    else self._chatterbox_voice(options, provider),
-                )
-            )
+            voices = voice_pair(options) if duo else (str(options.get("voice") or "am_adam"),)
         except VoicePairUnavailable as error:
             self.statusChanged.emit({"state": "voice", "message": str(error)})
             return

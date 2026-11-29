@@ -216,35 +216,6 @@ def test_real_worker_audited_protocol_and_cancellation(source):
         client.close()
 
 
-def test_local_voice_render_uses_packaged_assets_without_loading_torch(source):
-    import base64
-    import io
-    import wave
-
-    import numpy as np
-
-    from arenamcp.chatterbox_remote import SpeechCancelled
-    from arenamcp.commentary.local_voice_worker import render, validate_model
-    from arenamcp.local_chatterbox import LocalChatterboxClient
-
-    class Engine:
-        def prepare_audio(self, item):
-            assert item.voice == "mira" and item.rate == 1.2
-            return [(np.zeros(240, dtype=np.float32), 24000)]
-
-    raw = base64.b64decode(render(Engine(), {"text": "Test", "voice": "mira", "speed": 1.2}))
-    with wave.open(io.BytesIO(raw)) as wav:
-        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (24000, 1, 2)
-    with pytest.raises(ValueError):
-        validate_model("/tmp", "main")
-    client = LocalChatterboxClient()
-    cancelled = threading.Event()
-    cancelled.set()
-    with pytest.raises(SpeechCancelled):
-        client._wait(cancelled, 0.1)
-    assert not client.failed
-
-
 def test_worker_public_strategic_tail_survives_unrelated_private_draw(source):
     import copy
 

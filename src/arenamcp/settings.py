@@ -58,8 +58,6 @@ DEFAULTS = {
     "muted": False,
     "auto_speak": True,
     "kokoro_expressive_blend": True,
-    "chatterbox_fallback_to_kokoro": True,
-    "chatterbox_direct_url": "",
     # Generate + inject a per-deck strategy brief at match start (one LLM
     # call per match, background thread). Without it the in-game advisor is
     # strategy-blind — e.g. it told Josh to cast Ephemerate on a random
@@ -110,7 +108,8 @@ DEFAULTS = {
     "discord_handle": "",
     "tts_server_url": "",
     "tts_mode": "auto",
-    # Independent provider selection; Kokoro settings/voice remain intact.
+    # Chatterbox was removed; Kokoro is the only TTS provider (kept for
+    # settings-file compatibility, mirroring "mode": "online").
     "tts_provider": "kokoro",
     "autoplay_speech": "actions",
     "commentary_persona": "technical",
@@ -124,15 +123,6 @@ DEFAULTS = {
     "commentary_aoa_source": "",
     "commentary_public_voice": "kokoro",
     "commentary_kokoro_analyst": "am_onyx",
-    "commentary_chatterbox_analyst": "mira",
-    "chatterbox_speed": 1.0,
-    "chatterbox_local_python": "",
-    "chatterbox_model_dir": "",
-    "chatterbox_model_revision": "749d1c1a46eb10492095d68fbcf55691ccf137cd",
-    "chatterbox_device": "cpu",
-    "chatterbox_server_url": "",
-    "chatterbox_key_file": "",
-    "chatterbox_voice": "atlas",
     "tts_lag_threshold_ms": 1000,
     # Language for TTS and STT (e.g., "en", "nl", "es", "fr", "de", "ja")
     "language": "en",
@@ -184,6 +174,21 @@ _OLD_KEYS = {
     "api_url",
     "api_key",
     "known_backends",
+    # Removed Chatterbox voice engine keys.
+    "chatterbox_fallback_to_kokoro",
+    "chatterbox_direct_url",
+    "commentary_chatterbox_analyst",
+    "commentary_chatterbox_pair",
+    "chatterbox_speed",
+    "chatterbox_local_python",
+    "chatterbox_model_dir",
+    "chatterbox_model_revision",
+    "chatterbox_device",
+    "chatterbox_server_url",
+    "chatterbox_key_file",
+    "chatterbox_voice",
+    "chatterbox_voice_override",
+    "speech_server_chatterbox",
 }
 
 
@@ -222,6 +227,14 @@ def _migrate_mute_to_volume(data: dict) -> bool:
     return changed
 
 
+def _migrate_tts_provider(data: dict) -> bool:
+    """Normalize removed Chatterbox or non-Kokoro tts_provider selections to kokoro."""
+    if "tts_provider" in data and data["tts_provider"] != "kokoro":
+        data["tts_provider"] = "kokoro"
+        return True
+    return False
+
+
 class Settings:
     """Persistent settings manager.
 
@@ -255,20 +268,25 @@ class Settings:
                 loaded = json.load(f)
             self._removed = _migrate_settings(loaded)
             mute_migrated = _migrate_mute_to_volume(loaded)
+            provider_migrated = _migrate_tts_provider(loaded)
             # Merge with defaults (new settings get defaults)
             for key, value in loaded.items():
                 self._data[key] = value
 
-            if self._removed or mute_migrated:
+            if self._removed or mute_migrated or provider_migrated:
                 if mute_migrated:
                     self._dirty.update(
                         k for k in ("muted", "voice_volume", "commentary_muted") if k in loaded
                     )
+                if provider_migrated:
+                    self._dirty.add("tts_provider")
                 self.save()
                 if self._removed:
                     logger.info("Migrated settings: removed %s", ", ".join(sorted(self._removed)))
                 if mute_migrated:
                     logger.info("Migrated muted preference to voice_volume=0.0 for silent Subtitles")
+                if provider_migrated:
+                    logger.info("Migrated tts_provider preference to kokoro")
 
             logger.debug(f"Loaded settings from {SETTINGS_FILE}")
         except Exception as e:
@@ -350,6 +368,8 @@ class Settings:
         val = self._data.get(key, default if default is not None else DEFAULTS.get(key))
         if key == "mode" and val != "online":
             return "online"
+        if key == "tts_provider" and val != "kokoro":
+            return "kokoro"
         if key == "voice_volume":
             fallback = clamp_voice_volume(default) if default is not None else 1.0
             return clamp_voice_volume(val, default=fallback)
@@ -365,6 +385,8 @@ class Settings:
         """
         if key == "mode" and value != "online":
             value = "online"
+        elif key == "tts_provider" and value != "kokoro":
+            value = "kokoro"
         elif key == "voice_volume":
             value = clamp_voice_volume(value)
         with _SAVE_LOCK:

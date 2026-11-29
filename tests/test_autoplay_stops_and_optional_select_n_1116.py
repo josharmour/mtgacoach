@@ -1027,9 +1027,6 @@ def test_loss_safeguard_dialog_actions_and_popover_buttons(monkeypatch, tmp_path
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(MainWindow, "_start_session", lambda self: None)
-    monkeypatch.setattr(
-        "arenamcp.desktop.session_recap.SessionRecapController.offer_previous", lambda self: None
-    )
 
     win = MainWindow()
     try:

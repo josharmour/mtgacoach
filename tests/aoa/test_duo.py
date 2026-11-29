@@ -1,4 +1,4 @@
-"""Two roles, real catalog choices, factual style variants, and sequential delivery."""
+"""Two roles, Kokoro voice choices, factual style variants, and sequential delivery."""
 
 import time
 from dataclasses import replace
@@ -13,8 +13,6 @@ from arenamcp.commentary.events import ObservationAdapter
 from arenamcp.commentary.headless import deterministic
 from arenamcp.commentary.voices import VoicePairUnavailable, pair_options, voice_pair
 from arenamcp.desktop.commentary_controller import CommentaryController
-
-CATALOG = {"voices": ["atlas", "mira", "default"], "default": "atlas"}
 
 
 def observed(kind="action_observed"):
@@ -32,39 +30,21 @@ def observed(kind="action_observed"):
     return state, replace(obs, events=(event,))
 
 
-def test_automatic_pair_follows_server_default_without_old_troubleshooting_values():
-    settings = {
-        "tts_provider": "chatterbox_remote",
-        "chatterbox_voice_override": "atlas",
-        "chatterbox_voice": "mira",
-        "commentary_chatterbox_analyst": "atlas",
-    }
-    assert voice_pair(settings, CATALOG) == ("server_default", "mira")
-    assert voice_pair(settings, dict(CATALOG, default="mira")) == ("server_default", "atlas")
-    assert voice_pair(dict(settings, commentary_chatterbox_pair="mira|atlas"), CATALOG) == ("mira", "atlas")
-    assert voice_pair({"tts_provider": "chatterbox_local"}, CATALOG) == ("server_default", "mira")
-    assert voice_pair(
-        {"tts_provider": "kokoro", "voice": "af_heart", "commentary_kokoro_analyst": "af_heart"}
-    ) == ("af_heart", "am_adam")
+def test_automatic_and_custom_kokoro_pairs():
+    assert voice_pair({"tts_provider": "kokoro", "voice": "am_adam"}) == ("am_adam", "af_heart")
+    assert voice_pair({"tts_provider": "kokoro", "voice": "af_heart"}) == ("af_heart", "am_adam")
+    assert voice_pair({"commentary_kokoro_pair": "bf_emma|bm_fable"}) == ("bf_emma", "bm_fable")
+    # Legacy chatterbox setting still resolves to Kokoro pair cleanly.
+    assert voice_pair({"tts_provider": "chatterbox_remote", "voice": "am_adam"}) == ("am_adam", "af_heart")
 
 
-@pytest.mark.parametrize(
-    "catalog",
-    [None, {"voices": ["atlas"], "default": "atlas"}, {"voices": ["atlas", "mira"], "default": None}],
-)
-def test_unknown_or_single_server_voice_cannot_claim_a_distinct_pair(catalog):
+@pytest.mark.parametrize("bad_pair", ["invented|af_heart", "am_adam|am_adam", "am_adam"])
+def test_pair_selection_must_be_distinct_and_supported_kokoro_voices(bad_pair):
     with pytest.raises(VoicePairUnavailable):
-        voice_pair({"tts_provider": "chatterbox_remote"}, catalog)
-
-
-def test_pair_selection_must_be_supported_by_current_catalog():
-    with pytest.raises(VoicePairUnavailable):
-        voice_pair(
-            {"tts_provider": "chatterbox_remote", "commentary_chatterbox_pair": "invented|mira"}, CATALOG
-        )
+        voice_pair({"tts_provider": "kokoro", "commentary_kokoro_pair": bad_pair})
     assert all(
         "invented" not in label
-        for _, label, _ in pair_options({"tts_provider": "chatterbox_remote"}, CATALOG)
+        for _, label, _ in pair_options({"tts_provider": "kokoro", "voice": "am_adam"})
     )
 
 
@@ -98,10 +78,10 @@ def paired(observation, config):
 @pytest.mark.parametrize("end", ["finished", "failed", "mode", "mute", "game", "expired"])
 def test_generated_exchange_uses_distinct_voices_and_depends_on_delivery(qapp, monkeypatch, end):
     settings = {
-        "tts_provider": "chatterbox_remote",
+        "tts_provider": "kokoro",
         "autoplay_speech": "commentary",
         "speech_speed": 1.5,
-        "_commentary_voice_catalog": CATALOG,
+        "voice": "am_adam",
     }
     monkeypatch.setattr("arenamcp.desktop.commentary_controller.get_settings", lambda: settings)
     tts, sent = Tts(), []
@@ -114,7 +94,7 @@ def test_generated_exchange_uses_distinct_voices_and_depends_on_delivery(qapp, m
     c.proposal(first.to_wire(), public_only=True)
     c.proposal(second.to_wire(), public_only=True)
     assert tts.request_speech.call_count == 1
-    assert tts.request_speech.call_args.kwargs["voice_id"] == "server_default"
+    assert tts.request_speech.call_args.kwargs["voice_id"] == "am_adam"
     assert tts.request_speech.call_args.kwargs["speed"] == 1.5
     if end == "mode":
         c.configure(CommentaryConfig(mode="actions").to_wire())
@@ -127,38 +107,42 @@ def test_generated_exchange_uses_distinct_voices_and_depends_on_delivery(qapp, m
         tts.speechStatus.emit(first.utterance_id, "failed" if end == "failed" else "finished")
     assert tts.request_speech.call_count == (2 if end == "finished" else 1)
     if end == "finished":
-        assert tts.request_speech.call_args.kwargs["voice_id"] == "mira"
+        assert tts.request_speech.call_args.kwargs["voice_id"] == "af_heart"
         assert tts.request_speech.call_args.kwargs["speed"] == 1.5
     c.close()
 
 
 def test_pair_preview_is_ordered_preserves_mute_and_ignores_advice_voice(qapp, monkeypatch):
     settings = {
-        "tts_provider": "chatterbox_remote",
+        "tts_provider": "kokoro",
         "muted": True,
         "autoplay_speech": "commentary",
-        "_commentary_voice_catalog": CATALOG,
+        "voice": "am_adam",
     }
     monkeypatch.setattr("arenamcp.desktop.commentary_controller.get_settings", lambda: settings)
     tts = Tts()
     c = CommentaryController(tts, Mock(), Mock())
-    c.preview(dict(settings, commentary_chatterbox_pair="mira|atlas", commentary_persona="pro_tour"))
+    c.preview(dict(settings, commentary_kokoro_pair="bf_emma|bm_fable", commentary_persona="pro_tour"))
     assert tts.request_speech.call_count == 1
     first = tts.request_speech.call_args.kwargs
-    assert first["voice_id"] == "mira" and first["text"].endswith("?")
+    assert first["voice_id"] == "bf_emma" and first["text"].endswith("?")
     assert first["excitement"] == "normal"
     tts.speechStatus.emit(first["speech_id"], "started")
     tts.speechStatus.emit(first["speech_id"], "finished")
     second = tts.request_speech.call_args.kwargs
-    assert tts.request_speech.call_count == 2 and second["voice_id"] == "atlas"
+    assert tts.request_speech.call_count == 2 and second["voice_id"] == "bm_fable"
     tts.speechStatus.emit(second["speech_id"], "started")
     tts.speechStatus.emit(second["speech_id"], "finished")
     assert not c.preview_settings and c.arbiter.muted and settings["muted"]
     c.close()
 
 
-def test_missing_catalog_recovers_without_silently_using_one_voice(qapp, monkeypatch):
-    settings = {"tts_provider": "chatterbox_remote", "autoplay_speech": "commentary"}
+def test_invalid_pair_fails_cleanly_and_recovers_when_corrected(qapp, monkeypatch):
+    settings = {
+        "tts_provider": "kokoro",
+        "autoplay_speech": "commentary",
+        "commentary_kokoro_pair": "invented|af_heart",
+    }
     monkeypatch.setattr("arenamcp.desktop.commentary_controller.get_settings", lambda: settings)
     tts, sent = Tts(), []
     c = CommentaryController(tts, sent.append, Mock())
@@ -168,8 +152,8 @@ def test_missing_catalog_recovers_without_silently_using_one_voice(qapp, monkeyp
     c.proposal(first.to_wire(), public_only=True)
     assert not tts.request_speech.called
     assert sent[-1]["state"] == "failed"
-    settings["_commentary_voice_catalog"] = CATALOG
-    # A new exchange can recover after discovery; the failed one is not replayed.
+    settings["commentary_kokoro_pair"] = "am_adam|af_heart"
+    # A new exchange can recover once valid; the failed one is not replayed.
     first = replace(first, utterance_id="recovered")
     second = replace(second, utterance_id="recovered:analyst", anchor_id=first.utterance_id)
     c.proposal(first.to_wire(), public_only=True)
@@ -177,7 +161,7 @@ def test_missing_catalog_recovers_without_silently_using_one_voice(qapp, monkeyp
     tts.speechStatus.emit(first.utterance_id, "started")
     tts.speechStatus.emit(first.utterance_id, "finished")
     assert [call.kwargs["voice_id"] for call in tts.request_speech.call_args_list] == [
-        "server_default",
-        "mira",
+        "am_adam",
+        "af_heart",
     ]
     c.close()

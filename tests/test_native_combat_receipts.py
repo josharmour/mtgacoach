@@ -12,7 +12,6 @@ from arenamcp.autopilot_bridge import _BridgeSubmitMixin
 from arenamcp.combat_receipt import bind_combat_confirmation, bind_combat_state, record_native_combat
 from arenamcp.decision_snapshot import game_state_from_snapshot
 from arenamcp.gre_bridge import GREBridge
-from arenamcp.session_review import _choice
 
 ACTOR, OTHER, WALKER = 7201, 7202, 8103
 PLAYER = {"$h": 12, "type_": enum("Player", 1), "playerSystemSeatId_": 2}
@@ -126,7 +125,7 @@ def test_native_execution_through_bridge_handler_and_packet(tmp_path, monkeypatc
     assert [v["option_id"] for v in pending["options"]] == options
     assert row["chosen_options"] == [options[0]]
     assert row["display_receipt"]["chosen"] == packet.recent_decisions()[0]["chosen"]
-    assert "Copper Courier" in _choice(row)
+    assert any("Copper Courier" in s for s in row["display_receipt"]["chosen"])
     assert parse(game_state_from_snapshot(row["state_snapshot"])) == action
     assert "PRIVATE-CANARY" not in json.dumps(row)
     assert json.loads(packet.journal.read_text().splitlines()[-1])["entry"]["chosen_options"] == [options[0]]

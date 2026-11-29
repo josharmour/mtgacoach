@@ -7,7 +7,7 @@
 3. Open the newly installed **MTGA Coach** and choose **Tools → Setup & Repair**. For a seven-day trial, verify your email with the code Coach sends. Subscribers can enter their existing key there.
 4. Keep Coach beside Arena. Start with manual coaching, or enable autoplay once the bridge is connected. [Read the new screen and choose your voices](docs/using-coach.md).
 
-The managed app includes Python, the ArenaOnAir commentary core, and platform bridge assets. Coaching uses the hosted service at `https://api.mtgacoach.com/v1`. You do not need to install Python, Ollama, Torch, or Chatterbox model weights for the standard app. Hosted Chatterbox uses your Coach sign-in; select it in **Speech & voices** and use **Preview** to check the voice or pair.
+The managed app includes Python, the ArenaOnAir commentary core, and platform bridge assets. Coaching uses the hosted service at `https://api.mtgacoach.com/v1`. You do not need to install Python, Ollama, or Torch for the standard app; local Kokoro speech works out of the box. Open **Speech & voices** and use **Preview** to check the voice or pair.
 
 ## Platform setup
 

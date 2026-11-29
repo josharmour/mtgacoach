@@ -32,10 +32,9 @@ Open **Speech & voices** at the bottom of the window, or **Tools → Speech & vo
 
 - **Hear → Coach advice** speaks coaching suggestions.
 - **Hear → Announcers narrate the game** uses a play-by-play voice and an analyst. **Hype** adds playful reactions and rising energy at big moments; **Technical** favors measured delivery and strategic explanation. Voice selection is separate from broadcast style.
-- **Voice engine → Kokoro or Chatterbox** chooses the speech provider. The desktop Chatterbox choice uses the hosted service with your Coach sign-in; it needs no local model installation. Available voices come from that service.
-- **Preview** auditions the selected voice or both announcers without saving. Adjust speed and the voice or pair, then save your choices. **Discuss my hand and deck** controls whether announcer context includes that private game information.
+- **Preview** auditions the selected voice or both announcers without saving. Adjust speed and the voice or pair, then save your choices. Speech runs locally via Kokoro.
 
-**Stop speech** interrupts playback; it does not stop autoplay. Turn speech off in the speech dialog to keep subsequent advice or narration silent. If hosted Chatterbox is unavailable, the app reports it; retry Preview or choose Kokoro.
+**Stop speech** interrupts playback; it does not stop autoplay. Set Volume to 0% in the speech dialog to keep subsequent advice or narration silent while Subtitles keep updating.
 
 Managed packages include the ArenaOnAir core used for generated commentary. Source users need the [additional core setup](commentary.md#runtime-requirement). Commentary and coaching remain model-generated and can miss an interaction; use the observed game and the displayed assumptions to judge the advice.
 

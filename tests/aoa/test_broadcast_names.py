@@ -105,13 +105,11 @@ def test_native_generated_context_and_audit_keep_exact_identity():
     assert calls == [False, True]
 
 
-@pytest.mark.parametrize("provider", ["kokoro", "chatterbox_remote"])
-def test_desktop_pronounces_names_for_both_voice_engines_but_keeps_display(qapp, monkeypatch, provider):
+def test_desktop_pronounces_names_for_kokoro_but_keeps_display(qapp, monkeypatch):
     settings = {
-        "tts_provider": provider,
+        "tts_provider": "kokoro",
         "autoplay_speech": "commentary",
         "speech_speed": 1.5,
-        "_commentary_voice_catalog": {"voices": ["atlas", "mira"], "default": "atlas"},
     }
     monkeypatch.setattr("arenamcp.desktop.commentary_controller.get_settings", lambda: settings)
     tts, spoken = Tts(), Mock()

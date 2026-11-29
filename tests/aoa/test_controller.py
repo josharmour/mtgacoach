@@ -26,9 +26,6 @@ def controller(qapp, monkeypatch):
     tts = Tts()
     sent = []
     control = CommentaryController(tts, sent.append, lambda text: None)
-    monkeypatch.setattr(
-        control, "_catalog", lambda _: {"voices": ["atlas", "mira", "default"], "default": "atlas"}
-    )
     control.configure(CommentaryConfig(mode="commentary").to_wire())
     state = {"match_id": "m", "game_number": 1, "turn_info": {}, "zones": {}, "players": []}
     control.observe(state)
@@ -126,10 +123,10 @@ def test_finished_without_start_is_failed(controller):
 def test_preview_bypasses_mute_without_enabling_normal_speech_or_saving(controller):
     c, tts, sent, state = controller
     c.arbiter.set_muted(True)
-    options = {"tts_provider": "chatterbox_remote", "chatterbox_voice_override": ""}
+    options = {"tts_provider": "kokoro", "voice": "am_adam"}
     c.preview(options)
     call = tts.request_speech.call_args.kwargs
-    assert call["voice_id"] == "server_default"
+    assert call["voice_id"] == "am_adam"
     assert call["settings_override"] == options
     assert c.arbiter.muted
     uid = call["speech_id"]
@@ -140,21 +137,22 @@ def test_preview_bypasses_mute_without_enabling_normal_speech_or_saving(controll
     assert tts.request_speech.call_count == 1
 
 
-def test_server_default_ignores_old_pair_and_alerts_use_selected_engine(controller, monkeypatch):
+def test_legacy_chatterbox_settings_route_commentary_and_alerts_to_kokoro(controller, monkeypatch):
     c, tts, sent, state = controller
     monkeypatch.setattr(
         commentary_controller,
         "get_settings",
         lambda: {
             "tts_provider": "chatterbox_remote",
+            "voice": "am_adam",
             "chatterbox_voice": "mira",
             "commentary_chatterbox_analyst": "atlas",
         },
     )
     c.proposal(line(c).to_wire(), public_only=True)
-    assert tts.request_speech.call_args.kwargs["voice_id"] == "server_default"
+    assert tts.request_speech.call_args.kwargs["voice_id"] == "am_adam"
     c.speech({"text": "Please intervene.", "speech_category": "essential"})
-    assert tts.request_speech.call_args.kwargs["provider"] == "chatterbox_remote"
+    assert tts.request_speech.call_args.kwargs["provider"] == "kokoro"
 
 
 def test_mode_switch_cancels_advice_and_acknowledges_suppressed_workflow(controller):
@@ -168,7 +166,7 @@ def test_mode_switch_cancels_advice_and_acknowledges_suppressed_workflow(control
     assert tts.request_speech.call_count == 1
 
 
-@pytest.mark.parametrize("provider", ["kokoro", "chatterbox_local", "chatterbox_remote"])
+@pytest.mark.parametrize("provider", ["kokoro", "chatterbox_remote"])
 def test_shared_speed_applies_to_advice_narration_and_preview(controller, monkeypatch, provider):
     c, tts, sent, state = controller
     settings = {"tts_provider": provider, "speech_speed": 1.5, "voice_speed": 1.0, "chatterbox_speed": 0.8}

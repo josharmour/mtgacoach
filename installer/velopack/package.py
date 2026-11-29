@@ -22,7 +22,7 @@ COMMENTARY_CORE_COMMIT = "20d87e8c5034f247f551bef326a4ac4d7983eff9"
 
 
 def install_commentary_core(exe):
-    # Core only: speech stays with Coach's Kokoro or hosted Chatterbox path.
+    # Core only: speech stays with Coach's Kokoro path.
     run(
         "uv",
         "pip",

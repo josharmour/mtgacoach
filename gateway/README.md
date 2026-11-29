@@ -20,10 +20,9 @@ The ArenaOnAir trial API has a separate access policy. [ArenaOnAir service](../w
 
 ## Hosted Chatterbox speech
 
-Coach's Chatterbox option always calls `https://api.mtgacoach.com/v1/chatterbox/speech`
-and obtains its catalog from `/v1/chatterbox/voices`, using the existing Coach license
-key. Legacy LAN URLs, speech key files, and local Chatterbox selections are ignored
-by the desktop playback path. Kokoro remains a separate option.
+MTGA Coach desktop now uses local Kokoro speech only. The hosted endpoint
+`https://api.mtgacoach.com/v1/chatterbox/speech` and catalog `/v1/chatterbox/voices`
+remain available for ArenaOnAir and older Coach clients.
 
 The tunnel's narrow `^/v1/chatterbox/(speech|voices)$` rule precedes the existing
 `api.mtgacoach.com` catch-all and targets the R9700 service at `10.0.0.10:18767`.

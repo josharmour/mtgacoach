@@ -10,7 +10,7 @@ uv pip install --python .venv -e ".[dev,full]" -r website/requirements.txt
 uv run --no-sync mtgacoach-desktop
 ```
 
-Managed downloads bundle Python, the commentary core, and platform bridge assets. A source checkout uses the Python environment and native bridge you provision. Install the pinned [ArenaOnAir core](docs/commentary.md#runtime-requirement) in the commentary worker’s environment to enable generated analysis; selecting hosted Chatterbox does not require local Torch or speech-model weights.
+Managed downloads bundle Python, the commentary core, and platform bridge assets. A source checkout uses the Python environment and native bridge you provision. Install the pinned [ArenaOnAir core](docs/commentary.md#runtime-requirement) in the commentary worker’s environment to enable generated analysis.
 
 On the maintainer’s Mac, keep the source checkout on the network share and Python and its dependencies on the local disk. Python edits take effect on the next launch. Rebuild the [C# plugin](bepinex-plugin/README.md) when you change its source. Native Mac source users build the [IL2CPP bridge](spikes/mac-il2cpp/build.sh) separately; the managed Mac installer bundles it. Stage bridge changes with Arena closed and launch a new Arena process to load them.
 

@@ -29,16 +29,12 @@ class TtsManager(QObject):
     speechStatus = Signal(str, str)
     # Emitting from a Python worker queues delivery on this QObject's Qt thread.
     _remoteRendered = Signal(int, str, float)
-    _streamChunk = Signal(int, bytes)
-    _streamDone = Signal(int)
     _remoteFailed = Signal(int, str, str, str, float, str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._remoteRendered.connect(self._on_remote_rendered)
         self._remoteFailed.connect(self._on_remote_failed)
-        self._chatterbox_lock = threading.Lock()
-        self._remote_cancel: threading.Event | None = None
         self._remote_generation: int | None = None
         self._silent_generation: int | None = None
         self._speech_valid = lambda: True
@@ -52,8 +48,6 @@ class TtsManager(QObject):
         self._public_voice.done.connect(self._on_stream_done)
         self._public_voice.failed.connect(self._public_voice_failed)
         self._pcm_generation = -1
-        self._streamChunk.connect(self._on_stream_chunk)
-        self._streamDone.connect(self._on_stream_done)
         self._pcm.started.connect(self._on_stream_started)
         self._pcm.finished.connect(lambda: self._complete(self._pcm_generation, "finished"))
         self._pcm.failed.connect(self._on_stream_failed)
@@ -99,7 +93,6 @@ class TtsManager(QObject):
         AudioPlayback.set_volume(self._volume)
         self._pcm.set_volume(self._volume)
         self._gen_volume: dict[int, float] = {}
-        self._remote_meta: dict[int, tuple[bool, str, bool]] = {}
 
         # Tier 5: TTS Speech Worker Stall Watchdog (auto-restarts stuck worker)
         self._busy_timer = QTimer(self)
@@ -125,9 +118,6 @@ class TtsManager(QObject):
         stale = [g for g in self._gen_volume if g <= generation - 8]
         for g in stale:
             self._gen_volume.pop(g, None)
-        stale_meta = [g for g in self._remote_meta if g <= generation - 8]
-        for g in stale_meta:
-            self._remote_meta.pop(g, None)
 
     def _volume_for_generation(self, generation: int) -> float:
         return self._gen_volume.get(generation, self._volume)
@@ -224,7 +214,7 @@ class TtsManager(QObject):
     ) -> None:
         if private and (
             category != "commentary"
-            or provider not in {"kokoro", qwen_public.PROVIDER, "chatterbox_remote"}
+            or provider not in {"kokoro", qwen_public.PROVIDER}
             or (provider == "kokoro" and not self.private_render_ready)
         ):
             if speech_id:
@@ -244,10 +234,6 @@ class TtsManager(QObject):
             else clamp_voice_volume(settings_override["voice_volume"], default=self._volume)
         )
         selected = provider or str(settings.get("tts_provider") or "kokoro")
-        if private and selected == "chatterbox_remote" and settings.get("tts_provider") != selected:
-            if speech_id:
-                self.speechStatus.emit(speech_id, "failed")
-            return
         if selected == qwen_public.PROVIDER:
             preview = (
                 settings_override is not None
@@ -266,6 +252,8 @@ class TtsManager(QObject):
                 if speech_id:
                     self.speechStatus.emit(speech_id, "failed")
                 return
+        elif selected.startswith("chatterbox"):
+            selected = "kokoro"
 
         self._speech_valid = valid or (lambda: True)
         if not self._speech_valid():
@@ -273,8 +261,6 @@ class TtsManager(QObject):
                 self.speechStatus.emit(speech_id, "superseded")
             return
         self._public_voice.cancel()
-        if self._remote_cancel is not None:
-            self._remote_cancel.set()
         self._pending_request = None
         self._remote_generation = None
         self._silent_generation = None
@@ -340,32 +326,6 @@ class TtsManager(QObject):
             self._stop_playback()
             self._speak_fallback(text, speed)
             self._track_fallback(speech_id)
-            return
-        if selected.startswith("chatterbox"):
-            self._resolve_tracked("superseded")
-            direct_url = str(settings.get("chatterbox_direct_url") or "").strip()
-            fallback_enabled = bool(settings.get("chatterbox_fallback_to_kokoro", True))
-            self._request_chatterbox_speech(
-                text=text,
-                voice_id=str(settings.get("voice") or "am_adam")
-                if voice_id in {"atlas", "mira", "default", "server_default"}
-                else voice_id,
-                voice_name=str(settings.get("voice") or "am_adam")
-                if voice_id in {"atlas", "mira", "default", "server_default"}
-                else voice_name,
-                speed=float(speed),
-                api_key=str(get_settings().get("license_key") or ""),
-                chatterbox_voice=voice_id
-                if category == "commentary" or voice_id in {"atlas", "mira", "default", "server_default"}
-                else str(settings.get("chatterbox_voice_override") or "server_default"),
-                speech_id=speech_id,
-                excitement=excitement,
-                energy=energy,
-                private=private,
-                direct_url=direct_url,
-                fallback_to_kokoro=fallback_enabled,
-                request_volume=req_volume,
-            )
             return
 
         if provider is None and self._should_offload_to_remote():
@@ -474,8 +434,6 @@ class TtsManager(QObject):
 
     def stop_speech(self) -> None:
         self._public_voice.cancel()
-        if self._remote_cancel is not None:
-            self._remote_cancel.set()
         self._resolve_tracked("stopped")
         self._generation += 1
         self._pending_request = None
@@ -556,8 +514,6 @@ class TtsManager(QObject):
 
     def shutdown(self) -> None:
         self._public_voice.shutdown()
-        if self._remote_cancel is not None:
-            self._remote_cancel.set()
         self._resolve_tracked("stopped")
         self._closing = True
         self._generation += 1
@@ -636,100 +592,6 @@ class TtsManager(QObject):
 
         return False
 
-    def _request_chatterbox_speech(
-        self,
-        *,
-        text,
-        voice_id,
-        voice_name,
-        speed,
-        api_key,
-        chatterbox_voice,
-        speech_id,
-        excitement="normal",
-        energy=0.5,
-        private=False,
-        direct_url="",
-        fallback_to_kokoro=None,
-        request_volume=None,
-    ):
-        from arenamcp.settings import get_settings
-
-        self._generation += 1
-        generation = self._generation
-        self._remote_generation = generation
-        self._last_text_generation = generation
-        if request_volume is not None:
-            self._record_gen_volume(generation, float(request_volume))
-        fb_enabled = (
-            bool(get_settings().get("chatterbox_fallback_to_kokoro", True))
-            if fallback_to_kokoro is None
-            else bool(fallback_to_kokoro)
-        )
-        self._remote_meta[generation] = (bool(private), str(excitement or "normal"), fb_enabled)
-        self._pending_request = None
-        self._stop_playback()
-        self._stop_say()
-        self._track(speech_id)
-        cancelled = threading.Event()
-        self._remote_cancel = cancelled
-        if not self._chatterbox_lock.acquire(blocking=False):
-            self._on_remote_failed(
-                generation,
-                text,
-                voice_id,
-                voice_name,
-                speed,
-                "Speech renderer still busy",
-                busy_local=True,
-            )
-            return
-        self._busy = True
-        self._busy_timer.start()
-        self.status_line.emit("Streaming Chatterbox speech…")
-
-        def worker():
-            from arenamcp.chatterbox_remote import SpeechCancelled, speech_chunks, stream_hosted
-
-            extra = {"base_url": direct_url} if direct_url else {}
-            try:
-                started = time.monotonic()
-                for chunk in speech_chunks(text, limit=600):
-                    if cancelled.is_set():
-                        return
-                    if time.monotonic() - started > 60:
-                        raise RuntimeError("Speech deadline exceeded")
-                    for data in stream_hosted(
-                        api_key=api_key,
-                        text=chunk,
-                        voice=chatterbox_voice,
-                        speed=speed,
-                        cancelled=cancelled,
-                        excitement=excitement,
-                        energy=energy,
-                        **extra,
-                    ):
-                        if cancelled.is_set():
-                            return
-                        self._streamChunk.emit(generation, data)
-                self._streamDone.emit(generation)
-            except SpeechCancelled:
-                pass
-            except Exception:
-                if not cancelled.is_set():
-                    self._remoteFailed.emit(
-                        generation,
-                        text,
-                        voice_id,
-                        voice_name,
-                        speed,
-                        "Chatterbox connection or playback unavailable",
-                    )
-            finally:
-                self._chatterbox_lock.release()
-
-        threading.Thread(target=worker, daemon=True, name="chatterbox-stream").start()
-
     def warm_public_voice(self):
         self._public_voice.warm()
 
@@ -749,8 +611,6 @@ class TtsManager(QObject):
         if self._closing or generation != self._generation:
             return
         if not self._speech_valid():
-            if self._remote_cancel is not None:
-                self._remote_cancel.set()
             self._public_voice.cancel()
             self._pcm.stop()
             self._generation += 1
@@ -771,8 +631,6 @@ class TtsManager(QObject):
             self.speechStatus.emit(self._tracked[1], "started")
 
     def _on_stream_failed(self):
-        if self._remote_cancel is not None:
-            self._remote_cancel.set()
         self._generation += 1
         self._complete(self._pcm_generation, "failed")
         self._public_voice.cancel()
@@ -880,67 +738,14 @@ class TtsManager(QObject):
         voice_name: str,
         speed: float,
         err_msg: str,
-        *,
-        busy_local: bool = False,
     ) -> None:
         if self._closing or generation != self._generation:
-            self._remote_meta.pop(generation, None)
             return
         self._busy = False
         self._busy_timer.stop()
         self._remote_generation = None
         if not self._speech_valid():
-            self._remote_meta.pop(generation, None)
             self._complete(generation, "superseded")
-            return
-        if getattr(self, "_selected_provider", "kokoro").startswith("chatterbox"):
-            from arenamcp.commentary.delivery import kokoro_delivery
-            from arenamcp.settings import get_settings
-
-            default_fb = bool(get_settings().get("chatterbox_fallback_to_kokoro", True))
-            is_private, req_excitement, fallback_enabled = self._remote_meta.pop(
-                generation, (False, "normal", default_fb)
-            )
-            self._pcm.stop()
-            if self._remote_cancel is not None:
-                self._remote_cancel.set()
-
-            can_fallback = (
-                not busy_local
-                and fallback_enabled
-                and not self._worker_failed
-                and (not is_private or self.private_render_ready)
-            )
-            if can_fallback and not is_private and not self.is_running:
-                try:
-                    self.start()
-                except Exception:
-                    self._worker_failed = True
-                    can_fallback = False
-
-            if can_fallback:
-                self.status_line.emit("Chatterbox unavailable — falling back to local Kokoro.")
-                fb_text, fb_speed = kokoro_delivery(text, speed, req_excitement)
-                self._last_text = "" if is_private else fb_text
-                self._last_speed = float(fb_speed)
-                self._last_text_generation = generation
-                self._pending_request = {
-                    "cmd": "render",
-                    **({"private": True} if is_private else {}),
-                    "generation": generation,
-                    "text": fb_text,
-                    "voice_id": voice_id,
-                    "voice_name": voice_name,
-                    "speed": float(fb_speed),
-                    "excitement": req_excitement,
-                }
-                self._dispatch_pending()
-                return
-
-            self.error_line.emit(
-                f"Chatterbox unavailable: {err_msg} Try Preview again or choose Kokoro in Speech & voices."
-            )
-            self._complete(generation, "failed")
             return
         self.error_line.emit(f"Speech synthesis failed: {err_msg} — falling back to Kokoro/system voice")
         if not self._worker_failed and not self.is_running:

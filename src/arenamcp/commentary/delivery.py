@@ -31,8 +31,8 @@ def event_excitement(event):
 
 
 def kokoro_delivery(text, speed, excitement):
-    # Kokoro has no emotion input. Modest cadence and punctuation changes use
-    # its supported controls; Chatterbox receives the actual emotion separately.
+    # Kokoro has no emotion input, so modest cadence and punctuation changes
+    # convey delivery intensity within its supported controls.
     cadence = {"calm": 0.97, "normal": 1.0, "tense": 1.03, "electric": 1.06}[excitement]
     if excitement == "electric" and text.endswith("."):
         text = text[:-1] + "!"

@@ -246,11 +246,10 @@ def test_private_projection_never_writes_the_line_to_the_engine_log(booth, caplo
     assert public.text in caplog.text
 
 
-@pytest.mark.parametrize("provider", ["kokoro", "chatterbox"])
-def test_public_mode_discards_late_private_proposals_for_every_voice(booth, provider):
+def test_public_mode_discards_late_private_proposals(booth):
     control, tts, settings, _, sent = booth
     control.config = replace(control.config, private_information=False)  # Public-only projection.
-    settings.update(tts_provider=provider, commentary_public_voice="kokoro")
+    settings.update(tts_provider="kokoro", commentary_public_voice="kokoro")
     spoken = Mock()
     control.spoken = spoken
     item = replace(line(control), text="Synthetic private draw.")
@@ -300,7 +299,6 @@ def test_real_settings_route_private_proposals_to_local_voice(
         prefs.set(key, value, save=False)
     monkeypatch.setattr("arenamcp.desktop.commentary_controller.get_settings", lambda: prefs)
     control.config = replace(control.config, private_information=True)
-    control._catalog = Mock(side_effect=AssertionError("Private mode must not consult a speech server"))
     control.spoken = Mock()
     request = Mock()
     monkeypatch.setattr(tts, "request_speech", request)
@@ -323,7 +321,6 @@ def test_real_settings_route_private_proposals_to_local_voice(
     tts.speechStatus.emit(item.utterance_id, "finished")
     assert [s["state"] for s in sent][-2:] == ["started", "finished"]
     control.spoken.assert_not_called()
-    control._catalog.assert_not_called()
     assert prefs.get("tts_provider") == "kokoro"
 
 
@@ -481,18 +478,3 @@ def test_real_grounded_opening_waits_behind_advice_then_delivers_both_roles_once
     tts.speechStatus.emit(tail_id, "finished")
     assert [u for u, state in feedback if state == "finished"] == [lead.utterance_id, tail_id]
     assert next(iter(service.openings.values()))["finished"] == {"play_by_play", "color_analyst"}
-
-
-def test_selected_hosted_voice_also_renders_player_perspective(booth, monkeypatch):
-    control, tts, settings, _, _ = booth
-    settings.update(
-        tts_provider="chatterbox_remote",
-        _commentary_voice_catalog={"voices": ["atlas", "mira"], "default": "atlas"},
-    )
-    hosted = Mock()
-    monkeypatch.setattr(tts, "_request_chatterbox_speech", hosted)
-    item = replace(line(control, role="color_analyst"), text="A known card in your hand.")
-    control.proposal(item.to_wire(), public_only=False)
-    assert hosted.call_args.kwargs["text"] == item.text
-    assert hosted.call_args.kwargs["chatterbox_voice"] == "mira"
-    tts._should_offload_to_remote.assert_not_called()

@@ -360,7 +360,7 @@ def test_private_only_local_voice_no_history_cancel_on_revocation(qapp, monkeypa
         c.observe(s, private_removal=f)
         assert tts.request_speech.call_count == 1
         c.configure(CommentaryConfig(mode="commentary", private_information=True).to_wire())
-        settings["tts_provider"] = "chatterbox"
+        tts.private_render_ready = False
         s2 = deepcopy(s)
         s2["match_id"] = "new"
         c.observe(s2, private_removal={**f, "match_id": "new"})
@@ -484,7 +484,6 @@ def test_tts_manager_requires_capable_local_worker_and_skips_os_fallback(qapp, m
     manager._speak_via_say = Mock()
     manager._speak_fallback = Mock()
     manager._request_remote_speech = Mock()
-    manager._request_chatterbox_speech = Mock()
     valid = True
     manager._handle_stdout_line('{"type":"ready"}')
     assert not manager.private_render_ready
@@ -525,7 +524,6 @@ def test_tts_manager_requires_capable_local_worker_and_skips_os_fallback(qapp, m
     manager._speak_via_say.assert_not_called()
     manager._speak_fallback.assert_not_called()
     manager._request_remote_speech.assert_not_called()
-    manager._request_chatterbox_speech.assert_not_called()
     manager._process = None
 
 

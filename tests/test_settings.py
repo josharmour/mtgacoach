@@ -119,3 +119,51 @@ def test_legacy_muted_preference_migrates_to_zero_volume():
     unmuted = Settings()
     assert unmuted.get("muted") is False
     assert unmuted.get("voice_volume") == 0.7
+
+
+def test_legacy_chatterbox_keys_and_provider_migrate_to_kokoro(caplog):
+    path = settings_module.SETTINGS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_cb = {
+        "tts_provider": "chatterbox_remote",
+        "chatterbox_fallback_to_kokoro": True,
+        "chatterbox_direct_url": "http://198.51.100.10:18767",
+        "commentary_chatterbox_analyst": "mira",
+        "commentary_chatterbox_pair": "mira|atlas",
+        "chatterbox_speed": 1.25,
+        "chatterbox_local_python": "/tmp/py",
+        "chatterbox_model_dir": "/tmp/model",
+        "chatterbox_model_revision": "abc",
+        "chatterbox_device": "cpu",
+        "chatterbox_server_url": "https://api.mtgacoach.com/v1/chatterbox/speech",
+        "chatterbox_key_file": "/tmp/key",
+        "chatterbox_voice": "atlas",
+        "chatterbox_voice_override": "mira",
+        "speech_server_chatterbox": True,
+        "voice": "af_heart",
+    }
+    path.write_text(json.dumps(legacy_cb))
+
+    with caplog.at_level(logging.INFO, logger="arenamcp.settings"):
+        migrated = Settings()
+
+    assert migrated.get("tts_provider") == "kokoro"
+    assert migrated.get("voice") == "af_heart"
+    on_disk = json.loads(path.read_text())
+    assert on_disk["tts_provider"] == "kokoro"
+    for key in legacy_cb:
+        if key not in ("tts_provider", "voice"):
+            assert key not in on_disk
+            assert key not in migrated._data
+
+    # Runtime get/set also keep tts_provider normalized to kokoro.
+    migrated.set("tts_provider", "chatterbox_remote")
+    assert migrated.get("tts_provider") == "kokoro"
+    assert json.loads(path.read_text())["tts_provider"] == "kokoro"
+
+    # Opposite control: a clean Kokoro config does not trigger provider migration.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="arenamcp.settings"):
+        clean = Settings()
+    assert "Migrated tts_provider" not in caplog.text
+    assert clean.get("tts_provider") == "kokoro"

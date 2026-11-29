@@ -1,6 +1,6 @@
 # Commentary and speech development
 
-The desktop’s **Speech & voices** controls select spoken Coach advice or two ArenaOnAir announcers. The commentary engine consumes observed game events and available coaching explanations. Player decisions and urgent prompts take priority over background narration. The desktop’s Chatterbox choice uses hosted speech with the Coach sign-in; no local Torch installation or model download is required. See the [user guide](using-coach.md#choose-what-you-hear) for Hype/Technical, voice pairs, and Preview. The optional local Chatterbox developer runtime has a separate [setup](../runtime/chatterbox/README.md).
+The desktop’s **Speech & voices** controls select spoken Coach advice or two ArenaOnAir announcers. The commentary engine consumes observed game events and available coaching explanations. Player decisions and urgent prompts take priority over background narration. Desktop speech uses local Kokoro synthesis (plus an optional on-device Apple Silicon announcer pack when installed); no Torch installation is required. See the [user guide](using-coach.md#choose-what-you-hear) for Hype/Technical, voice pairs, and Preview.
 
 ## Broadcast behavior
 
@@ -36,12 +36,9 @@ proposals and failed/interrupted playback, so actual output can be reviewed.
 
 Excitement now survives worker IPC and desktop scheduling. Technical caps
 delivery at normal; Hype allows electric calls and tense analyst replies.
-Chatterbox receives the explicit tier and energy (0.3/0.5/0.65/0.8). The server's
-installed engine determines whether that uses expressive Original synthesis or
-Turbo's punctuation/cadence treatment. Local Turbo receives the tier through
-its native utterance. Kokoro has no emotion parameter, so it uses modest
-cadence changes and punctuation. Speed remains the user-selected base; pitch
-and volume are not artificially boosted.
+Kokoro has no emotion parameter, so it uses modest cadence changes and
+punctuation. Speed remains the user-selected base; pitch and volume are not
+artificially boosted.
 
 ## Runtime requirement
 
@@ -61,8 +58,8 @@ local speech models:
 python -m pip install https://github.com/josharmour/arenaonair/archive/20d87e8c5034f247f551bef326a4ac4d7983eff9.zip
 ```
 
-The core requires Python 3.11 or newer. Its Torch/Chatterbox extras are not needed
-when speech uses Kokoro or the hosted service.
+The core requires Python 3.11 or newer. Its Torch extras are not needed
+when speech uses Kokoro.
 
 ## Coverage research and local evidence
 
