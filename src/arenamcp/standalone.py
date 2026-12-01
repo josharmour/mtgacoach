@@ -2344,7 +2344,9 @@ class StandaloneCoach(
                     # Note: _post_match_analysis_text is NOT cleared here —
                     # it persists until F7 is pressed or a new analysis replaces it.
                     self._tempo_tracker.reset()
-                    self._replay_recorder.reset()
+                    recorder = getattr(self, "_replay_recorder", None)
+                    if recorder is not None:
+                        recorder.reset()
                     self._missed_decisions = []
                     self._recent_gre_log.clear()
                     self._vlm_card_cache.clear()
@@ -2431,7 +2433,9 @@ class StandaloneCoach(
                     # Note: _post_match_analysis_text is NOT cleared here —
                     # it persists until F7 is pressed or a new analysis replaces it.
                     self._tempo_tracker.reset()
-                    self._replay_recorder.reset()
+                    recorder = getattr(self, "_replay_recorder", None)
+                    if recorder is not None:
+                        recorder.reset()
                     self._missed_decisions = []
                     self._recent_gre_log.clear()
                     self._vlm_card_cache.clear()
@@ -2451,9 +2455,15 @@ class StandaloneCoach(
                 # Record lightweight board transitions after game-end / match-boundary
                 # handling so a new match's first frame never wipes the previous match
                 # before upload and finished-match frames do not repopulate a reset recorder.
-                if isinstance(curr_state, dict) and curr_match_id and not match_finished:
+                recorder = getattr(self, "_replay_recorder", None)
+                if (
+                    recorder is not None
+                    and isinstance(curr_state, dict)
+                    and curr_match_id
+                    and not match_finished
+                ):
                     with contextlib.suppress(Exception):
-                        self._replay_recorder.record_snapshot(curr_state)
+                        recorder.record_snapshot(curr_state)
                 # An armed engine reload completes only at a safe boundary;
                 # cancellation keeps the current engine running.
                 if self._engine_reload_checkpoint_due(curr_state):
