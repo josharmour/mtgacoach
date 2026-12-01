@@ -1,7 +1,15 @@
+import logging
 import warnings
 from typing import Optional
 
 warnings.filterwarnings("ignore", module="pydantic_settings")
+
+try:
+    from arenamcp.http_tls import install_urllib_tls
+
+    install_urllib_tls()
+except Exception as exc:
+    logging.getLogger(__name__).warning("Failed to install urllib TLS opener: %s", exc)
 
 from arenamcp.card_db import (
     CardDatabase,

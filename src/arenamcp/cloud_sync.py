@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
+import hashlib
 import json
 import logging
 import os
@@ -386,6 +388,7 @@ def push_sync_payload(
     ranks: dict[str, Any] | None = None,
     collection_payload: dict[str, Any] | None = None,
     decks: Any = None,
+    arena_account_id: str | None = None,
     database: Any = None,
     license_key: str | None = None,
     base_url: str | None = None,
@@ -394,6 +397,15 @@ def push_sync_payload(
     """Synchronously push matches, ranks, collection, and decks to mtgacoach.com."""
     payload: dict[str, Any] = {}
     catalog: list[dict[str, Any]] = []
+    acct_raw = str(arena_account_id or "").strip()
+    if not acct_raw and matches:
+        for m in matches:
+            cand = m.get("local_account_id") if isinstance(m, dict) else getattr(m, "local_account_id", "")
+            if cand:
+                acct_raw = str(cand).strip()
+                break
+    if acct_raw:
+        payload["arena_account_id"] = hashlib.sha256(acct_raw.encode("utf-8")).hexdigest()[:24]
     if matches:
         payload["matches"] = [_serialize_match(m) for m in matches]
     if ranks:
@@ -425,7 +437,21 @@ def push_sync_payload(
     )
     if status != 200:
         return {"ok": False, "status_code": status, **data}
+    _cache_replay_mode(data.get("replay_mode"))
     return data
+
+
+def _cache_replay_mode(mode: Any) -> None:
+    """Persist server-confirmed account replay_mode into local settings."""
+    val = str(mode or "").strip().lower()
+    if val not in ("off", "autopilot", "all"):
+        return
+    with contextlib.suppress(Exception):
+        from arenamcp.settings import get_settings
+
+        settings = get_settings()
+        if str(settings.get("replay_mode", "off") or "off").strip().lower() != val:
+            settings.set("replay_mode", val)
 
 
 def _latest_rank_snapshot() -> dict[str, Any] | None:
@@ -457,6 +483,57 @@ def sync_match_async(record: Any, rank_snapshot: dict[str, Any] | None = None) -
             push_sync_payload(matches=[record], ranks=ranks)
 
     threading.Thread(target=_work, name="cloud-sync-match", daemon=True).start()
+
+
+def upload_replay(
+    payload: dict[str, Any],
+    *,
+    license_key: str | None = None,
+    base_url: str | None = None,
+    opener: Opener | None = None,
+) -> dict[str, Any]:
+    """Upload a gzip-compressed lightweight match replay to ``POST /v1/replays``."""
+    key = (license_key if license_key is not None else _license_key()).strip()
+    if not key:
+        return {"ok": False, "error": "No license or trial key configured."}
+    base = (base_url or _website_base()).rstrip("/")
+    raw = gzip.compress(
+        json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+    )
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        "Authorization": f"Bearer {key}",
+    }
+    headers.update(get_client_headers())
+    fn = opener or _default_opener
+    status, text = fn("POST", f"{base}/v1/replays", raw, headers)
+    try:
+        data = json.loads(text) if text else {}
+    except ValueError:
+        data = {"detail": text[:200]} if text else {}
+    if not isinstance(data, dict):
+        data = {"data": data}
+    if status != 200:
+        return {"ok": False, "status_code": status, **data}
+    if data.get("replay_mode"):
+        _cache_replay_mode(data.get("replay_mode"))
+    return data
+
+
+def upload_replay_async(payload: dict[str, Any]) -> None:
+    """Fire-and-forget background upload of a lightweight match replay."""
+    if not is_cloud_sync_enabled() or not _license_key() or not isinstance(payload, dict):
+        return
+
+    def _work() -> None:
+        with contextlib.suppress(Exception):
+            res = upload_replay(payload)
+            if res.get("ok") and not res.get("skipped") and res.get("url"):
+                logger.info("[REPLAY] uploaded lightweight replay: %s", res["url"])
+
+    threading.Thread(target=_work, name="cloud-sync-replay", daemon=True).start()
 
 
 def sync_collection_and_decks_async(
@@ -580,6 +657,9 @@ def fetch_profile_me(
     )
     if status != 200:
         return {"ok": False, "error": data.get("detail") or data.get("error") or f"HTTP {status}"}
+    prof = data.get("profile")
+    if isinstance(prof, dict):
+        _cache_replay_mode(prof.get("replay_mode"))
     return {"ok": True, **data}
 
 
@@ -588,6 +668,7 @@ def update_profile_settings(
     display_name: str | None = None,
     leaderboard_opt_in: bool | None = None,
     discord_handle: str | None = None,
+    replay_mode: str | None = None,
     license_key: str | None = None,
     base_url: str | None = None,
     opener: Opener | None = None,
@@ -599,6 +680,8 @@ def update_profile_settings(
         payload["leaderboard_opt_in"] = bool(leaderboard_opt_in)
     if discord_handle is not None:
         payload["discord_handle"] = discord_handle
+    if replay_mode is not None:
+        payload["replay_mode"] = str(replay_mode).strip().lower()
     status, data = _api_call(
         "PATCH",
         "/v1/profile/settings",
@@ -609,6 +692,9 @@ def update_profile_settings(
     )
     if status != 200:
         return {"ok": False, "error": data.get("detail") or data.get("error") or f"HTTP {status}"}
+    prof = data.get("profile")
+    if isinstance(prof, dict):
+        _cache_replay_mode(prof.get("replay_mode"))
     return data
 
 

@@ -522,3 +522,51 @@ def test_fixed_discord_threads_excluded_from_duplicates(tmp_path, monkeypatch):
     with db_mod.get_db() as conn:
         row = conn.execute("SELECT status FROM bug_reports WHERE bug_id = 'BUG-OLD12345'").fetchone()
         assert row["status"] == "closed"
+
+
+def test_bug_report_rejects_gzip_bomb_and_handles_non_dict_game_state(tmp_path, monkeypatch):
+    """Finding 6: non-dict game_state never 500s and oversized gzip payloads return 413."""
+    import base64
+    import gzip
+
+    fake_client, posted = _make_fake_discord(
+        members=[
+            {"user": {"id": "244670121795125250", "username": "__armour__", "bot": False}, "nick": "ARMOUR"}
+        ],
+    )
+    app_mod, db_mod, _state, bug_reports, _match_bundles = _setup_website(tmp_path, monkeypatch, fake_client)
+    _seed_subscriber(db_mod, "sk-patron-armour", "arm@example.com")
+    client = TestClient(app_mod.app)
+
+    # Non-dict game_state in report_gz_b64 must not raise AttributeError (500)
+    bad_gs_gz = gzip.compress(json.dumps({"game_state": "corrupt-string"}).encode("utf-8"))
+    ok_resp = client.post(
+        "/api/bug-reports",
+        headers={"Authorization": "Bearer sk-patron-armour"},
+        json={
+            "title": "Non-dict game state handling",
+            "note": "Ensuring corrupt game_state string does not crash endpoint.",
+            "category": "desktop",
+            "discord_handle": "__armour__",
+            "report_gz_b64": base64.b64encode(bad_gs_gz).decode("ascii"),
+        },
+    )
+    assert ok_resp.status_code == 201, ok_resp.text
+    assert len(posted) == 1
+
+    # Gzip bomb exceeding MAX_REPORT_JSON_BYTES must return 413
+    bomb_raw = b'{"pad":"' + (b"B" * (bug_reports.MAX_REPORT_JSON_BYTES + 4096)) + b'"}'
+    bomb_gz = gzip.compress(bomb_raw)
+    assert len(bomb_gz) < bug_reports.MAX_REPORT_GZ_BYTES
+    bomb_resp = client.post(
+        "/api/bug-reports",
+        headers={"Authorization": "Bearer sk-patron-armour"},
+        json={
+            "title": "Oversized gzip payload",
+            "note": "Should be rejected by capped decompression.",
+            "category": "desktop",
+            "discord_handle": "__armour__",
+            "report_gz_b64": base64.b64encode(bomb_gz).decode("ascii"),
+        },
+    )
+    assert bomb_resp.status_code == 413

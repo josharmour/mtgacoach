@@ -137,10 +137,20 @@ class LeaderboardTab(QWidget):
         self.handle_input.setPlaceholderText("Public leaderboard handle (2–32 chars)")
         self.handle_input.setMaxLength(32)
         self.opt_in_check = QCheckBox("Show me on leaderboard")
-        self.save_settings_btn = QPushButton("Save handle")
+        self.replay_mode_combo = QComboBox()
+        self.replay_mode_combo.setAccessibleName("Match replay opt-in")
+        self.replay_mode_combo.addItem("Replays: Off", "off")
+        self.replay_mode_combo.addItem("Replays: Autopilot", "autopilot")
+        self.replay_mode_combo.addItem("Replays: All matches", "all")
+        self.replay_mode_combo.setToolTip(
+            "Subscriber opt-in: publish lightweight turn-by-turn match replays on mtgacoach.com."
+        )
+        self.replay_mode_combo.setEnabled(False)
+        self.save_settings_btn = QPushButton("Save settings")
         self.save_settings_btn.clicked.connect(self.save_profile_settings)
         opt_row.addWidget(self.handle_input, 1)
         opt_row.addWidget(self.opt_in_check)
+        opt_row.addWidget(self.replay_mode_combo)
         opt_row.addWidget(self.save_settings_btn)
         lay.addLayout(opt_row)
 
@@ -283,6 +293,11 @@ class LeaderboardTab(QWidget):
             prof = prof_wrap.get("profile") or {}
             self.handle_input.setText(str(prof.get("display_name") or ""))
             self.opt_in_check.setChecked(bool(prof.get("leaderboard_opt_in")))
+            is_patron = bool(prof.get("is_patron"))
+            self.replay_mode_combo.setEnabled(is_patron)
+            rmode = str(prof.get("replay_mode") or "off").strip().lower()
+            idx = self.replay_mode_combo.findData(rmode)
+            self.replay_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
             discord_info = prof_wrap.get("discord") or {}
             url = str(discord_info.get("invite_url") or "").strip()
             if url:
@@ -461,9 +476,16 @@ class LeaderboardTab(QWidget):
     def save_profile_settings(self) -> None:
         handle = self.handle_input.text().strip()
         opt_in = self.opt_in_check.isChecked()
+        replay_mode = (
+            str(self.replay_mode_combo.currentData() or "off") if self.replay_mode_combo.isEnabled() else None
+        )
         self.save_settings_btn.setEnabled(False)
         self._run_async(
-            lambda: cloud_sync.update_profile_settings(display_name=handle, leaderboard_opt_in=opt_in),
+            lambda: cloud_sync.update_profile_settings(
+                display_name=handle,
+                leaderboard_opt_in=opt_in,
+                replay_mode=replay_mode,
+            ),
             self._on_settings_saved,
         )
 

@@ -522,25 +522,90 @@
         }
 
         if (state.chart === "rank") {
-            var ranked = matches.filter(function (m) { return m.rank_score > 0; });
-            if (ranked.length < 2) {
+            var fmtRankFromScore = function (v) {
+                if (v > 1100) return "Mythic #" + Math.max(1, Math.round((2000 - v) * 2));
+                if (v >= 1000) return "Mythic " + Math.min(100, Math.round(v - 1000)) + "%";
+                var tiers = [
+                    [500, "Diamond"],
+                    [400, "Platinum"],
+                    [300, "Gold"],
+                    [200, "Silver"],
+                    [100, "Bronze"],
+                ];
+                for (var t = 0; t < tiers.length; t++) {
+                    if (v >= tiers[t][0]) {
+                        var rem = Math.max(0, Math.min(99, v - tiers[t][0]));
+                        var tierNum = Math.max(1, Math.min(4, 4 - Math.floor(rem / 25)));
+                        return tiers[t][1] + " " + tierNum;
+                    }
+                }
+                return "Bronze 4";
+            };
+
+            var exactRanked = matches.filter(function (m) { return m.rank_score > 0; });
+            var rPts = [];
+            var estimated = false;
+            var anchorLabel = (
+                state.fmt === "limited"
+                    ? (state.raw && state.raw.limited_rank)
+                    : (state.raw && state.raw.constructed_rank)
+            ) || "";
+            var anchorScore = Number(
+                state.fmt === "limited"
+                    ? (state.raw && state.raw.limited_rank_score)
+                    : (state.raw && state.raw.constructed_rank_score)
+            ) || 0;
+
+            if (exactRanked.length >= 2) {
+                rPts = exactRanked.map(function (m, idx) {
+                    return {
+                        y: m.rank_score,
+                        xLabel: fmtShortDate(m.ts),
+                        readout: fmtShortDate(m.ts) + " · " + (m.rank_label || fmtRankFromScore(m.rank_score)) + " · " + (m.win ? "Win" : "Loss") + " (" + m.deck + ") [Game " + (idx + 1) + "]",
+                    };
+                });
+            } else {
+                var rankedPool = matches.filter(function (m) {
+                    if (state.fmt === "limited") return m.fmt === "limited";
+                    return Boolean(m.ranked) || m.rank_score > 0;
+                });
+                if (exactRanked.length === 1 && anchorScore <= 0) {
+                    anchorScore = exactRanked[0].rank_score;
+                    anchorLabel = exactRanked[0].rank_label || fmtRankFromScore(anchorScore);
+                }
+                if (rankedPool.length >= 2 && anchorScore > 0) {
+                    estimated = true;
+                    var scores = new Array(rankedPool.length);
+                    var cur = anchorScore;
+                    for (var i = rankedPool.length - 1; i >= 0; i--) {
+                        if (rankedPool[i].rank_score > 0) {
+                            cur = rankedPool[i].rank_score;
+                        }
+                        scores[i] = cur;
+                        var step = cur >= 1000 ? 2.0 : 8.0;
+                        // Walk backward from the outcome of match i to the rank before match i
+                        cur = rankedPool[i].win ? Math.max(100, cur - step) : Math.min(1099, cur + step);
+                    }
+                    rPts = rankedPool.map(function (m, idx) {
+                        var sc = scores[idx];
+                        var lbl = m.rank_label || ("~" + fmtRankFromScore(sc));
+                        return {
+                            y: sc,
+                            xLabel: fmtShortDate(m.ts),
+                            readout: fmtShortDate(m.ts) + " · " + lbl + " · " + (m.win ? "Win" : "Loss") + " (" + m.deck + ") [Game " + (idx + 1) + "]",
+                        };
+                    });
+                }
+            }
+
+            if (rPts.length < 2) {
                 clear(svgHost);
-                svgHost.appendChild(el("div", "ana-empty-note", "Per-match rank snapshots start recording automatically on new ranked matches — check back after 2+ ranked games."));
-                readoutEl.textContent = (
-                    state.fmt === "limited"
-                        ? (state.raw && state.raw.limited_rank)
-                        : (state.raw && state.raw.constructed_rank)
-                ) || "Unranked";
+                svgHost.appendChild(el("div", "ana-empty-note", "Play 2+ ranked Ladder or Limited matches with Coach synced to view your ladder climb."));
+                readoutEl.textContent = anchorLabel || "Unranked";
                 chartCaption.textContent = "Ladder rank progression across synced ranked games.";
                 return;
             }
-            var rPts = ranked.map(function (m, idx) {
-                return {
-                    y: m.rank_score,
-                    xLabel: fmtShortDate(m.ts),
-                    readout: fmtShortDate(m.ts) + " · " + m.rank_label + " · " + (m.win ? "Win" : "Loss") + " (" + m.deck + ") [Game " + (idx + 1) + "]",
-                };
-            });
+
             renderLineChart(rPts, {
                 areaClass: "ana-area-rank",
                 lineClass: "ana-line-main",
@@ -555,7 +620,9 @@
                     return "Brz";
                 },
             });
-            chartCaption.textContent = "Ladder rank progression across " + rPts.length + " ranked matches.";
+            chartCaption.textContent = estimated
+                ? ("Estimated ladder climb across " + rPts.length + " ranked matches anchored at " + (anchorLabel || fmtRankFromScore(anchorScore)) + " (exact per-match snapshots record on new ranked games).")
+                : ("Ladder rank progression across " + rPts.length + " ranked matches.");
             return;
         }
 

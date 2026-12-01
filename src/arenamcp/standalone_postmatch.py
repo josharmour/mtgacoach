@@ -1124,6 +1124,10 @@ class _PostMatchMixin(LossStreakMixin):
             cloud_sync.sync_match_async(rec)
         except Exception as error:
             logger.debug("Cloud match sync skipped: %s", error)
+        try:
+            self._maybe_upload_light_replay(rec, final_state)
+        except Exception as error:
+            logger.debug("Match replay upload skipped: %s", error)
         brief = None
         try:
             brief = self._emit_between_match_brief(history, rec)
@@ -1133,6 +1137,42 @@ class _PostMatchMixin(LossStreakMixin):
             self._offer_deck_building(history, rec, brief=brief)
         except Exception as error:
             logger.debug("Deck-building invitation unavailable: %s", error)
+
+    def _maybe_upload_light_replay(self, rec, final_state) -> None:
+        """Upload a compact replay when the subscriber opted in for this match mode."""
+        from arenamcp import cloud_sync
+        from arenamcp.match_replay import should_upload_replay
+
+        replay_mode = str(self.settings.get("replay_mode", "off") or "off").strip().lower()
+        if not should_upload_replay(replay_mode, rec.autopilot):
+            return
+        recorder = getattr(self, "_replay_recorder", None)
+        if recorder is None:
+            return
+        if isinstance(final_state, dict):
+            with contextlib.suppress(Exception):
+                recorder.record_snapshot(final_state)
+        if recorder.step_count <= 0:
+            return
+        scryfall_cache = None
+        with contextlib.suppress(Exception):
+            from arenamcp.server import _get_scryfall
+
+            scryfall_cache = _get_scryfall()
+        payload = recorder.build_payload(
+            match_id=rec.match_id,
+            result=rec.result,
+            format_name=rec.format_name,
+            deck_name=rec.deck_name,
+            deck_colors="".join(rec.local_deck_colors or []),
+            opponent_colors="".join(rec.opponent_colors_seen or []),
+            autopilot=rec.autopilot,
+            advice_history=list(getattr(self, "_advice_history", None) or []),
+            scryfall_cache=scryfall_cache,
+            tier="light",
+        )
+        if payload:
+            cloud_sync.upload_replay_async(payload)
 
     def _emit_between_match_brief(self, history, record):
         from arenamcp.between_match_coach import BETWEEN_MATCH_LABEL, summarize_between_matches

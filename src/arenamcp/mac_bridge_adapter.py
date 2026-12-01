@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -520,10 +521,13 @@ class MacBridgeAdapter:
         self._runtime = runtime
         self._sleep = sleep
         self._clock = clock
+        self._freeze_lock = threading.Lock()
         self._stalled_ticks: str | None = None
         self._stalled_polls = 0
+        self._frozen_tick: int | None = None
         # A successful socket ping does not mean Unity is processing frames.
-        # Latch until a fresh handshake constructs a new adapter (#326).
+        # Latch until Unity's main-thread frame counter advances or a fresh
+        # handshake constructs a new adapter (#326).
         self.client_frozen_reason: str | None = None
 
     # -- transport ---------------------------------------------------------
@@ -600,10 +604,29 @@ class MacBridgeAdapter:
         """True when in-game commands run here; the BepInEx plugin plays its own."""
         return self._runtime != BEPINEX_RUNTIME
 
+    def observe_ping(self, response: Any) -> bool:
+        """Clear the frozen-client latch if a live ping proves Unity's main thread advanced."""
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            return False
+        raw_ticks = response.get("ticks")
+        if isinstance(raw_ticks, bool) or not isinstance(raw_ticks, int):
+            return False
+        with self._freeze_lock:
+            if not self.client_frozen_reason or self._frozen_tick is None or raw_ticks <= self._frozen_tick:
+                return False
+            self._stalled_ticks = None
+            self._stalled_polls = 0
+            self._frozen_tick = None
+            self.client_frozen_reason = None
+        logger.info("mac bridge main thread resumed (ticks=%d); clearing frozen-client pause", raw_ticks)
+        return True
+
     def handle(self, command: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
         action = str(command.get("action") or "")
-        if self.client_frozen_reason and action != "ping":
-            return {"ok": False, "error": self.client_frozen_reason, "client_frozen": True}
+        with self._freeze_lock:
+            frozen_reason = self.client_frozen_reason
+        if frozen_reason and action != "ping":
+            return {"ok": False, "error": frozen_reason, "client_frozen": True}
         handler = getattr(self, "_cmd_" + action, None)
         if handler is None:
             return {
@@ -617,22 +640,29 @@ class MacBridgeAdapter:
             if action == "get_pending_actions":
                 match = re.search(r"main thread did not answer in time \(ticks=(\d+)\)", str(exc))
                 ticks = match.group(1) if match else None
-                self._stalled_polls = (
-                    self._stalled_polls + 1 if ticks and ticks == self._stalled_ticks else int(bool(ticks))
-                )
-                self._stalled_ticks = ticks
-                if self._stalled_polls >= 3:
-                    self.client_frozen_reason = (
-                        f"Arena appears frozen: its main thread stayed at tick {ticks} across three failed polls. "
-                        "Autoplay and automatic queueing are paused. Check Arena and reconnect through Coach when ready."
+                with self._freeze_lock:
+                    self._stalled_polls = (
+                        self._stalled_polls + 1
+                        if ticks and ticks == self._stalled_ticks
+                        else int(bool(ticks))
                     )
+                    self._stalled_ticks = ticks
+                    if self._stalled_polls >= 3 and ticks is not None:
+                        self._frozen_tick = int(ticks)
+                        self.client_frozen_reason = (
+                            f"Arena appears frozen: its main thread stayed at tick {ticks} across three failed polls. "
+                            "Autoplay and automatic queueing are paused until Arena responds again or you reconnect through Coach."
+                        )
             logger.info("mac bridge %s failed: %s", action, exc)
             if isinstance(exc, RequestAlreadyAnswered):
                 return {"ok": False, "error": str(exc), "already_answered": True}
             return {"ok": False, "error": str(exc)}
-        if action == "get_pending_actions":
-            self._stalled_ticks = None
-            self._stalled_polls = 0
+        if action == "ping":
+            self.observe_ping(result)
+        elif action == "get_pending_actions":
+            with self._freeze_lock:
+                self._stalled_ticks = None
+                self._stalled_polls = 0
         if action not in self._READ_ONLY_COMMANDS and action != "submit_action":
             # submit_action logs its own line; everything else that changes the
             # client is logged here so the coaching log shows each "hand" the

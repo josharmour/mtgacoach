@@ -174,3 +174,98 @@ def test_x_cost_cast_kept_when_bridge_connected():
     state["_bridge_connected"] = False
     out = p._filter_legal_actions_for_planning(state, legal)
     assert "Cast Silkguard [OK]" not in out
+
+
+def test_search_library_menu_pick_resolves_and_speaks():
+    # BUG-D65C0315: generic search menu pick must preserve select_card_names and emit advice.
+    menu = ["Search library (pick best card)", "Cancel search"]
+    p = _planner_with_menu(menu)
+    plan = p._parse_response(
+        '{"actions":[{"pick":1,"select_card_names":["Fabled Passage"],'
+        '"reasoning":"Mill Fabled Passage for Icetill recursion."}]}',
+        menu,
+        decision_context={"type": "search"},
+    )
+    assert len(plan.actions) == 1
+    assert plan.actions[0].action_type == ActionType.SEARCH_LIBRARY
+    assert plan.actions[0].select_card_names == ["Fabled Passage"]
+    assert "Fabled Passage" in plan.voice_advice
+
+
+def test_cancel_search_menu_pick_maps_to_decline():
+    menu = ["Search library (pick best card)", "Cancel search"]
+    p = _planner_with_menu(menu)
+    plan = p._parse_response(
+        '{"actions":[{"pick":2}]}',
+        menu,
+        decision_context={"type": "search"},
+    )
+    assert len(plan.actions) == 1
+    assert plan.actions[0].action_type == ActionType.CLICK_BUTTON
+    assert plan.actions[0].card_name == "decline"
+
+
+def test_illegal_action_rejected_against_search_menu():
+    menu = ["Search library (pick best card)", "Cancel search"]
+    p = _planner_with_menu(menu)
+    plan = p._parse_response(
+        '{"actions":[{"action_type":"play_land","card_name":"Forest"}]}',
+        menu,
+        decision_context={"type": "search"},
+    )
+    assert plan.actions == []
+
+
+def test_generic_decision_menu_picks_preserve_structured_fields():
+    # Order damage targets
+    order_menu = ["Order damage targets by priority", "Done"]
+    p = _planner_with_menu(order_menu)
+    plan = p._parse_response(
+        '{"actions":[{"pick":1,"target_names":["Grizzly Bears","Llanowar Elves"]}]}',
+        order_menu,
+        decision_context={"type": "order_combat_damage"},
+    )
+    assert len(plan.actions) == 1
+    assert plan.actions[0].action_type == ActionType.ORDER_COMBAT_DAMAGE
+    assert plan.actions[0].target_names == ["Grizzly Bears", "Llanowar Elves"]
+
+    # Distribute damage/counters
+    dist_menu = ["Distribute 3 from Pyroclasm", "Done"]
+    p = _planner_with_menu(dist_menu)
+    plan = p._parse_response(
+        '{"actions":[{"pick":1,"distribution":{"Grizzly Bears":2,"Llanowar Elves":1}}]}',
+        dist_menu,
+        decision_context={"type": "distribute"},
+    )
+    assert len(plan.actions) == 1
+    assert plan.actions[0].action_type == ActionType.DISTRIBUTE
+    assert plan.actions[0].distribution == {"Grizzly Bears": 2, "Llanowar Elves": 1}
+
+    # Choose number (with numeric_value vs omitted numeric_value control)
+    num_menu = ["Choose number (1-5) for Effect"]
+    p = _planner_with_menu(num_menu)
+    plan = p._parse_response(
+        '{"actions":[{"pick":1,"numeric_value":4}]}',
+        num_menu,
+        bridge_request="NumericInputRequest",
+    )
+    assert len(plan.actions) == 1
+    assert plan.actions[0].action_type == ActionType.NUMERIC_INPUT
+    assert plan.actions[0].numeric_value == 4
+
+    # Control: bare pick without numeric_value must not silently submit 0
+    bad_plan = p._parse_response(
+        '{"actions":[{"pick":1}]}',
+        num_menu,
+        bridge_request="NumericInputRequest",
+    )
+    assert bad_plan.actions == []
+
+    # Structured numeric_input without pick passes legality even under NumericInputRequest
+    structured_plan = p._parse_response(
+        '{"actions":[{"action_type":"numeric_input","numeric_value":3}]}',
+        num_menu,
+        bridge_request="NumericInputRequest",
+    )
+    assert len(structured_plan.actions) == 1
+    assert structured_plan.actions[0].numeric_value == 3

@@ -237,6 +237,12 @@ import bug_reports
 bug_reports.init_db()
 app.include_router(bug_reports.router)
 
+# Lightweight turn-by-turn match replays + private bug-report diagnostics.
+import replays
+
+replays.init_db()
+app.include_router(replays.router)
+
 # Compatibility exports for tests and direct module consumers
 config = state.config
 router = state.router

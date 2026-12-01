@@ -4,9 +4,9 @@
 {% block description %}Your mtgacoach.com performance stats, wildcard deck builder, community deck discovery, and leaderboard.{% endblock %}
 
 {% block head %}
-    <link rel="stylesheet" href="/static/css/profile.css?v=6">
-    <script src="/static/js/profile.js?v=6" defer></script>
-    <script src="/static/js/analytics.js?v=6" defer></script>
+    <link rel="stylesheet" href="/static/css/profile.css?v=8">
+    <script src="/static/js/profile.js?v=8" defer></script>
+    <script src="/static/js/analytics.js?v=7" defer></script>
 {% endblock %}
 
 {% block nav %}
@@ -45,6 +45,20 @@
                 &middot; Limited: <strong>{{ summary.profile.limited_rank }}</strong>
                 &middot; Synced cards: <strong>{{ summary.profile.collection_card_count }}</strong>
             </p>
+            <div class="acct-switcher-bar" id="acct-switcher-bar" aria-label="Arena accounts">
+                {% for acct in summary.linked_accounts %}
+                <button type="button"
+                        class="acct-pill js-switch-account {% if acct.is_active %}is-active{% endif %}"
+                        data-owner="{{ acct.owner }}"
+                        aria-pressed="{{ 'true' if acct.is_active else 'false' }}">
+                    <strong>{{ acct.handle }}</strong>
+                    {% if acct.constructed_rank and acct.constructed_rank != 'Unranked' %}
+                        <span class="acct-rank">{{ acct.constructed_rank }}</span>
+                    {% endif %}
+                </button>
+                {% endfor %}
+                <button type="button" class="acct-pill acct-add-btn" id="open-link-account-btn">+ Arena Account</button>
+            </div>
         </div>
         <div class="wc-bar" aria-label="Wildcard balance">
             <span class="wc-pill common">C <strong>{{ summary.profile.wildcards.common }}</strong></span>
@@ -117,6 +131,17 @@
                                 <input id="setting-opt-in" name="leaderboard_opt_in" type="checkbox" {% if summary.profile.leaderboard_opt_in %}checked{% endif %}>
                                 <span>Show my handle, rank, and win rate on the public leaderboard</span>
                             </label>
+                            <label for="setting-replay-mode" class="field-label">Turn-by-Turn Match Replays {% if not summary.profile.is_patron %}<span class="badge">Subscriber</span>{% endif %}</label>
+                            <select id="setting-replay-mode" name="replay_mode" {% if not summary.profile.is_patron %}disabled{% endif %}>
+                                <option value="off" {% if summary.profile.replay_mode == 'off' %}selected{% endif %}>Off (do not publish match replays)</option>
+                                <option value="autopilot" {% if summary.profile.replay_mode == 'autopilot' %}selected{% endif %}>Autopilot matches only</option>
+                                <option value="all" {% if summary.profile.replay_mode == 'all' %}selected{% endif %}>All matches (Manual &amp; Autopilot)</option>
+                            </select>
+                            {% if summary.profile.is_patron %}
+                                <p class="muted small">Account-wide opt-in. Opted-in matches appear with shareable turn-by-turn replays on your profile (opponent screen names are always hidden). Bug-report matches keep full diagnostics private to you and moderators.</p>
+                            {% else %}
+                                <p class="muted small"><a href="/subscribe">Subscribe on Patreon</a> to opt in to lightweight turn-by-turn match replays with card art and Discord share links.</p>
+                            {% endif %}
                             <div class="card-actions">
                                 <button type="submit" class="button primary">Save profile settings</button>
                             </div>
@@ -158,6 +183,7 @@
                                 <th>Mode</th>
                                 <th>Turns</th>
                                 <th>Played</th>
+                                <th>Replay</th>
                             </tr>
                         </thead>
                         <tbody id="recent-matches-body"></tbody>
@@ -376,6 +402,36 @@
         <div class="dialog-actions">
             <button type="button" class="button primary" id="export-copy-btn">Copy to clipboard</button>
             <form method="dialog"><button value="close" class="button quiet">Close</button></form>
+        </div>
+    </dialog>
+
+    <dialog id="link-account-dialog" aria-labelledby="link-account-title" closedby="any">
+        <h1 id="link-account-title" class="dialog-title">Arena Accounts</h1>
+        <p class="muted small">Switch between multiple MTG Arena / Wizards accounts under one sign-in without logging out.</p>
+        <div id="linked-accounts-list" class="linked-acct-list"></div>
+
+        <form id="link-key-form" class="stack-form link-acct-section">
+            <label for="link-acct-key" class="field-label">Link an existing Coach license key</label>
+            <input id="link-acct-key" name="license_key" type="password" autocomplete="off" placeholder="sk-...">
+            <label for="link-acct-label" class="field-label">Label (optional)</label>
+            <input id="link-acct-label" name="label" type="text" maxlength="40" placeholder="e.g. Armour.tv">
+            <div class="card-actions">
+                <button type="submit" class="button primary">Link Existing Account</button>
+            </div>
+        </form>
+
+        {% if summary.profile.is_patron %}
+        <form id="create-arena-profile-form" class="stack-form link-acct-section">
+            <label for="new-arena-handle" class="field-label">Or create a 2nd Arena profile under this Patron key</label>
+            <input id="new-arena-handle" name="display_name" type="text" maxlength="32" placeholder="e.g. Armour.tv">
+            <div class="card-actions">
+                <button type="submit" class="button">Create Arena Profile</button>
+            </div>
+        </form>
+        {% endif %}
+
+        <div class="dialog-actions">
+            <form method="dialog"><button value="close" class="button quiet" autofocus>Close</button></form>
         </div>
     </dialog>
 

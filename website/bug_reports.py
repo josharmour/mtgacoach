@@ -608,8 +608,8 @@ def _enforce_report_quota(owner: str, now: Optional[float] = None) -> None:
         )
 
 
-def _decode_report_payload(body: dict[str, Any]) -> bytes:
-    """Validate and return gzip-compressed bytes of the redacted diagnostic JSON."""
+def _decode_report_payload_with_dict(body: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
+    """Validate and return ``(gz_bytes, parsed_dict)`` using capped gzip decoding."""
     raw_b64 = body.get("report_gz_b64")
     if isinstance(raw_b64, str) and raw_b64.strip():
         try:
@@ -669,7 +669,7 @@ def _decode_report_payload(body: dict[str, Any]) -> bytes:
                 status_code=422,
                 detail={"error": "invalid_report_payload", "message": "Diagnostic JSON must be an object."},
             )
-        return gz_bytes
+        return gz_bytes, parsed
 
     report_obj = body.get("report")
     if isinstance(report_obj, dict):
@@ -679,9 +679,15 @@ def _decode_report_payload(body: dict[str, Any]) -> bytes:
                 status_code=413,
                 detail={"error": "report_too_large", "message": "Diagnostic JSON exceeds 16 MB limit."},
             )
-        return gzip.compress(encoded)
+        return gzip.compress(encoded), report_obj
 
-    return gzip.compress(b"{}")
+    return gzip.compress(b"{}"), {}
+
+
+def _decode_report_payload(body: dict[str, Any]) -> bytes:
+    """Validate and return gzip-compressed bytes of the redacted diagnostic JSON."""
+    gz_bytes, _parsed = _decode_report_payload_with_dict(body)
+    return gz_bytes
 
 
 def _decode_screenshots(raw_list: Any) -> list[tuple[str, bytes]]:
@@ -935,8 +941,11 @@ async def submit_bug_report(request: Request, auth: dict = Depends(match_bundles
             },
         )
 
-    gz_bytes = _decode_report_payload(body)
+    gz_bytes, report_dict = _decode_report_payload_with_dict(body)
     screenshots = _decode_screenshots(body.get("screenshots"))
+    raw_gs = report_dict.get("game_state")
+    gs_match_id = raw_gs.get("match_id") if isinstance(raw_gs, dict) else ""
+    match_id = str(body.get("match_id") or report_dict.get("match_id") or gs_match_id or "").strip()[:120]
 
     # Fall back to saved profile handle if client omitted it
     raw_handle = body.get("discord_handle")
@@ -992,6 +1001,19 @@ async def submit_bug_report(request: Request, auth: dict = Depends(match_bundles
             bug_id = _new_bug_id()
 
     kb = max(1, (len(gz_bytes) + 1023) // 1024)
+    existing_replay_url = ""
+    if match_id:
+        try:
+            with _get_db().get_db() as conn:
+                rrow = conn.execute(
+                    "SELECT share_id FROM match_replays WHERE owner = ? AND match_id = ?",
+                    (owner, match_id),
+                ).fetchone()
+                if rrow and rrow["share_id"]:
+                    base = str(request.base_url).rstrip("/")
+                    existing_replay_url = f"{base}/matches/{rrow['share_id']}"
+        except Exception:
+            existing_replay_url = ""
     embed_fields = [
         {"name": "Category", "value": category.capitalize(), "inline": True},
         {"name": "App", "value": app_version or "Unknown", "inline": True},
@@ -1002,6 +1024,14 @@ async def submit_bug_report(request: Request, auth: dict = Depends(match_bundles
             "inline": False,
         },
     ]
+    if existing_replay_url:
+        embed_fields.append(
+            {
+                "name": "Match Replay",
+                "value": f"[Watch turn-by-turn replay]({existing_replay_url}) (full diagnostics private to owner & mods)",
+                "inline": False,
+            }
+        )
     attachments = [{"id": idx, "filename": filename} for idx, (filename, _data) in enumerate(screenshots)]
 
     if existing_thread_id:
@@ -1104,16 +1134,39 @@ async def submit_bug_report(request: Request, auth: dict = Depends(match_bundles
             ),
         )
 
-    return JSONResponse(
-        status_code=201,
-        content={
-            "status": status_label,
-            "bug_id": bug_id,
-            "discord_username": member["username"],
-            "thread_id": thread_id,
-            "thread_url": thread_url,
-        },
-    )
+    replay_url = ""
+    if match_id:
+        try:
+            import replays
+
+            attached_replay = await replays.attach_bug_report_to_match(
+                owner=owner,
+                match_id=match_id,
+                bug_id=bug_id,
+                title=title,
+                category=category,
+                note=note,
+                app_version=app_version,
+                platform=plat,
+                thread_url=thread_url,
+                report_data=report_dict,
+                screenshots=screenshots,
+            )
+            if attached_replay and attached_replay.get("url"):
+                replay_url = str(attached_replay["url"])
+        except Exception as exc:
+            logger.debug("Bug-report replay attachment skipped for %s: %s", bug_id, exc)
+
+    resp_content: dict[str, Any] = {
+        "status": status_label,
+        "bug_id": bug_id,
+        "discord_username": member["username"],
+        "thread_id": thread_id,
+        "thread_url": thread_url,
+    }
+    if replay_url:
+        resp_content["replay_url"] = replay_url
+    return JSONResponse(status_code=201, content=resp_content)
 
 
 @router.get("/admin/api/bug-reports")

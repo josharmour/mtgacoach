@@ -4,9 +4,9 @@
 {% block description %}{{ player.handle }} MTG Arena rank, match record, and shared decks on mtgacoach.com.{% endblock %}
 
 {% block head %}
-    <link rel="stylesheet" href="/static/css/profile.css?v=6">
-    <script src="/static/js/profile.js?v=6" defer></script>
-    <script src="/static/js/analytics.js?v=6" defer></script>
+    <link rel="stylesheet" href="/static/css/profile.css?v=7">
+    <script src="/static/js/profile.js?v=7" defer></script>
+    <script src="/static/js/analytics.js?v=7" defer></script>
 {% endblock %}
 
 {% block nav %}
@@ -166,15 +166,22 @@
                     <th>Mode</th>
                     <th>Turns</th>
                     <th>Played</th>
+                    <th>Replay</th>
                 </tr>
             </thead>
             <tbody>
                 {% if not recent_matches %}
-                <tr><td colspan="6" class="muted">No synced matches yet.</td></tr>
+                <tr><td colspan="7" class="muted">No synced matches yet.</td></tr>
                 {% else %}
                 {% for m in recent_matches %}
                 <tr>
-                    <th class="{% if m.result == 'win' %}good-text{% endif %}">{{ m.result | upper }}</th>
+                    <th class="{% if m.result == 'win' %}good-text{% endif %}">
+                        {% if m.replay_url %}
+                            <a class="deck-link" href="{{ m.replay_url }}">{{ m.result | upper }}</a>
+                        {% else %}
+                            {{ m.result | upper }}
+                        {% endif %}
+                    </th>
                     <td data-label="Deck">
                         {% if m.deck_slug %}
                             <a class="deck-link" href="/decks/{{ m.deck_slug }}">{{ m.deck_name }}</a>
@@ -186,6 +193,13 @@
                     <td data-label="Mode">{% if m.autopilot is true %}Autopilot{% elif m.autopilot is false %}Manual{% else %}&mdash;{% endif %}</td>
                     <td data-label="Turns">{{ m.turns if m.turns else "—" }}</td>
                     <td data-label="Played" class="muted">{{ m.played_label }}</td>
+                    <td data-label="Replay">
+                        {% if m.replay_url %}
+                            <a class="mini-btn accent" href="{{ m.replay_url }}">&#9654; Watch</a>
+                        {% else %}
+                            <span class="muted">&mdash;</span>
+                        {% endif %}
+                    </td>
                 </tr>
                 {% endfor %}
                 {% endif %}

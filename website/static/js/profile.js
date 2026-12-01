@@ -160,6 +160,13 @@
 
     function renderProfile(data) {
         profileState = data;
+        var replaySel = document.getElementById("setting-replay-mode");
+        if (replaySel && data.profile) {
+            replaySel.disabled = !data.profile.is_patron;
+            if (data.profile.replay_mode) {
+                replaySel.value = data.profile.replay_mode;
+            }
+        }
         var matchesBody = document.getElementById("recent-matches-body");
         if (matchesBody) {
             clear(matchesBody);
@@ -167,13 +174,20 @@
             if (!matches.length) {
                 var tr = el("tr");
                 var td = el("td", "muted", "No matches synced yet. Play a game with Coach running!");
-                td.colSpan = 6;
+                td.colSpan = 7;
                 tr.appendChild(td);
                 matchesBody.appendChild(tr);
             } else {
                 matches.forEach(function (m) {
                     var tr = el("tr");
-                    var th = el("th", m.result === "win" ? "good-text" : "", m.result.toUpperCase());
+                    var th = el("th", m.result === "win" ? "good-text" : "");
+                    if (m.replay_url) {
+                        var resLink = el("a", "deck-link", m.result.toUpperCase());
+                        resLink.href = m.replay_url;
+                        th.appendChild(resLink);
+                    } else {
+                        th.textContent = m.result.toUpperCase();
+                    }
                     tr.appendChild(th);
                     var tdDeck = el("td");
                     if (m.deck_slug) {
@@ -192,7 +206,20 @@
                     tdTurns.dataset.label = "Turns";
                     var tdDate = el("td", "muted", new Date(m.played_at * 1000).toLocaleDateString());
                     tdDate.dataset.label = "Played";
-                    tr.append(tdDeck, tdFmt, tdMode, tdTurns, tdDate);
+                    var tdReplay = el("td");
+                    tdReplay.dataset.label = "Replay";
+                    if (m.replay_url) {
+                        var rBtn = el("a", "mini-btn accent", "▶ Watch");
+                        rBtn.href = m.replay_url;
+                        tdReplay.appendChild(rBtn);
+                        if (m.bug_id) {
+                            tdReplay.appendChild(document.createTextNode(" "));
+                            tdReplay.appendChild(el("span", "badge", m.bug_id));
+                        }
+                    } else {
+                        tdReplay.appendChild(el("span", "muted", "—"));
+                    }
+                    tr.append(tdDeck, tdFmt, tdMode, tdTurns, tdDate, tdReplay);
                     matchesBody.appendChild(tr);
                 });
             }
@@ -315,6 +342,10 @@
                 discord_handle: document.getElementById("setting-discord").value.trim(),
                 leaderboard_opt_in: document.getElementById("setting-opt-in").checked,
             };
+            var replaySel = document.getElementById("setting-replay-mode");
+            if (replaySel && !replaySel.disabled) {
+                payload.replay_mode = replaySel.value;
+            }
             api("/v1/profile/settings", { method: "PATCH", body: JSON.stringify(payload) })
                 .then(function (res) {
                     showToast("Profile settings saved.");
@@ -322,6 +353,7 @@
                     if (h1 && h1.firstChild) {
                         h1.firstChild.textContent = (res.profile.display_name || "Your Coach Profile") + " ";
                     }
+                    loadProfile();
                 })
                 .catch(function (err) { showToast(err.message, true); });
         });
@@ -981,9 +1013,119 @@
             cloneDeckAction(detailCloneBtn.dataset.deckId, h1 ? h1.textContent.trim() : "Deck", true);
         });
     }
+    // ---- Multi-Arena Account Switcher & Link Dialog ----------------------
+    var linkAcctDialog = document.getElementById("link-account-dialog");
+    var openLinkAcctBtn = document.getElementById("open-link-account-btn");
+    var linkKeyForm = document.getElementById("link-key-form");
+    var createArenaForm = document.getElementById("create-arena-profile-form");
+
+    function renderLinkedAccountsDialog(accounts) {
+        var host = document.getElementById("linked-accounts-list");
+        if (!host) return;
+        clear(host);
+        (accounts || []).forEach(function (a) {
+            var row = el("div", "linked-acct-row");
+            var left = el("div");
+            left.appendChild(el("strong", "", a.handle));
+            if (a.constructed_rank && a.constructed_rank !== "Unranked") {
+                left.appendChild(el("span", "muted small", " · " + a.constructed_rank));
+            }
+            if (a.is_primary) {
+                left.appendChild(document.createTextNode(" "));
+                left.appendChild(el("span", "badge patron", "Primary"));
+            }
+            var actions = el("div", "row-actions");
+            if (!a.is_active) {
+                var swBtn = el("button", "mini-btn accent", "Switch");
+                swBtn.type = "button";
+                swBtn.addEventListener("click", function () { switchAccount(a.owner); });
+                actions.appendChild(swBtn);
+            } else {
+                actions.appendChild(el("span", "badge", "Active"));
+            }
+            if (!a.is_primary) {
+                var unBtn = el("button", "mini-btn", "Unlink");
+                unBtn.type = "button";
+                unBtn.addEventListener("click", function () {
+                    api("/v1/profile/link-account/" + encodeURIComponent(a.owner), { method: "DELETE" })
+                        .then(function () {
+                            showToast("Account unlinked.");
+                            window.location.reload();
+                        })
+                        .catch(function (err) { showToast(err.message, true); });
+                });
+                actions.appendChild(unBtn);
+            }
+            row.append(left, actions);
+            host.appendChild(row);
+        });
+    }
+
+    function switchAccount(targetOwner) {
+        if (!targetOwner) return;
+        api("/v1/profile/switch-account", {
+            method: "POST",
+            body: JSON.stringify({ owner: targetOwner }),
+        })
+            .then(function () { window.location.reload(); })
+            .catch(function (err) { showToast(err.message, true); });
+    }
+
+    if (openLinkAcctBtn && linkAcctDialog) {
+        openLinkAcctBtn.addEventListener("click", function () {
+            renderLinkedAccountsDialog(profileState && profileState.linked_accounts);
+            linkAcctDialog.showModal();
+        });
+    }
+
+    if (linkKeyForm) {
+        linkKeyForm.addEventListener("submit", function (e) {
+            e.preventDefault();
+            var keyInput = document.getElementById("link-acct-key");
+            var labelInput = document.getElementById("link-acct-label");
+            var rawKey = keyInput ? keyInput.value.trim() : "";
+            if (!rawKey) { showToast("Enter a Coach license key to link.", true); return; }
+            api("/v1/profile/link-account", {
+                method: "POST",
+                body: JSON.stringify({
+                    license_key: rawKey,
+                    label: labelInput ? labelInput.value.trim() : "",
+                }),
+            })
+                .then(function () {
+                    showToast("Arena account linked!");
+                    window.location.reload();
+                })
+                .catch(function (err) { showToast(err.message, true); });
+        });
+    }
+
+    if (createArenaForm) {
+        createArenaForm.addEventListener("submit", function (e) {
+            e.preventDefault();
+            var nameInput = document.getElementById("new-arena-handle");
+            var dname = nameInput ? nameInput.value.trim() : "";
+            if (!dname) { showToast("Enter a name for the Arena profile.", true); return; }
+            api("/v1/profile/link-account", {
+                method: "POST",
+                body: JSON.stringify({ create_arena_profile: true, display_name: dname }),
+            })
+                .then(function () {
+                    showToast("Created linked Arena profile!");
+                    window.location.reload();
+                })
+                .catch(function (err) { showToast(err.message, true); });
+        });
+    }
+
     root.addEventListener("click", function (e) {
         var btn = e.target && e.target.closest ? e.target.closest("button") : null;
         if (!btn) return;
+        if (btn.classList.contains("js-switch-account")) {
+            if (btn.getAttribute("aria-pressed") === "true") return;
+            switchAccount(btn.dataset.owner);
+            return;
+        }
         if (btn.classList.contains("js-export-deck")) {
             var srcEl = document.getElementById(btn.dataset.exportId || "");
             openExportDialog(btn.dataset.deckName || "Deck", srcEl ? srcEl.value : "");

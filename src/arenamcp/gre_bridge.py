@@ -285,6 +285,18 @@ class GREBridge:
         reason = getattr(self._mac_adapter, "client_frozen_reason", None)
         return reason if isinstance(reason, str) and reason else None
 
+    def probe_frozen_recovery(self, timeout: float = 1.0) -> bool:
+        """Send a live ping to check whether a frozen native client has resumed."""
+        if not self.client_frozen_reason:
+            return True
+        if not self.connected:
+            return False
+        try:
+            self._send_command({"action": "ping"}, timeout=timeout)
+        except Exception:
+            return False
+        return self.client_frozen_reason is None
+
     def automation_blocker(self, *, fresh: bool = True) -> str | None:
         """Require a completed handshake for this Arena process lifetime."""
         if not self._connected or not self._handshake_complete:
@@ -672,6 +684,10 @@ class GREBridge:
                 raise GREBridgeError("The current bridge cannot verify a guarded cancel_action")
             else:
                 outcome = self._send_command_raw(cmd, timeout, expected_generation=generation)
+                if action == "ping" and adapter is not None and isinstance(outcome, dict):
+                    observe = getattr(adapter, "observe_ping", None)
+                    if callable(observe):
+                        observe(outcome)
             return outcome
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"[:200]
@@ -3258,7 +3274,7 @@ class BridgeDecisionPoller:
 
     def _prefetch_once(self) -> bool:
         """One fetch; True when the pending request changed. Prefetch thread only."""
-        if self._fallback_mode or not self._bridge.connected:
+        if not self.connected:
             return False
         generation = getattr(self._bridge, "connection_generation", 0)
         resp = self._bridge.get_pending_actions()
@@ -3287,7 +3303,7 @@ class BridgeDecisionPoller:
         while not self._prefetch_stop.is_set():
             connected = False
             try:
-                connected = bool(self._bridge.connected) and not self._fallback_mode
+                connected = bool(self.connected)
                 if connected:
                     self._prefetch_once()
             except Exception as e:
@@ -3307,12 +3323,20 @@ class BridgeDecisionPoller:
             return None
         return entry[1]
 
+    def _automation_blocked(self) -> bool:
+        if not isinstance(self._bridge, GREBridge):
+            return False
+        if self._bridge.client_frozen_reason:
+            return True
+        return self._bridge.client_runtime == "il2cpp-macos" and bool(
+            self._bridge.automation_blocker(fresh=False)
+        )
+
     @property
     def connected(self) -> bool:
         """Whether bridge polling is active (connected and not in fallback)."""
-        if isinstance(self._bridge, GREBridge) and self._bridge.client_runtime == "il2cpp-macos":
-            if self._bridge.automation_blocker(fresh=False):
-                return False
+        if self._automation_blocked():
+            return False
         return self._bridge.connected and not self._fallback_mode
 
     def poll(self) -> dict[str, Any] | None:
@@ -3334,7 +3358,7 @@ class BridgeDecisionPoller:
         """
         if self._fallback_mode:
             # Periodically try to recover (every ~10 polls from caller)
-            if self._bridge.connected or self._bridge.connect():
+            if (self._bridge.connected or self._bridge.connect()) and not self._automation_blocked():
                 self._fallback_mode = False
                 self._consecutive_errors = 0
                 logger.info("Bridge decision polling recovered from fallback")
@@ -3348,6 +3372,16 @@ class BridgeDecisionPoller:
                 logger.info("Bridge disconnected, falling back to log-based detection")
             # NOT connected yet — don't count as error, just wait.
             # The bridge may not exist yet (MTGA still starting).
+            return None
+
+        if self._automation_blocked():
+            self._consecutive_errors = 0
+            if self._was_connected or self._last_has_pending or self._last_poll_result is not None:
+                self._was_connected = False
+                self.reset()
+                with self._prefetch_lock:
+                    self._prefetched = None
+                    self._prefetch_fp = None
             return None
 
         if not self._was_connected:

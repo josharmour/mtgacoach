@@ -80,9 +80,10 @@ def test_disable_cancels_pending_navigation_and_protocol_uses_boolean(navigator)
     adapter._coach.set_auto_queue.assert_called_with(False)
 
 
-def test_explicit_toggle_preserves_trusted_completion_for_retry(monkeypatch):
+def test_explicit_toggle_preserves_trusted_completion_for_retry(monkeypatch, tmp_path):
     from arenamcp.auto_queue import AutoQueueNavigator
 
+    monkeypatch.setattr(server, "_log_path", lambda: tmp_path / "Player.log")
     runtime = Runtime()
     nav = AutoQueueNavigator(backend=Mock(), get_game_state=Mock())
     nav.process_tick = Mock(return_value=True)  # No background desktop worker.
@@ -354,3 +355,161 @@ def test_unresolved_loss_before_old_retry_checkpoint_holds_navigation(navigator,
     resolved.append(dict(rows[1], outcome="loss"))
     assert not run._queue_loss_guard({}, {})
     assert not run._auto_queue_enabled
+
+
+def test_stale_pending_cleared_by_newer_confirmed_win(navigator, monkeypatch):
+    nav, _ = navigator
+    run = Runtime()
+    store = {
+        "auto_queue_loss_limit": 5,
+        "auto_queue_streak": {
+            "since": 100.0,
+            "rearmed_at": 100.0,
+            "through": 200.0,
+            "losses": 3,
+            "last": "prev",
+            "pending": "rotated_out",
+        },
+    }
+    run.settings.get.side_effect = store.get
+    run.settings.set.side_effect = lambda k, v, **kw: store.update({k: v})
+    run._auto_queue_since = 100.0
+    run._queue_restore_streak = False
+    monkeypatch.setattr(server, "logged_queue_results", lambda since, match_id=None, **kw: [])
+    completed = {"match_id": "new_win", "outcome": "win", "arena_completed_at": 300.0}
+    assert run._queue_loss_guard({}, completed) is True
+    assert "pending" not in store["auto_queue_streak"]
+    assert store["auto_queue_streak"]["losses"] == 0
+    assert store["auto_queue_streak"]["last"] == "new_win"
+    assert run._auto_queue_enabled is True
+
+
+def test_stale_pending_times_out_when_absent_from_logs(navigator, monkeypatch):
+    from arenamcp import standalone_auto_queue as saq
+
+    nav, _ = navigator
+    run = Runtime()
+    store = {
+        "auto_queue_streak": {
+            "since": 100.0,
+            "losses": 2,
+            "pending": "missing_forever",
+        }
+    }
+    run.settings.get.side_effect = store.get
+    run.settings.set.side_effect = lambda k, v, **kw: store.update({k: v})
+    run._auto_queue_since = 100.0
+    run._queue_restore_streak = False
+    now = [1000.0]
+    monkeypatch.setattr(saq.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(server, "logged_queue_results", lambda since, match_id=None, **kw: [])
+
+    # Initial poll holds navigation and retains pending while waiting.
+    assert run._queue_loss_guard({}, {}) is False
+    assert store["auto_queue_streak"]["pending"] == "missing_forever"
+
+    # Once monotonic clock advances past PENDING_RESULT_TIMEOUT_S and retry window elapses,
+    # stale pending is cleared so auto-queue can recover.
+    now[0] += saq.PENDING_RESULT_TIMEOUT_S + 1.0
+    assert run._queue_loss_guard({}, {}) is True
+    assert "pending" not in store["auto_queue_streak"]
+    assert run._auto_queue_enabled is True
+
+
+def test_recent_pending_loss_before_timeout_stops_at_limit(navigator, monkeypatch):
+    from arenamcp import standalone_auto_queue as saq
+
+    nav, _ = navigator
+    run = Runtime()
+    store = {
+        "auto_queue_streak": {
+            "since": 100.0,
+            "losses": 2,
+            "pending": "recent_loss",
+        }
+    }
+    run.settings.get.side_effect = store.get
+    run.settings.set.side_effect = lambda k, v, **kw: store.update({k: v})
+    run._auto_queue_since = 100.0
+    run._queue_restore_streak = False
+    now = [1000.0]
+    monkeypatch.setattr(saq.time, "monotonic", lambda: now[0])
+    records = []
+    monkeypatch.setattr(server, "logged_queue_results", lambda since, match_id=None, **kw: list(records))
+
+    assert run._queue_loss_guard({}, {}) is False
+    assert run._auto_queue_enabled is True
+
+    # Resolves as a loss before timeout -> stops auto-queue at the 3-loss limit.
+    now[0] += 6.0
+    records.append({"match_id": "recent_loss", "outcome": "loss", "arena_completed_at": 250.0})
+    assert run._queue_loss_guard({}, {}) is False
+    assert store["auto_queue_streak"]["losses"] == 3
+    assert run._auto_queue_enabled is False
+
+
+def test_timed_out_unresolved_completed_match_does_not_rearm_pending(navigator, monkeypatch):
+    from arenamcp import standalone_auto_queue as saq
+
+    nav, _ = navigator
+    run = Runtime()
+    store = {"auto_queue_streak": {"since": 100.0, "through": 150.0, "losses": 1}}
+    run.settings.get.side_effect = store.get
+    run.settings.set.side_effect = lambda k, v, **kw: store.update({k: v})
+    run._auto_queue_since = 100.0
+    run._queue_restore_streak = False
+    now = [1000.0]
+    monkeypatch.setattr(saq.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(server, "logged_queue_results", lambda since, match_id=None, **kw: [])
+    completed = {"match_id": "unconfirmed", "arena_completed_at": 200.0, "outcome": None}
+
+    assert run._queue_loss_guard({}, completed) is False
+    assert store["auto_queue_streak"]["pending"] == "unconfirmed"
+
+    now[0] += saq.PENDING_RESULT_TIMEOUT_S + 1.0
+    assert run._queue_loss_guard({}, completed) is True
+    assert "pending" not in store["auto_queue_streak"]
+
+    # Subsequent poll with the same unresolved completed match must not re-arm pending.
+    assert run._queue_loss_guard({}, completed) is True
+    assert "pending" not in store["auto_queue_streak"]
+
+    # If Arena later resolves that match as a loss, it is still recorded.
+    completed["outcome"] = "loss"
+    assert run._queue_loss_guard({}, completed) is True
+    assert store["auto_queue_streak"]["losses"] == 2
+    assert store["auto_queue_streak"]["last"] == "unconfirmed"
+
+
+def test_restore_reentry_with_cached_restore_results_does_not_raise(navigator, monkeypatch):
+    nav, _ = navigator
+    run = Runtime()
+    store = {
+        "auto_queue_streak": {
+            "since": 50.0,
+            "rearmed_at": 50.0,
+            "through": 60.0,
+            "losses": 1,
+            "last": "m1",
+            "pending": "stale",
+        }
+    }
+    run.settings.get.side_effect = store.get
+    run.settings.set.side_effect = lambda k, v, **kw: store.update({k: v})
+    run._auto_queue_since = 50.0
+    run._queue_restore_streak = True
+    rows = [
+        {"match_id": "m2", "arena_completed_at": 70.0, "outcome": "win"},
+        {"match_id": "m3", "arena_completed_at": 80.0, "outcome": "loss"},
+        {"match_id": "m4", "arena_completed_at": 90.0, "outcome": "loss"},
+        {"match_id": "m5", "arena_completed_at": 100.0, "outcome": "loss"},
+    ]
+    monkeypatch.setattr(server, "logged_queue_results", lambda since, match_id=None, **kw: list(rows))
+
+    # First call hits 3 losses on m5 and stops auto-queue while _queue_restore_results is cached.
+    assert run._queue_loss_guard({}, {}) is False
+    assert run._auto_queue_enabled is False
+
+    # Re-entering before set_auto_queue(True) must not raise UnboundLocalError on `newer`.
+    assert run._queue_loss_guard({}, {}) is False
+    assert "pending" not in store["auto_queue_streak"]

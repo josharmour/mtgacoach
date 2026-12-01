@@ -29,6 +29,7 @@ WEBSITE_MODULES = (
     "meta_sync",
     "discord_feed",
     "bug_reports",
+    "replays",
     "download_versions",
     "routers",
     "routers.admin",

@@ -261,8 +261,19 @@ class _ActionLegalityMixin:
         distribution and target order (2026-10-19 11:23:58 it had "no
         executable mapping" and only the structured fallback answered).
         """
-        if entry.strip().lower().startswith("assign damage"):
+        low = entry.strip().lower()
+        if low.startswith("assign damage"):
             return self._parse_action({**action_data, "action_type": ActionType.ASSIGN_DAMAGE.value})
+        if low.startswith("search library"):
+            return self._parse_action({**action_data, "action_type": ActionType.SEARCH_LIBRARY.value})
+        if low.startswith("order damage targets"):
+            return self._parse_action({**action_data, "action_type": ActionType.ORDER_COMBAT_DAMAGE.value})
+        if low.startswith("distribute "):
+            return self._parse_action({**action_data, "action_type": ActionType.DISTRIBUTE.value})
+        if low.startswith("choose number"):
+            if "numeric_value" not in action_data:
+                return None
+            return self._parse_action({**action_data, "action_type": ActionType.NUMERIC_INPUT.value})
         return self._legal_action_to_action(entry)
 
     def _legal_action_to_action(self, legal_action: str) -> GameAction | None:
@@ -358,6 +369,14 @@ class _ActionLegalityMixin:
             # OrderRequest also orders library cards (e.g. Sylvan Library).
             # The menu must reach the typed ordering handler, not Done/pass.
             return GameAction(action_type=ActionType.ORDER_TRIGGERS)
+        if lower.startswith("search library"):
+            return GameAction(action_type=ActionType.SEARCH_LIBRARY)
+        if lower.startswith("order damage targets"):
+            return GameAction(action_type=ActionType.ORDER_COMBAT_DAMAGE)
+        if lower.startswith("distribute "):
+            return GameAction(action_type=ActionType.DISTRIBUTE)
+        if lower.startswith("choose number"):
+            return GameAction(action_type=ActionType.NUMERIC_INPUT)
         if lower.startswith("select replacement"):
             # rules_engine's Order Replacement menu: "Select replacement effect
             # order" had no mapping, so the planner's pick fell through to Done.
@@ -370,7 +389,7 @@ class _ActionLegalityMixin:
             return GameAction(action_type=ActionType.CHOOSE_STARTING_PLAYER, play_or_draw="draw")
         if lower.startswith("accept") or lower in ("allow", "yes"):
             return GameAction(action_type=ActionType.CLICK_BUTTON, card_name="accept")
-        if lower.startswith("decline") or lower in ("cancel", "no"):
+        if lower.startswith(("decline", "cancel")) or lower == "no":
             return GameAction(action_type=ActionType.CLICK_BUTTON, card_name="decline")
         if "done" in lower:
             return GameAction(action_type=ActionType.CLICK_BUTTON, card_name="done")
@@ -433,6 +452,7 @@ class _ActionLegalityMixin:
         "DistributionRequest": {ActionType.DISTRIBUTE},
         "NumericInput": {ActionType.NUMERIC_INPUT},
         "NumericInputReq": {ActionType.NUMERIC_INPUT},
+        "NumericInputRequest": {ActionType.NUMERIC_INPUT},
         "PayCosts": {ActionType.PAY_COSTS},
         "PayCostsReq": {ActionType.PAY_COSTS},
         "ChooseStartingPlayer": {ActionType.CHOOSE_STARTING_PLAYER},

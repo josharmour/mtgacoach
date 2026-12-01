@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 from arenamcp.standalone_auto_quest import AutoQuestMixin
 
 AUTO_QUEUE_LOSS_LIMIT = 3
+PENDING_RESULT_TIMEOUT_S = 30.0
 LOSS_STOP_DETAIL = (
     f"Auto-queue stopped after {AUTO_QUEUE_LOSS_LIMIT} consecutive match losses. "
     "Turn Auto-queue on to start a fresh run."
@@ -146,10 +147,15 @@ class _AutoQueueMixin(AutoQuestMixin):
     def _queue_streak(self) -> dict:
         streak = getattr(self, "_auto_queue_streak", None)
         if streak is None:
-            saved = self.settings.get("auto_queue_streak")
+            saved = self.settings.get("auto_queue_streak") if hasattr(self, "settings") else None
             streak = self._auto_queue_streak = dict(saved) if isinstance(saved, dict) else {}
-            self._queue_restore_streak = True
+            if hasattr(self, "settings"):
+                self._queue_restore_streak = True
         return streak
+
+    def _persist_queue_streak(self, streak: dict) -> None:
+        if hasattr(self, "settings"):
+            self.settings.set("auto_queue_streak", streak)
 
     def _reconcile_saved_loss_streak(self) -> dict:
         """Clear a saved loss streak if later confirmed wins or draws occurred."""
@@ -244,6 +250,12 @@ class _AutoQueueMixin(AutoQuestMixin):
                         streak, row["match_id"], row["outcome"], row["arena_completed_at"]
                     ):
                         return False
+            if any(row["outcome"] in ("win", "draw") for row in self._queue_restore_results):
+                restored_mids = {row["match_id"] for row in self._queue_restore_results}
+                if streak.get("pending") and streak["pending"] not in restored_mids:
+                    streak.pop("pending", None)
+                    self._persist_queue_streak(streak)
+                    self._clear_pending_wait()
             self._queue_restore_streak = False
             self._queue_restore_results = None
             if limit > 0 and streak.get("losses", 0) >= limit:
@@ -252,16 +264,35 @@ class _AutoQueueMixin(AutoQuestMixin):
         current = state.get("match_id")
         turn = state.get("turn") or state.get("turn_info") or {}
         live = current and (turn.get("turn_number", 0) > 0 or state.get("pending_decision"))
-        if pending and pending != completed.get("match_id") and (not live or current != pending):
-            if not self._record_queue_outcome(streak, pending, None, 0):
-                return False
-            pending = None
         mid = completed.get("match_id")
         stamp = completed.get("arena_completed_at", 0)
         since = streak.get("since", getattr(self, "_auto_queue_since", 0))
         if (
+            pending
+            and mid
+            and mid != pending
+            and mid != streak.get("last")
+            and completed.get("outcome") in ("win", "draw")
+            and stamp > since
+            and stamp > streak.get("through", 0)
+        ):
+            # A later confirmed win or draw breaks any consecutive-loss streak
+            # the older unresolved match could have contributed to.
+            streak.pop("pending", None)
+            self._persist_queue_streak(streak)
+            self._clear_pending_wait()
+            pending = None
+        if pending and live and current == pending:
+            self._clear_pending_wait()
+        if pending and pending != completed.get("match_id") and (not live or current != pending):
+            if not self._record_queue_outcome(streak, pending, None, 0):
+                return False
+            pending = None
+        timed_out = getattr(self, "_queue_timed_out_mids", ())
+        if (
             mid
             and mid != streak.get("last")
+            and (completed.get("outcome") in ("win", "loss", "draw") or mid not in timed_out)
             and (mid == pending or (stamp > since and stamp > streak.get("through", 0)))
         ):
             if not self._record_queue_outcome(streak, mid, completed.get("outcome"), stamp):
@@ -269,10 +300,15 @@ class _AutoQueueMixin(AutoQuestMixin):
             pending = streak.get("pending")
         if live and current not in (mid, pending, streak.get("last")):
             streak.update(pending=current, since=since)
-            self.settings.set("auto_queue_streak", streak)
+            self._persist_queue_streak(streak)
         return True
 
+    def _clear_pending_wait(self) -> None:
+        self._queue_pending_wait_mid = None
+        self._queue_pending_wait_since = 0.0
+
     def _record_queue_outcome(self, streak: dict, mid: str, outcome: str | None, stamp: float) -> bool:
+        did_lookup = False
         if outcome not in ("win", "loss", "draw"):
             # The watcher can receive MatchCompleted before the authoritative
             # result or miss it during reload. Retry from disk without scanning every poll.
@@ -280,33 +316,60 @@ class _AutoQueueMixin(AutoQuestMixin):
             if getattr(self, "_queue_retry_mid", None) != mid or now >= self._queue_retry_at:
                 from arenamcp.server import logged_queue_results
 
+                did_lookup = True
                 self._queue_retry_mid, self._queue_retry_at = mid, now + 5
-                records = logged_queue_results(streak.get("since", self._auto_queue_since), mid)
+                records = logged_queue_results(
+                    streak.get("since", getattr(self, "_auto_queue_since", 0)), mid
+                )
                 if records:
                     outcome = records[-1]["outcome"]
                     stamp = records[-1]["arena_completed_at"]
             if not outcome:
                 if streak.get("pending") != mid:
                     streak["pending"] = mid
-                    self.settings.set("auto_queue_streak", streak)
+                    self._persist_queue_streak(streak)
+                if getattr(self, "_queue_pending_wait_mid", None) != mid:
+                    self._queue_pending_wait_mid = mid
+                    self._queue_pending_wait_since = now
+                elif (
+                    did_lookup
+                    and now - getattr(self, "_queue_pending_wait_since", now) >= PENDING_RESULT_TIMEOUT_S
+                ):
+                    logger.warning(
+                        "Auto-queue: clearing unresolved pending match %s after %.0fs without a MatchCompleted log entry",
+                        mid,
+                        now - self._queue_pending_wait_since,
+                    )
+                    timed_out = getattr(self, "_queue_timed_out_mids", None)
+                    if timed_out is None:
+                        timed_out = self._queue_timed_out_mids = set()
+                    timed_out.add(mid)
+                    streak.pop("pending", None)
+                    self._persist_queue_streak(streak)
+                    self._clear_pending_wait()
+                    return True
                 self.ui.status("AUTO_QUEUE_DETAIL", "Waiting for Arena to confirm this match’s result.")
                 return False
+        self._clear_pending_wait()
+        timed_out = getattr(self, "_queue_timed_out_mids", None)
+        if timed_out is not None:
+            timed_out.discard(mid)
         if stamp and stamp <= streak.get("through", 0):
             # A delayed disk result for an older pending game cannot change
             # the streak after a more recent confirmed result.
             if streak.get("pending") == mid:
                 streak.pop("pending")
-                self.settings.set("auto_queue_streak", streak)
+                self._persist_queue_streak(streak)
             return True
         streak.update(
             losses=streak.get("losses", 0) + 1 if outcome == "loss" else 0,
             last=mid,
             through=max(stamp, streak.get("through", 0)),
         )
-        streak.setdefault("since", self._auto_queue_since)
+        streak.setdefault("since", getattr(self, "_auto_queue_since", 0))
         if streak.get("pending") == mid:
             streak.pop("pending", None)
-        self.settings.set("auto_queue_streak", streak)
+        self._persist_queue_streak(streak)
         limit = self._loss_limit()
         if limit > 0 and streak["losses"] >= limit:
             return self._stop_queue_after_losses()
@@ -385,6 +448,8 @@ class _AutoQueueMixin(AutoQuestMixin):
         self._queue_restore_streak = False
         self._queue_restore_results = None
         self._loss_safeguard_notified_key = None
+        self._clear_pending_wait()
+        self._queue_timed_out_mids = set()
         if hasattr(self, "settings"):
             self.settings.set("auto_queue_streak", fresh)
         if enable_auto_queue:
@@ -427,6 +492,8 @@ class _AutoQueueMixin(AutoQuestMixin):
         self._auto_queue_observed_match = None
         self._auto_queue_faulted = False
         self._winning_queue_last_sig = None
+        self._clear_pending_wait()
+        self._queue_timed_out_mids = set()
         self._suspend_auto_queue()
         if not enabled:
             approvals = getattr(self, "_event_entry_approvals", None)

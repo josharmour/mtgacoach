@@ -63,7 +63,7 @@ from arenamcp.logging_config import LOG_DIR, LOG_FILE, configure_logging
 from arenamcp.mana import get_local_seat_id
 from arenamcp.plan_card import PlanCard
 from arenamcp.settings import get_settings
-from arenamcp.standalone_auto_queue import AUTO_QUEUE_LOSS_LIMIT, LOSS_STOP_DETAIL, _AutoQueueMixin
+from arenamcp.standalone_auto_queue import _AutoQueueMixin
 from arenamcp.standalone_auto_reload import _AutoReloadMixin
 from arenamcp.standalone_autopilot_capture import _AutopilotCaptureMixin
 from arenamcp.standalone_concede import _ConcedeMixin
@@ -252,6 +252,10 @@ class StandaloneCoach(
         self._post_match_analysis_running: bool = False
         # Log offsets for the match in progress (arenamcp.match_bundle).
         self._match_bundle_ctx = None
+        # Lightweight turn-by-turn replay recorder for opted-in subscribers.
+        from arenamcp.match_replay import LiveReplayRecorder
+
+        self._replay_recorder = LiveReplayRecorder()
 
         # Vision watchdog: tempo anomaly detection + missed decision tracking
         self._tempo_tracker = _TempoTracker()
@@ -1262,6 +1266,17 @@ class StandaloneCoach(
 
         return _get_bridge_request_label(resp.get("request_type"), resp.get("request_class"))
 
+    def _live_autoplay_active(self) -> bool:
+        """True when autopilot is enabled for live (non-dry-run, non-land-drop) execution."""
+        engine = getattr(self, "_autopilot", None)
+        config = getattr(engine, "_config", None)
+        return bool(
+            getattr(self, "_autopilot_enabled", False)
+            and engine is not None
+            and not getattr(config, "dry_run", False)
+            and not getattr(config, "land_drop_mode", False)
+        )
+
     def _tick_decision_watchdog(self, curr_state: dict[str, Any]) -> str | None:
         """Escalate a bridge request that autoplay has left unanswered.
 
@@ -1274,15 +1289,8 @@ class StandaloneCoach(
         if watchdog is None:
             return None
         engine = getattr(self, "_autopilot", None)
-        config = getattr(engine, "_config", None)
         poller = getattr(self, "_bridge_poller", None)
-        if (
-            not getattr(self, "_autopilot_enabled", False)
-            or engine is None
-            or getattr(config, "dry_run", False)
-            or getattr(config, "land_drop_mode", False)
-            or poller is None
-        ):
+        if not self._live_autoplay_active() or engine is None or poller is None:
             watchdog.reset()
             return None
         bridge = getattr(poller, "_bridge", None)
@@ -1291,8 +1299,13 @@ class StandaloneCoach(
             from arenamcp.autopilot_models import AutopilotState
 
             watchdog.reset()
+            # Never overwrite an unrelated manual pause with a readiness wait reason,
+            # otherwise refresh_automation_readiness() would unpause it on recovery.
+            if getattr(engine, "_state", None) != AutopilotState.PAUSED or getattr(
+                engine, "_automation_wait_reason", None
+            ):
+                engine._automation_wait_reason = frozen
             engine._state = AutopilotState.PAUSED
-            engine._automation_wait_reason = frozen
             notice = (getattr(bridge, "connection_generation", None), frozen)
             if getattr(self, "_frozen_client_notice", None) != notice:
                 self._frozen_client_notice = notice
@@ -1301,7 +1314,14 @@ class StandaloneCoach(
                     self.ui.advice(frozen, "AUTOPILOT")
                 self.speak_advice(frozen, blocking=False, speech_category="essential")
             return "paused"
+        from arenamcp.autopilot_models import AutopilotState
+
+        was_frozen = getattr(self, "_frozen_client_notice", None) is not None
         self._frozen_client_notice = None
+        refresh = getattr(engine, "refresh_automation_readiness", None)
+        resumed = bool(callable(refresh) and refresh(curr_state))
+        if was_frozen and (resumed or getattr(engine, "_state", None) != AutopilotState.PAUSED):
+            logger.info("[WATCHDOG] Arena main thread resumed — autoplay ready")
         if not poller.connected:
             watchdog.reset()
             return None
@@ -1500,6 +1520,16 @@ class StandaloneCoach(
                         planner._turn_intent = None
                     self._autopilot_bug_needs_reset = False
                 self._autopilot._clear_events()
+                self._frozen_client_notice = None
+                bridge = getattr(getattr(self, "_bridge_poller", None), "_bridge", None)
+                if getattr(bridge, "client_frozen_reason", None):
+                    probe = getattr(bridge, "probe_frozen_recovery", None)
+                    if callable(probe):
+                        with contextlib.suppress(Exception):
+                            if probe(timeout=1.0):
+                                refresh = getattr(self._autopilot, "refresh_automation_readiness", None)
+                                if callable(refresh):
+                                    refresh({})
                 self._autopilot_enabled = True
                 self._finish_autopilot_recovery("autopilot_resumed")
                 self._sync_narration_mode()
@@ -1600,8 +1630,9 @@ class StandaloneCoach(
         """Emit the current control-state snapshot for GUI frontends."""
         self.ui.status("AUTO_QUEUE", "ON" if getattr(self, "_auto_queue_enabled", False) else "OFF")
         streak = self._reconcile_saved_loss_streak()
-        if not self._auto_queue_enabled and streak.get("losses", 0) >= AUTO_QUEUE_LOSS_LIMIT:
-            self.ui.status("AUTO_QUEUE_DETAIL", LOSS_STOP_DETAIL)
+        limit = self._loss_limit()
+        if not self._auto_queue_enabled and limit > 0 and streak.get("losses", 0) >= limit:
+            self.ui.status("AUTO_QUEUE_DETAIL", self._loss_stop_detail(limit))
             self._emit_loss_safeguard_advice()
         model_value = actual_model or self.model_name or "default"
         self.ui.status("MODEL", str(model_value))
@@ -2313,6 +2344,7 @@ class StandaloneCoach(
                     # Note: _post_match_analysis_text is NOT cleared here —
                     # it persists until F7 is pressed or a new analysis replaces it.
                     self._tempo_tracker.reset()
+                    self._replay_recorder.reset()
                     self._missed_decisions = []
                     self._recent_gre_log.clear()
                     self._vlm_card_cache.clear()
@@ -2399,6 +2431,7 @@ class StandaloneCoach(
                     # Note: _post_match_analysis_text is NOT cleared here —
                     # it persists until F7 is pressed or a new analysis replaces it.
                     self._tempo_tracker.reset()
+                    self._replay_recorder.reset()
                     self._missed_decisions = []
                     self._recent_gre_log.clear()
                     self._vlm_card_cache.clear()
@@ -2414,6 +2447,13 @@ class StandaloneCoach(
                 # End-state staging above runs first; navigation never delays
                 # those records or overlaps with the in-match autopilot.
                 match_finished = self._completed_match_wait(curr_state)
+
+                # Record lightweight board transitions after game-end / match-boundary
+                # handling so a new match's first frame never wipes the previous match
+                # before upload and finished-match frames do not repopulate a reset recorder.
+                if isinstance(curr_state, dict) and curr_match_id and not match_finished:
+                    with contextlib.suppress(Exception):
+                        self._replay_recorder.record_snapshot(curr_state)
                 # An armed engine reload completes only at a safe boundary;
                 # cancellation keeps the current engine running.
                 if self._engine_reload_checkpoint_due(curr_state):
@@ -2564,11 +2604,19 @@ class StandaloneCoach(
                     # autopilot continuation, malformed GRE chunks).
                     # Only needed when bridge is NOT providing decision detection.
                     bridge_active = self._bridge_poller and self._bridge_poller.connected
+                    _frozen_autoplay = bool(
+                        self._live_autoplay_active()
+                        and getattr(
+                            getattr(self._bridge_poller, "_bridge", None),
+                            "client_frozen_reason",
+                            None,
+                        )
+                    )
                     pending_now = curr_state.get("pending_decision")
                     if not pending_now:
                         self._last_advised_decision_sig = None
 
-                    if not bridge_active:
+                    if not bridge_active and not _frozen_autoplay:
                         if pending_now and "decision_required" not in triggers:
                             pending_sig = self._build_pending_decision_signature(curr_state)
                             # Force decision_required for time-critical decisions if not yet advised
@@ -2592,7 +2640,7 @@ class StandaloneCoach(
                     # game was lost on time).
                     if not pending_now and bridge_active:
                         pending_now = self._bridge_pending_label()
-                    if self._autopilot_enabled and self._autopilot and pending_now:
+                    if self._autopilot_enabled and self._autopilot and pending_now and not _frozen_autoplay:
                         if "decision_required" not in triggers:
                             # The loop only overlays bridge fields when poll()
                             # reports a NEW decision, so judge this window from a

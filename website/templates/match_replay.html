@@ -1,0 +1,297 @@
+{% extends "_base.html" %}
+
+{% block title %}{{ og_title }}{% endblock %}
+{% block description %}{{ og_description }}{% endblock %}
+
+{% block head %}
+    <meta property="og:site_name" content="mtgacoach">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="{{ og_title }}">
+    <meta property="og:description" content="{{ og_description }}">
+    <meta property="og:url" content="{{ og_url }}">
+    {% if og_image %}
+    <meta property="og:image" content="{{ og_image }}">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:image" content="{{ og_image }}">
+    {% else %}
+    <meta name="twitter:card" content="summary">
+    {% endif %}
+    <meta name="twitter:title" content="{{ og_title }}">
+    <meta name="twitter:description" content="{{ og_description }}">
+    <link rel="stylesheet" href="/static/css/profile.css?v=8">
+    <link rel="stylesheet" href="/static/css/replay.css?v=3">
+    <script src="/static/js/replay.js?v=3" defer></script>
+{% endblock %}
+
+{% block nav %}
+    <a href="/">Home</a>
+    <a href="/leaderboard">Leaderboard</a>
+    <a href="/profile">{% if signed_in %}My Profile{% else %}Profile{% endif %}</a>
+    {% if discord_invite_url %}<a href="{{ discord_invite_url }}" rel="noopener noreferrer">Discord</a>{% endif %}
+{% endblock %}
+
+{% block content %}
+<div id="replay-app"
+     class="wrap replay-shell"
+     data-share-id="{{ replay.share_id }}"
+     data-can-diag="{{ '1' if can_view_diagnostics else '0' }}"
+     data-bug-id="{{ replay.bug_id }}">
+
+    <header class="replay-header">
+        <div class="replay-title-col">
+            <div class="replay-badges">
+                <span class="res-pill res-{{ replay.result or 'unknown' }}">{{ (replay.result or 'MATCH') | upper }}</span>
+                {% if replay.autopilot == 1 %}
+                    <span class="badge patron">Autopilot</span>
+                {% elif replay.autopilot == 0 %}
+                    <span class="badge">Manual</span>
+                {% endif %}
+                {% if replay.format_name or replay.format_bucket %}
+                    <span class="badge">{{ replay.format_name or replay.format_bucket }}</span>
+                {% endif %}
+                {% if replay.turns %}
+                    <span class="muted small">{{ replay.turns }} turns</span>
+                {% endif %}
+                <span class="muted small">{{ replay.played_label }}</span>
+            </div>
+            <h1 class="replay-heading">
+                {% if replay.deck_slug %}
+                    <a class="deck-link" href="/decks/{{ replay.deck_slug }}">{{ replay.deck_name or "MTGA Match" }}</a>
+                {% else %}
+                    {{ replay.deck_name or "MTGA Match" }}
+                {% endif %}
+                <span class="muted replay-vs">vs. Opponent</span>
+            </h1>
+            <p class="muted small">
+                Played by
+                {% if replay.player_profile_url %}
+                    <a class="deck-link" href="{{ replay.player_profile_url }}"><strong>{{ replay.player_handle }}</strong></a>
+                {% else %}
+                    <strong>{{ replay.player_handle }}</strong>
+                {% endif %}
+                {% if replay.player_is_patron %}<span class="badge patron">Patron</span>{% endif %}
+                {% if replay.featured_card_name %}
+                    &middot; Featured: <span>{{ replay.featured_card_name }}</span>
+                {% endif %}
+            </p>
+        </div>
+        <div class="replay-share-actions">
+            <button type="button" class="button primary" id="copy-share-btn">Copy Share Link</button>
+            <button type="button" class="button quiet" id="copy-turn-btn">Copy Turn 1 Link</button>
+            {% if can_view_diagnostics %}
+            <button type="button" class="button diag-btn" id="open-diag-btn" aria-expanded="false">
+                Bug {{ replay.bug_id or "Diagnostics" }}
+            </button>
+            {% endif %}
+        </div>
+    </header>
+
+    <p id="replay-live-status" class="sr-only" role="status"></p>
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+    <div id="replay-loading" class="replay-loading">
+        <p>Loading turn-by-turn replay&hellip;</p>
+    </div>
+
+    <div id="replay-error" class="replay-error" hidden>
+        <h2>Unable to load replay</h2>
+        <p id="replay-error-msg" class="muted"></p>
+    </div>
+
+    <div id="replay-stage" class="replay-layout" hidden>
+        <!-- LEFT/MAIN COLUMN: PLAYMAT + TIMELINE + CONTROLS -->
+        <section class="playmat-column" aria-label="Match battlefield replay">
+            <div class="playmat" id="playmat">
+                <!-- OPPONENT STRIP -->
+                <div class="player-strip opp-strip">
+                    <div class="player-id">
+                        <span class="player-name">Opponent</span>
+                        <span class="color-pips" id="opp-colors"></span>
+                        <span class="active-dot" id="opp-active-dot" hidden>Active</span>
+                    </div>
+                    <div class="opp-hand-fan" id="opp-hand-fan" aria-label="Opponent hand"></div>
+                    <div class="zone-counters">
+                        <button type="button" class="zone-pill" id="opp-lib-pill" aria-label="Opponent library count" disabled>Lib <strong id="opp-lib-n">0</strong></button>
+                        <button type="button" class="zone-pill clickable" id="opp-gy-btn">GY <strong id="opp-gy-n">0</strong></button>
+                        <button type="button" class="zone-pill clickable" id="opp-ex-btn">Exile <strong id="opp-ex-n">0</strong></button>
+                        <button type="button" class="zone-pill clickable" id="opp-cmd-btn" hidden>Cmd <strong id="opp-cmd-n">0</strong></button>
+                        <div class="life-badge opp-life" aria-label="Opponent life total">
+                            <span id="opp-life">20</span>
+                            <span class="life-delta" id="opp-life-delta" hidden></span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- OPPONENT BATTLEFIELD -->
+                <div class="bf-half opp-bf">
+                    <div class="bf-row lands-row" id="opp-lands" aria-label="Opponent lands"></div>
+                    <div class="bf-row perms-row" id="opp-perms" aria-label="Opponent permanents"></div>
+                </div>
+
+                <!-- CENTER TURN / PHASE / STACK / COMBAT RIBBON -->
+                <div class="center-ribbon">
+                    <div class="turn-phase-bar">
+                        <strong id="turn-badge">Turn 1</strong>
+                        <span id="active-badge" class="muted">Your Turn</span>
+                        <span class="phase-pill" id="phase-badge">Main 1</span>
+                        <span class="step-counter muted small" id="step-counter">1 / 1</span>
+                    </div>
+                    <div class="phase-pips" id="phase-pips" aria-hidden="true">
+                        <span data-p="Phase_Beginning">Beg</span>
+                        <span data-p="Phase_Main1">M1</span>
+                        <span data-p="Phase_Combat">Cbt</span>
+                        <span data-p="Phase_Main2">M2</span>
+                        <span data-p="Phase_Ending">End</span>
+                    </div>
+                </div>
+
+                <div class="stack-tray" id="stack-tray" hidden aria-label="Cards on the stack">
+                    <span class="tray-label">Stack</span>
+                    <div class="stack-items" id="stack-items"></div>
+                </div>
+
+                <div class="combat-tray" id="combat-tray" hidden aria-label="Combat summary">
+                    <span class="tray-label">Combat</span>
+                    <div class="combat-items" id="combat-items"></div>
+                </div>
+
+                <!-- YOUR BATTLEFIELD -->
+                <div class="bf-half you-bf">
+                    <div class="bf-row perms-row" id="you-perms" aria-label="Your permanents"></div>
+                    <div class="bf-row lands-row" id="you-lands" aria-label="Your lands"></div>
+                </div>
+
+                <!-- YOUR STRIP + HAND -->
+                <div class="player-strip you-strip">
+                    <div class="player-id">
+                        <span class="player-name" id="you-name">{{ replay.player_handle }}</span>
+                        <span class="color-pips" id="you-colors"></span>
+                        <span class="active-dot" id="you-active-dot" hidden>Active</span>
+                    </div>
+                    <div class="zone-counters">
+                        <button type="button" class="zone-pill" id="you-lib-pill" aria-label="Your library count" disabled>Lib <strong id="you-lib-n">0</strong></button>
+                        <button type="button" class="zone-pill clickable" id="you-gy-btn">GY <strong id="you-gy-n">0</strong></button>
+                        <button type="button" class="zone-pill clickable" id="you-ex-btn">Exile <strong id="you-ex-n">0</strong></button>
+                        <button type="button" class="zone-pill clickable" id="you-cmd-btn" hidden>Cmd <strong id="you-cmd-n">0</strong></button>
+                        <div class="life-badge you-life" aria-label="Your life total">
+                            <span id="you-life">20</span>
+                            <span class="life-delta" id="you-life-delta" hidden></span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="you-hand-tray" id="you-hand" aria-label="Your hand"></div>
+            </div>
+
+            <!-- TIMELINE SCRUBBER + LIFE SPARKLINE -->
+            <div class="timeline-card">
+                <div class="sparkline-wrap" id="life-sparkline" aria-hidden="true"></div>
+                <div class="scrubber-row">
+                    <label for="step-scrubber" class="sr-only">Replay timeline step</label>
+                    <input type="range" id="step-scrubber" min="0" max="0" value="0">
+                </div>
+                <div class="turn-chips" id="turn-chips" aria-label="Jump to turn"></div>
+
+                <!-- PLAYBACK TOOLBAR -->
+                <div class="playback-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Replay playback controls" aria-controls="playmat">
+                    <div class="tb-group" role="group" aria-label="Step navigation">
+                        <button type="button" class="tb-btn" id="btn-first" aria-label="First step" title="First step (Home)">|&#9664;</button>
+                        <button type="button" class="tb-btn" id="btn-prev-turn" aria-label="Previous turn" title="Previous turn (Shift+Left)">&#9664;&#9664;</button>
+                        <button type="button" class="tb-btn" id="btn-prev" aria-label="Previous step" title="Previous step (Left)">&#9664;</button>
+                        <button type="button" class="tb-btn tb-play" id="btn-play" aria-label="Play replay" title="Play / Pause (Space)">&#9654; Play</button>
+                        <button type="button" class="tb-btn" id="btn-next" aria-label="Next step" title="Next step (Right)">&#9654;</button>
+                        <button type="button" class="tb-btn" id="btn-next-turn" aria-label="Next turn" title="Next turn (Shift+Right)">&#9654;&#9654;</button>
+                        <button type="button" class="tb-btn" id="btn-last" aria-label="Last step" title="Last step (End)">&#9654;|</button>
+                    </div>
+                    <span class="tb-sep" role="separator" aria-orientation="vertical"></span>
+                    <div class="tb-group" role="group" aria-label="Playback speed">
+                        <button type="button" class="tb-btn speed-btn" data-speed="0.5" aria-pressed="false">0.5&times;</button>
+                        <button type="button" class="tb-btn speed-btn" data-speed="1" aria-pressed="true">1&times;</button>
+                        <button type="button" class="tb-btn speed-btn" data-speed="2" aria-pressed="false">2&times;</button>
+                        <button type="button" class="tb-btn speed-btn" data-speed="4" aria-pressed="false">4&times;</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- RIGHT RAIL: COACH CALLOUT + PLAY-BY-PLAY LOG -->
+        <aside class="rail-column" aria-label="Play-by-play and coach notes">
+            <div class="rail-card coach-card" id="coach-callout" hidden>
+                <div class="rail-head">
+                    <h2>Coach / Autopilot</h2>
+                    <span class="badge" id="coach-kind"></span>
+                </div>
+                <p class="coach-chosen" id="coach-chosen"></p>
+                <p class="muted small" id="coach-summary"></p>
+            </div>
+
+            <div class="rail-card log-card">
+                <div class="rail-head">
+                    <h2>Play-by-Play</h2>
+                    <span class="muted small" id="log-count"></span>
+                </div>
+                <div class="log-list" id="play-log" tabindex="0" aria-label="Match action log"></div>
+            </div>
+        </aside>
+    </div>
+
+    {% if can_view_diagnostics %}
+    <!-- PRIVATE FULL BUG-REPORT DIAGNOSTICS (OWNER & ADMINS ONLY) -->
+    <section id="diag-drawer" class="diag-drawer" hidden aria-label="Full bug report diagnostics">
+        <div class="diag-head">
+            <div>
+                <p class="kicker">Private Bug Report Diagnostics (Owner &amp; Moderators Only)</p>
+                <h2 id="diag-title">Loading full diagnostics&hellip;</h2>
+                <p class="muted small" id="diag-meta"></p>
+            </div>
+            <div class="diag-head-actions">
+                <a id="diag-thread-link" class="button quiet" href="#" target="_blank" rel="noopener noreferrer" hidden>Open Discord Thread &rarr;</a>
+                <button type="button" class="button quiet" id="close-diag-btn">Hide</button>
+            </div>
+        </div>
+        <p id="diag-note" class="diag-note"></p>
+
+        <div id="diag-shots" class="diag-shots" hidden></div>
+
+        <div class="diag-grid">
+            <div class="diag-pane">
+                <h3>Recorded Decisions &amp; Legal Actions (<span id="diag-dec-count">0</span>)</h3>
+                <div id="diag-decisions" class="diag-scroll"></div>
+            </div>
+            <div class="diag-pane">
+                <h3>Coach Advice &amp; Redacted Log</h3>
+                <input type="search" id="diag-log-filter" class="diag-filter" placeholder="Filter log lines (e.g. combat, block, error)…" aria-label="Filter coach log">
+                <pre id="diag-log" class="diag-log"></pre>
+            </div>
+        </div>
+    </section>
+    {% endif %}
+
+    <!-- CARD INSPECTOR MODAL -->
+    <dialog id="card-inspector-dialog" class="inspector-dialog" closedby="any" aria-labelledby="inspector-card-name">
+        <div class="inspector-body">
+            <div class="inspector-art-col">
+                <img id="inspector-img" src="" alt="" width="300" height="418" loading="lazy">
+            </div>
+            <div class="inspector-info-col">
+                <h1 id="inspector-card-name" class="dialog-title">Card</h1>
+                <p id="inspector-meta" class="muted small"></p>
+                <p id="inspector-status" class="inspector-status" hidden></p>
+                <pre id="inspector-oracle" class="inspector-oracle"></pre>
+                <div class="dialog-actions">
+                    <form method="dialog"><button value="close" class="button quiet" autofocus>Close</button></form>
+                </div>
+            </div>
+        </div>
+    </dialog>
+
+    <!-- ZONE INSPECTOR MODAL (GRAVEYARD / EXILE / COMMAND) -->
+    <dialog id="zone-inspector-dialog" class="zone-dialog" closedby="any" aria-labelledby="zone-dialog-title">
+        <h1 id="zone-dialog-title" class="dialog-title">Zone</h1>
+        <div id="zone-dialog-grid" class="zone-card-grid"></div>
+        <div class="dialog-actions">
+            <form method="dialog"><button value="close" class="button quiet" autofocus>Close</button></form>
+        </div>
+    </dialog>
+</div>
+{% endblock %}

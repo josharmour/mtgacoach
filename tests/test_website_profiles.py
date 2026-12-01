@@ -814,3 +814,163 @@ def test_profile_and_public_analytics_privacy_rank_stamping_and_csp(site, tmp_pa
         json={"leaderboard_opt_in": False},
     )
     assert client.get("/v1/players/AnalyticsAce/analytics").status_code == 404
+
+
+def test_multi_arena_account_linking_switching_and_single_key_routing(site) -> None:
+    client, _db, _app = site
+    import match_bundles
+
+    # Set distinct display names on two accounts
+    client.patch(
+        "/v1/profile/settings", headers=_auth_header(PATRON_KEY), json={"display_name": "ArmourMain"}
+    )
+    client.patch(
+        "/v1/profile/settings", headers=_auth_header(PATRON_KEY_2), json={"display_name": "ArmourAlt"}
+    )
+    owner1 = match_bundles.owner_of(PATRON_KEY)
+    owner2 = match_bundles.owner_of(PATRON_KEY_2)
+    trial_owner = match_bundles.owner_of(TRIAL_KEY)
+
+    # Sign in via web session on PATRON_KEY
+    mint = client.post("/v1/profile/login-token", headers=_auth_header(PATRON_KEY)).json()
+    tok = parse_qs(urlparse(mint["login_url"]).query)["token"][0]
+    client.get(f"/profile/auth/exchange?token={tok}", follow_redirects=False)
+    prof_html = client.get("/profile").text
+    csrf = re.search(r'data-csrf="([^"]+)"', prof_html).group(1)
+
+    # Control: switching to an unlinked account fails with 403
+    bad_sw = client.post(
+        "/v1/profile/switch-account",
+        headers={"X-CSRF-Token": csrf},
+        json={"owner": trial_owner},
+    )
+    assert bad_sw.status_code == 403
+
+    # Link PATRON_KEY_2 under PATRON_KEY
+    link_res = client.post(
+        "/v1/profile/link-account",
+        headers={"X-CSRF-Token": csrf},
+        json={"license_key": PATRON_KEY_2, "label": "Alt Wizards"},
+    )
+    assert link_res.status_code == 200
+    accts = link_res.json()["linked_accounts"]
+    assert [a["owner"] for a in accts] == [owner1, owner2]
+
+    # Switch to owner2 without logging out
+    sw = client.post(
+        "/v1/profile/switch-account",
+        headers={"X-CSRF-Token": csrf},
+        json={"owner": owner2},
+    )
+    assert sw.status_code == 200
+    assert sw.json()["active_owner"] == owner2
+
+    # /v1/profile/me and /profile now serve ArmourAlt while keeping switcher intact
+    me_alt = client.get("/v1/profile/me").json()
+    assert me_alt["profile"]["display_name"] == "ArmourAlt"
+    assert len(me_alt["linked_accounts"]) == 2
+    assert any(a["owner"] == owner2 and a["is_active"] for a in me_alt["linked_accounts"])
+
+    # Single-key multi-Arena routing: pushing two different arena_account_ids under PATRON_KEY
+    now = time.time()
+    r1 = client.post(
+        "/v1/sync/push",
+        headers=_auth_header(PATRON_KEY),
+        json={
+            "arena_account_id": "arena_hash_one",
+            "matches": [{"match_id": "m-a1", "played_at": now, "result": "win", "format_name": "Ladder"}],
+        },
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/v1/sync/push",
+        headers=_auth_header(PATRON_KEY),
+        json={
+            "arena_account_id": "arena_hash_two",
+            "matches": [{"match_id": "m-a2", "played_at": now, "result": "loss", "format_name": "Ladder"}],
+        },
+    )
+    assert r2.status_code == 200
+    # Second arena_account_id auto-created a 3rd linked profile so matches stay isolated
+    me_now = client.get("/v1/profile/me").json()
+    assert len(me_now["linked_accounts"]) == 3
+
+    # Unlinking owner2 switches active session safely back to primary owner1
+    un = client.delete(f"/v1/profile/link-account/{owner2}", headers={"X-CSRF-Token": csrf})
+    assert un.status_code == 200
+    assert un.json()["active_owner"] == owner1
+    assert client.get("/v1/profile/me").json()["profile"]["display_name"] == "ArmourMain"
+
+
+def test_linking_trial_key_never_grants_permanent_patron_and_blocks_multihop(site) -> None:
+    """Finding 7: linking + unlinking a trial key never elevates it to Patron; multi-hop links are rejected."""
+    client, _db, _app = site
+    import match_bundles
+
+    trial_owner = match_bundles.owner_of(TRIAL_KEY)
+    patron2_owner = match_bundles.owner_of(PATRON_KEY_2)
+
+    # Sign in as Patron 1 and link TRIAL_KEY
+    mint1 = client.post("/v1/profile/login-token", headers=_auth_header(PATRON_KEY))
+    tok1 = parse_qs(urlparse(mint1.json()["login_url"]).query)["token"][0]
+    client.get(f"/profile/auth/exchange?token={tok1}", follow_redirects=False)
+    csrf1 = re.search(r'data-csrf="([^"]+)"', client.get("/profile").text).group(1)
+
+    link_trial = client.post(
+        "/v1/profile/link-account",
+        headers={"X-CSRF-Token": csrf1},
+        json={"license_key": TRIAL_KEY, "label": "Trial Alt"},
+    )
+    assert link_trial.status_code == 200
+
+    # Unlink TRIAL_KEY and sign in directly as TRIAL_KEY
+    assert (
+        client.delete(f"/v1/profile/link-account/{trial_owner}", headers={"X-CSRF-Token": csrf1}).status_code
+        == 200
+    )
+
+    client.cookies.clear()
+    mint_t = client.post("/v1/profile/login-token", headers=_auth_header(TRIAL_KEY))
+    tok_t = parse_qs(urlparse(mint_t.json()["login_url"]).query)["token"][0]
+    client.get(f"/profile/auth/exchange?token={tok_t}", follow_redirects=False)
+    csrf_t = re.search(r'data-csrf="([^"]+)"', client.get("/profile").text).group(1)
+
+    me_trial = client.get("/v1/profile/me").json()
+    assert me_trial["profile"]["is_patron"] is False
+    assert (
+        client.patch(
+            "/v1/profile/settings",
+            headers={"X-CSRF-Token": csrf_t},
+            json={"replay_mode": "all"},
+        ).status_code
+        == 403
+    )
+
+    # Multi-hop check: Patron 1 creates a child profile (becomes a group_owner),
+    # then Patron 2 tries to link Patron 1 -> must fail with 409 so children aren't orphaned.
+    client.cookies.clear()
+    mint1b = client.post("/v1/profile/login-token", headers=_auth_header(PATRON_KEY))
+    tok1b = parse_qs(urlparse(mint1b.json()["login_url"]).query)["token"][0]
+    client.get(f"/profile/auth/exchange?token={tok1b}", follow_redirects=False)
+    csrf1b = re.search(r'data-csrf="([^"]+)"', client.get("/profile").text).group(1)
+    assert (
+        client.post(
+            "/v1/profile/link-account",
+            headers={"X-CSRF-Token": csrf1b},
+            json={"create_arena_profile": True, "display_name": "ChildArenaTwo"},
+        ).status_code
+        == 200
+    )
+
+    client.cookies.clear()
+    mint2 = client.post("/v1/profile/login-token", headers=_auth_header(PATRON_KEY_2))
+    tok2 = parse_qs(urlparse(mint2.json()["login_url"]).query)["token"][0]
+    client.get(f"/profile/auth/exchange?token={tok2}", follow_redirects=False)
+    csrf2 = re.search(r'data-csrf="([^"]+)"', client.get("/profile").text).group(1)
+    multi_hop = client.post(
+        "/v1/profile/link-account",
+        headers={"X-CSRF-Token": csrf2},
+        json={"license_key": PATRON_KEY, "label": "Nested Group"},
+    )
+    assert multi_hop.status_code == 409
+    assert patron2_owner != trial_owner

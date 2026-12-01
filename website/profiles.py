@@ -43,6 +43,15 @@ MAX_COLLECTION_CARDS = 30000
 MAX_CATALOG_ENTRIES = 5000
 MAX_DECKS_PER_SYNC = 300
 MAX_SYNC_BODY_BYTES = 8 * 1024 * 1024
+VALID_REPLAY_MODES = ("off", "autopilot", "all")
+
+
+def normalize_replay_mode(value: Any, *, is_patron: bool = True) -> str:
+    """Normalize account-wide replay opt-in mode; non-subscribers stay 'off'."""
+    if not is_patron:
+        return "off"
+    mode = str(value or "off").strip().lower()
+    return mode if mode in VALID_REPLAY_MODES else "off"
 
 _DISPLAY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{1,31}$")
 _DISCORD_HANDLE_RE = re.compile(r"^[A-Za-z0-9._#@-]{0,40}$")
@@ -108,6 +117,7 @@ def init_db() -> None:
                 collection_card_count INTEGER NOT NULL DEFAULT 0,
                 collection_updated_at REAL,
                 discord_handle TEXT NOT NULL DEFAULT '',
+                replay_mode TEXT NOT NULL DEFAULT 'off',
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
@@ -218,6 +228,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS web_sessions (
                 session_hash TEXT PRIMARY KEY,
                 owner TEXT NOT NULL,
+                active_owner TEXT NOT NULL DEFAULT '',
                 auth_source TEXT NOT NULL,
                 csrf_token TEXT NOT NULL,
                 created_at REAL NOT NULL,
@@ -225,8 +236,30 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
                 ON web_sessions(expires_at);
+
+            CREATE TABLE IF NOT EXISTS linked_accounts (
+                group_owner TEXT NOT NULL,
+                target_owner TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                arena_account_id TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                PRIMARY KEY (group_owner, target_owner)
+            );
+            CREATE INDEX IF NOT EXISTS idx_linked_accounts_target
+                ON linked_accounts(target_owner);
+            CREATE INDEX IF NOT EXISTS idx_linked_accounts_arena
+                ON linked_accounts(group_owner, arena_account_id)
+                WHERE arena_account_id != '';
             """
         )
+        prof_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(player_profiles)").fetchall()}
+        if "replay_mode" not in prof_cols:
+            conn.execute("ALTER TABLE player_profiles ADD COLUMN replay_mode TEXT NOT NULL DEFAULT 'off'")
+        if "arena_account_id" not in prof_cols:
+            conn.execute("ALTER TABLE player_profiles ADD COLUMN arena_account_id TEXT NOT NULL DEFAULT ''")
+        sess_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(web_sessions)").fetchall()}
+        if "active_owner" not in sess_cols:
+            conn.execute("ALTER TABLE web_sessions ADD COLUMN active_owner TEXT NOT NULL DEFAULT ''")
         match_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(player_matches)").fetchall()}
         for col_name, col_def in (
             ("rank_step", "INTEGER NOT NULL DEFAULT 0"),
@@ -330,6 +363,17 @@ def normalize_deck_format(fmt: str) -> str:
     if "standard" in folded or folded in {"", "ladder", "play", "tradladder"}:
         return "standard"
     return folded if folded in ALLOWED_DECK_FORMATS else "standard"
+
+
+def _is_ranked_match(format_name: Any, format_bucket: str) -> bool:
+    """True for MTGA ranked Constructed Ladder or Limited Draft/Sealed events."""
+    fb = str(format_bucket or "other").strip().lower()
+    if fb == "limited":
+        return True
+    if fb == "brawl":
+        return False
+    fl = str(format_name or "").strip().lower()
+    return ("ladder" in fl) or ("ranked" in fl)
 
 
 def compute_rank_score(
@@ -773,7 +817,7 @@ def _apply_security_headers(response: Any, *, is_html: bool = False, no_store: b
 def ensure_profile(conn, owner: str, *, auth_source: str = "", default_opt_in: bool = True) -> dict[str, Any]:
     """Ensure a player_profiles row exists for owner and refresh patron status."""
     now = time.time()
-    is_patron = 1 if auth_source == "subscriber" else None
+    is_patron = (1 if auth_source == "subscriber" else 0) if auth_source else None
     row = conn.execute("SELECT * FROM player_profiles WHERE owner = ?", (owner,)).fetchone()
     if row is None:
         conn.execute(
@@ -878,6 +922,144 @@ async def authorize_key_value(raw_key: str) -> dict[str, str]:
     raise HTTPException(401, "Invalid license key")
 
 
+def _resolve_group_owner(conn, owner: str) -> str:
+    """Return the primary group_owner for *owner* (either itself or its parent link)."""
+    row = conn.execute(
+        "SELECT group_owner FROM linked_accounts WHERE target_owner = ? ORDER BY created_at ASC LIMIT 1",
+        (owner,),
+    ).fetchone()
+    return str(row["group_owner"]) if row else owner
+
+
+def get_linked_owners(conn, owner: str) -> list[str]:
+    """Return all owner IDs in *owner*'s linked account group, primary first."""
+    group = _resolve_group_owner(conn, owner)
+    ordered = [group]
+    for r in conn.execute(
+        "SELECT target_owner FROM linked_accounts WHERE group_owner = ? ORDER BY created_at ASC",
+        (group,),
+    ).fetchall():
+        t = str(r["target_owner"])
+        if t and t not in ordered:
+            ordered.append(t)
+    return ordered
+
+
+def list_linked_accounts(conn, active_owner: str, primary_owner: Optional[str] = None) -> list[dict[str, Any]]:
+    """Return display summaries for every Arena profile in the caller's linked group."""
+    base = primary_owner or active_owner
+    group = _resolve_group_owner(conn, base)
+    owners = get_linked_owners(conn, group)
+    label_map: dict[str, str] = {}
+    for r in conn.execute(
+        "SELECT target_owner, label FROM linked_accounts WHERE group_owner = ?",
+        (group,),
+    ).fetchall():
+        label_map[str(r["target_owner"])] = str(r["label"] or "")
+
+    out: list[dict[str, Any]] = []
+    for o in owners:
+        prof = conn.execute(
+            """
+            SELECT owner, display_name, is_patron,
+                   constructed_rank_class, constructed_rank_tier, constructed_rank_step,
+                   constructed_mythic_pct, constructed_mythic_place,
+                   limited_rank_class, limited_rank_tier, limited_rank_step,
+                   limited_mythic_pct, limited_mythic_place
+            FROM player_profiles WHERE owner = ?
+            """,
+            (o,),
+        ).fetchone()
+        if prof is None:
+            continue
+        handle = (prof["display_name"] or "").strip() or label_map.get(o) or anonymous_handle(o)
+        c_rank = format_rank_label(
+            prof["constructed_rank_class"] or "",
+            int(prof["constructed_rank_tier"] or 0),
+            int(prof["constructed_rank_step"] or 0),
+            prof["constructed_mythic_pct"],
+            prof["constructed_mythic_place"],
+        )
+        out.append(
+            {
+                "owner": o,
+                "handle": handle,
+                "label": label_map.get(o, ""),
+                "constructed_rank": c_rank,
+                "is_patron": bool(prof["is_patron"]),
+                "is_primary": o == group,
+                "is_active": o == active_owner,
+            }
+        )
+    return out
+
+
+def resolve_sync_target_owner(
+    conn,
+    root_owner: str,
+    arena_account_id: str,
+    *,
+    auth_source: str = "",
+) -> str:
+    """Route single-key multi-Arena sync payloads to the matching linked Arena profile.
+
+    - If *arena_account_id* is empty: stays on *root_owner* (legacy single-account behavior).
+    - First Arena account seen on *root_owner* binds to *root_owner* (zero migration disruption).
+    - A second distinct *arena_account_id* under a Patron key binds/creates a linked Arena profile
+      under ``linked_accounts`` so two Wizards accounts never mix their decks or ladder climb.
+    """
+    aid = str(arena_account_id or "").strip()[:64]
+    if not aid:
+        return root_owner
+    prof = ensure_profile(conn, root_owner, auth_source=auth_source)
+    cur_aid = str(prof.get("arena_account_id") or "").strip()
+    if not cur_aid:
+        conn.execute(
+            "UPDATE player_profiles SET arena_account_id = ?, updated_at = ? WHERE owner = ?",
+            (aid, time.time(), root_owner),
+        )
+        return root_owner
+    if cur_aid == aid:
+        return root_owner
+
+    group = _resolve_group_owner(conn, root_owner)
+    # Check if already bound to a linked account in this group
+    bound = conn.execute(
+        "SELECT target_owner FROM linked_accounts WHERE group_owner = ? AND arena_account_id = ?",
+        (group, aid),
+    ).fetchone()
+    if bound:
+        return str(bound["target_owner"])
+    # Check if another already-linked account has this arena_account_id on its profile
+    for lo in get_linked_owners(conn, group):
+        r = conn.execute("SELECT arena_account_id FROM player_profiles WHERE owner = ?", (lo,)).fetchone()
+        if r and str(r["arena_account_id"] or "") == aid:
+            return lo
+
+    # Auto-provision a linked child profile for a Patron's 2nd Wizards account under the same key
+    if not bool(prof.get("is_patron")) and auth_source != "subscriber":
+        return root_owner
+    child_owner = _sha256_hex(f"{group}:arena:{aid}")[:16]
+    now = time.time()
+    ensure_profile(conn, child_owner, auth_source="subscriber")
+    conn.execute(
+        """
+        UPDATE player_profiles
+        SET arena_account_id = ?, is_patron = 1, replay_mode = ?, updated_at = ?
+        WHERE owner = ?
+        """,
+        (aid, str(prof.get("replay_mode") or "off"), now, child_owner),
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO linked_accounts (group_owner, target_owner, label, arena_account_id, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (group, child_owner, "Arena Account 2", aid, now),
+    )
+    return child_owner
+
+
 async def resolve_auth(
     request: Request,
     *,
@@ -886,7 +1068,7 @@ async def resolve_auth(
     allow_bearer: bool = True,
     allow_cookie: bool = True,
     csrf_override: str = "",
-) -> Optional[dict[str, str]]:
+) -> Optional[dict[str, Any]]:
     """Authenticate via Bearer license/trial key or HttpOnly web session cookie."""
     bearer = _extract_license_key(request).strip()
     if bearer and allow_bearer:
@@ -894,7 +1076,15 @@ async def resolve_auth(
         owner = match_bundles.owner_of(auth["license_key"])
         with _get_db().get_db() as conn:
             ensure_profile(conn, owner, auth_source=auth["source"])
-        return {"owner": owner, "auth_source": auth["source"], "via": "bearer", "csrf_token": ""}
+            linked = get_linked_owners(conn, owner)
+        return {
+            "owner": owner,
+            "primary_owner": owner,
+            "linked_owners": linked,
+            "auth_source": auth["source"],
+            "via": "bearer",
+            "csrf_token": "",
+        }
 
     if allow_cookie:
         cookie_val = (
@@ -902,19 +1092,29 @@ async def resolve_auth(
         ).strip()
         if cookie_val:
             now = time.time()
+            sess_hash = _sha256_hex(cookie_val)
             with _get_db().get_db() as conn:
                 row = conn.execute(
-                    "SELECT owner, auth_source, csrf_token, expires_at FROM web_sessions WHERE session_hash = ?",
-                    (_sha256_hex(cookie_val),),
+                    "SELECT owner, active_owner, auth_source, csrf_token, expires_at FROM web_sessions WHERE session_hash = ?",
+                    (sess_hash,),
                 ).fetchone()
                 if row and float(row["expires_at"]) > now:
                     if check_csrf:
                         supplied = (csrf_override or request.headers.get("X-CSRF-Token") or "").strip()
                         if not supplied or not hmac.compare_digest(supplied, str(row["csrf_token"])):
                             raise HTTPException(403, "Invalid or missing CSRF token")
-                    ensure_profile(conn, row["owner"], auth_source=row["auth_source"])
+                    primary_owner = str(row["owner"])
+                    ensure_profile(conn, primary_owner, auth_source=row["auth_source"])
+                    linked = get_linked_owners(conn, primary_owner)
+                    cand_active = str(row["active_owner"] or "").strip()
+                    active_owner = cand_active if (cand_active and cand_active in linked) else primary_owner
+                    if active_owner != primary_owner:
+                        ensure_profile(conn, active_owner)
                     return {
-                        "owner": row["owner"],
+                        "owner": active_owner,
+                        "primary_owner": primary_owner,
+                        "linked_owners": linked,
+                        "session_hash": sess_hash,
                         "auth_source": row["auth_source"],
                         "via": "cookie",
                         "csrf_token": str(row["csrf_token"]),
@@ -1321,6 +1521,7 @@ def _build_match_performance_summary(
             ts = float(m["played_at"] or 0)
             recent.append(
                 {
+                    "match_id": m["match_id"],
                     "result": res,
                     "format_name": m["format_name"] or m["format_bucket"] or "",
                     "turns": t,
@@ -1329,6 +1530,7 @@ def _build_match_performance_summary(
                     "played_label": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
                     if ts > 0
                     else "—",
+                    "replay_url": "",
                 }
             )
 
@@ -1414,6 +1616,27 @@ def _build_deck_performance(conn, row: Any) -> dict[str, Any]:
         else:
             matches = []
         perf = _build_match_performance_summary(matches, now=now, include_recent=True)
+        if perf.get("recent_matches"):
+            try:
+                import replays
+
+                owner_prof = conn.execute(
+                    "SELECT is_patron, replay_mode FROM player_profiles WHERE owner = ?",
+                    (owner,),
+                ).fetchone()
+                rlinks = replays.lookup_match_replay_links(
+                    conn,
+                    owner,
+                    perf["recent_matches"],
+                    is_patron=bool(owner_prof and owner_prof["is_patron"]),
+                    replay_mode=str((owner_prof["replay_mode"] if owner_prof else "off") or "off"),
+                )
+                for rm in perf["recent_matches"]:
+                    info = rlinks.get(str(rm.get("match_id") or ""))
+                    if info:
+                        rm["replay_url"] = info["replay_url"]
+            except Exception:
+                pass
 
     perf["community"] = community_perf
     return perf
@@ -1435,7 +1658,7 @@ def _deck_slug_lookup(deck_rows: list[Any]) -> tuple[dict[str, str], dict[str, s
     return slug_by_ident, slug_by_name
 
 
-def _build_profile_summary(conn, owner: str) -> dict[str, Any]:
+def _build_profile_summary(conn, owner: str, *, include_private_replays: bool = False) -> dict[str, Any]:
     prof = dict(conn.execute("SELECT * FROM player_profiles WHERE owner = ?", (owner,)).fetchone())
     wildcards = json.loads(prof.get("wildcards_json") or "{}")
     collection = json.loads(prof.get("collection_json") or "{}")
@@ -1538,10 +1761,29 @@ def _build_profile_summary(conn, owner: str) -> dict[str, Any]:
         (owner,),
     ).fetchall()
     slug_by_ident, slug_by_name = _deck_slug_lookup(deck_rows)
+    replay_links: dict[str, dict[str, Any]] = {}
+    if recent_matches:
+        try:
+            import replays
+
+            replay_links = replays.lookup_match_replay_links(
+                conn,
+                owner,
+                recent_matches,
+                is_patron=bool(prof.get("is_patron")),
+                replay_mode=str(prof.get("replay_mode") or "off"),
+                include_private=include_private_replays,
+            )
+        except Exception:
+            replay_links = {}
     for rm in recent_matches:
         ident = rm.get("deck_identity") or ""
         dname = str(rm.get("deck_name") or "").strip().lower()
         rm["deck_slug"] = (ident and slug_by_ident.get(ident)) or (dname and slug_by_name.get(dname)) or ""
+        rinfo = replay_links.get(str(rm.get("match_id") or ""))
+        rm["replay_url"] = rinfo["replay_url"] if rinfo else ""
+        rm["replay_tier"] = rinfo["tier"] if rinfo else ""
+        rm["bug_id"] = rinfo["bug_id"] if rinfo else ""
     all_card_names = {
         c.get("name", "")
         for r in deck_rows
@@ -1586,6 +1828,7 @@ def _build_profile_summary(conn, owner: str) -> dict[str, Any]:
             "leaderboard_opt_in": bool(prof["leaderboard_opt_in"]),
             "is_patron": bool(prof["is_patron"]),
             "discord_handle": prof["discord_handle"] or "",
+            "replay_mode": normalize_replay_mode(prof.get("replay_mode"), is_patron=bool(prof["is_patron"])),
             "constructed_rank": constructed_label,
             "constructed_rank_score": float(prof.get("constructed_rank_score") or 0.0),
             "limited_rank": limited_label,
@@ -1626,6 +1869,7 @@ def _build_profile_summary(conn, owner: str) -> dict[str, Any]:
         },
         "decks": decks,
         "recent_matches": recent_matches,
+        "linked_accounts": list_linked_accounts(conn, owner),
         "discord": {
             "invite_url": get_discord_invite_url(),
             "patron_rooms_unlocked": bool(prof["is_patron"]),
@@ -1769,6 +2013,7 @@ def _build_analytics_payload(conn, owner: str, *, include_private: bool = False)
                 "ts": int(float(m["played_at"] or 0.0)),
                 "win": 1 if str(m["result"] or "").lower() == "win" else 0,
                 "fmt": bucket,
+                "ranked": 1 if _is_ranked_match(m["format_name"], bucket) else 0,
                 "ap": None if m["autopilot"] is None else (1 if m["autopilot"] == 1 else 0),
                 "turns": int(m["turns"] or 0),
                 "deck": dname_out,
@@ -1798,7 +2043,9 @@ def _build_analytics_payload(conn, owner: str, *, include_private: bool = False)
         "handle": str(prof.get("display_name") or "").strip() or anonymous_handle(owner),
         "is_patron": bool(prof.get("is_patron")),
         "constructed_rank": constructed_label,
+        "constructed_rank_score": round(float(prof.get("constructed_rank_score") or 0.0), 2),
         "limited_rank": limited_label,
+        "limited_rank_score": round(float(prof.get("limited_rank_score") or 0.0), 2),
         "peak_constructed_rank": peak_c_label,
         "peak_limited_rank": peak_l_label,
         "matches": matches_out,
@@ -2068,7 +2315,7 @@ async def profile_page(request: Request):
         resp = RedirectResponse("/login?next=/profile", status_code=302)
         return _apply_security_headers(resp, no_store=True)
     with _get_db().get_db() as conn:
-        summary = _build_profile_summary(conn, auth["owner"])
+        summary = _build_profile_summary(conn, auth["owner"], include_private_replays=True)
     resp = state.templates.TemplateResponse(
         request=request,
         name="profile.html",
@@ -2218,9 +2465,9 @@ async def player_profile_page(request: Request, handle: str):
         if canonical_name and unquote(str(handle or "")).strip().lower() != canonical_name.lower():
             return RedirectResponse(url=f"/players/{quote(canonical_name, safe='')}", status_code=302)
         target_owner = target["owner"]
-        summary = _build_profile_summary(conn, target_owner)
         # Keep only public decks on public player pages unless viewer is the owner
         is_self = bool(auth and auth["owner"] == target_owner)
+        summary = _build_profile_summary(conn, target_owner, include_private_replays=is_self)
         public_rows = conn.execute(
             """
             SELECT * FROM synced_decks
@@ -2332,7 +2579,7 @@ async def api_mint_login_token(request: Request):
 async def api_profile_me(request: Request):
     auth = await resolve_auth(request, required=True)
     with _get_db().get_db() as conn:
-        summary = _build_profile_summary(conn, auth["owner"])
+        summary = _build_profile_summary(conn, auth["owner"], include_private_replays=True)
     return JSONResponse(summary, headers={"Cache-Control": "no-store"})
 
 
@@ -2389,9 +2636,25 @@ async def api_profile_settings(request: Request):
         if d_handle and not _DISCORD_HANDLE_RE.fullmatch(d_handle):
             raise HTTPException(422, "Invalid Discord handle format.")
         updates["discord_handle"] = d_handle
+    if "replay_mode" in body:
+        raw_mode = str(body.get("replay_mode") or "off").strip().lower()
+        if raw_mode not in VALID_REPLAY_MODES:
+            raise HTTPException(422, "Replay mode must be 'off', 'autopilot', or 'all'.")
+        updates["replay_mode"] = raw_mode
 
     now = time.time()
     with _get_db().get_db() as conn:
+        if "replay_mode" in updates and updates["replay_mode"] != "off":
+            prof_row = conn.execute(
+                "SELECT is_patron FROM player_profiles WHERE owner = ?",
+                (auth["owner"],),
+            ).fetchone()
+            is_patron = bool(prof_row and prof_row["is_patron"]) or auth.get("auth_source") == "subscriber"
+            if not is_patron:
+                raise HTTPException(
+                    403,
+                    "Turn-by-turn match replays require an active Patreon subscription.",
+                )
         if "display_name" in updates and updates["display_name"]:
             clash = conn.execute(
                 "SELECT owner FROM player_profiles WHERE lower(display_name) = lower(?) AND owner != ?",
@@ -2404,10 +2667,156 @@ async def api_profile_settings(request: Request):
             cols = ", ".join(f"{k} = ?" for k in updates)
             vals = list(updates.values()) + [auth["owner"]]
             conn.execute(f"UPDATE player_profiles SET {cols} WHERE owner = ?", vals)
-        summary = _build_profile_summary(conn, auth["owner"])
+        summary = _build_profile_summary(conn, auth["owner"], include_private_replays=True)
     if "display_name" in updates or "leaderboard_opt_in" in updates:
         _notify_discord_feed()
     return JSONResponse({"ok": True, "profile": summary["profile"]})
+
+
+@router.post("/v1/profile/switch-account")
+async def api_switch_account(request: Request):
+    """Switch the active Arena profile for the current signed-in web session."""
+    auth = await resolve_auth(request, required=True, check_csrf=True, allow_bearer=False)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    target = str((body or {}).get("owner") or "").strip()[:64]
+    if not target:
+        raise HTTPException(422, "Target account owner is required.")
+    with _get_db().get_db() as conn:
+        linked_ids = get_linked_owners(conn, auth["primary_owner"])
+        if target not in linked_ids:
+            raise HTTPException(403, "That Arena account is not linked to your session.")
+        ensure_profile(conn, target)
+        conn.execute(
+            "UPDATE web_sessions SET active_owner = ? WHERE session_hash = ?",
+            (target, auth["session_hash"]),
+        )
+        accounts = list_linked_accounts(conn, target, auth["primary_owner"])
+    return JSONResponse({"ok": True, "active_owner": target, "linked_accounts": accounts})
+
+
+@router.post("/v1/profile/link-account")
+async def api_link_account(request: Request):
+    """Link another Coach license key OR create a second Arena profile under one Patron account."""
+    auth = await resolve_auth(request, required=True, check_csrf=True)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Body must be a JSON object")
+
+    label = " ".join(str(body.get("label") or "").split())[:40]
+    raw_key = str(body.get("license_key") or "").strip()
+    create_new = bool(body.get("create_arena_profile"))
+    now = time.time()
+
+    with _get_db().get_db() as conn:
+        group = _resolve_group_owner(conn, auth["primary_owner"])
+        existing_links = get_linked_owners(conn, group)
+        if len(existing_links) >= 6:
+            raise HTTPException(422, "Maximum of 6 linked Arena accounts per profile.")
+        group_prof = ensure_profile(conn, group)
+        group_is_patron = bool(group_prof.get("is_patron")) or auth.get("auth_source") == "subscriber"
+
+    if raw_key:
+        verified = await authorize_key_value(raw_key)
+        target_owner = match_bundles.owner_of(verified["license_key"])
+        if target_owner == group:
+            raise HTTPException(422, "That license key is already your primary account.")
+        with _get_db().get_db() as conn:
+            other_parent = conn.execute(
+                "SELECT group_owner FROM linked_accounts WHERE target_owner = ?",
+                (target_owner,),
+            ).fetchone()
+            if other_parent and str(other_parent["group_owner"]) != group:
+                raise HTTPException(409, "That account is already linked to a different profile.")
+            has_children = conn.execute(
+                "SELECT 1 FROM linked_accounts WHERE group_owner = ? LIMIT 1",
+                (target_owner,),
+            ).fetchone()
+            if has_children:
+                raise HTTPException(
+                    409,
+                    "That account already has linked sub-accounts. Unlink them first before linking it.",
+                )
+            ensure_profile(conn, target_owner, auth_source=verified["source"])
+            conn.execute(
+                """
+                INSERT INTO linked_accounts (group_owner, target_owner, label, arena_account_id, created_at)
+                VALUES (?, ?, ?, '', ?)
+                ON CONFLICT(group_owner, target_owner) DO UPDATE SET
+                    label = CASE WHEN excluded.label != '' THEN excluded.label ELSE linked_accounts.label END
+                """,
+                (group, target_owner, label, now),
+            )
+            accounts = list_linked_accounts(conn, auth["owner"], auth["primary_owner"])
+        return JSONResponse({"ok": True, "linked_owner": target_owner, "linked_accounts": accounts})
+
+    if create_new:
+        if not group_is_patron:
+            raise HTTPException(403, "Multiple Arena profiles under one key require an active Patreon subscription.")
+        dname = " ".join(str(body.get("display_name") or label).split())
+        if not dname or not _DISPLAY_NAME_RE.fullmatch(dname):
+            raise HTTPException(
+                422,
+                "Arena account name must be 2-32 characters (letters, numbers, spaces, ., _ or -).",
+            )
+        target_owner = _sha256_hex(f"{group}:sub:{secrets.token_hex(8)}")[:16]
+        with _get_db().get_db() as conn:
+            clash = conn.execute(
+                "SELECT owner FROM player_profiles WHERE lower(display_name) = lower(?)",
+                (dname,),
+            ).fetchone()
+            if clash is not None:
+                raise HTTPException(409, "That leaderboard handle is already taken.")
+            ensure_profile(conn, target_owner, auth_source="subscriber")
+            conn.execute(
+                """
+                UPDATE player_profiles
+                SET display_name = ?, is_patron = 1, replay_mode = ?, updated_at = ?
+                WHERE owner = ?
+                """,
+                (dname, str(group_prof.get("replay_mode") or "off"), now, target_owner),
+            )
+            conn.execute(
+                """
+                INSERT INTO linked_accounts (group_owner, target_owner, label, arena_account_id, created_at)
+                VALUES (?, ?, ?, '', ?)
+                """,
+                (group, target_owner, dname, now),
+            )
+            accounts = list_linked_accounts(conn, auth["owner"], auth["primary_owner"])
+        return JSONResponse({"ok": True, "linked_owner": target_owner, "linked_accounts": accounts})
+
+    raise HTTPException(422, "Provide either a Coach license_key to link or create_arena_profile=true.")
+
+
+@router.delete("/v1/profile/link-account/{target_owner}")
+async def api_unlink_account(target_owner: str, request: Request):
+    """Unlink a secondary Arena account (keeps all match history and decks intact)."""
+    auth = await resolve_auth(request, required=True, check_csrf=True)
+    clean_target = target_owner.strip()[:64]
+    with _get_db().get_db() as conn:
+        group = _resolve_group_owner(conn, auth["primary_owner"])
+        if clean_target == group:
+            raise HTTPException(422, "Cannot unlink your primary account.")
+        cur = conn.execute(
+            "DELETE FROM linked_accounts WHERE group_owner = ? AND target_owner = ?",
+            (group, clean_target),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Linked account not found.")
+        if auth.get("via") == "cookie" and auth["owner"] == clean_target:
+            conn.execute(
+                "UPDATE web_sessions SET active_owner = ? WHERE session_hash = ?",
+                (group, auth["session_hash"]),
+            )
+        new_active = group if auth["owner"] == clean_target else auth["owner"]
+        accounts = list_linked_accounts(conn, new_active, auth["primary_owner"])
+    return JSONResponse({"ok": True, "active_owner": new_active, "linked_accounts": accounts})
 
 
 @router.post("/v1/sync/push")
@@ -2421,11 +2830,18 @@ async def api_sync_push(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "Payload must be a JSON object")
 
-    owner = auth["owner"]
+    root_owner = auth["owner"]
+    arena_account_id = str(body.get("arena_account_id") or "").strip()[:64]
     now = time.time()
     counts = {"matches": 0, "decks": 0, "catalog": 0, "collection": 0}
 
     with _get_db().get_db() as conn:
+        owner = resolve_sync_target_owner(
+            conn,
+            root_owner,
+            arena_account_id,
+            auth_source=auth["auth_source"],
+        )
         prof = ensure_profile(conn, owner, auth_source=auth["auth_source"])
         owner_default_public = bool(prof.get("leaderboard_opt_in"))
 
@@ -2590,20 +3006,19 @@ async def api_sync_push(request: Request):
                     for c in str(m.get("opponent_colors") or m.get("opponent_colors_seen") or "").upper()
                     if c in "WUBRG"
                 )[:5]
-                existed = (
-                    conn.execute(
-                        "SELECT 1 FROM player_matches WHERE owner = ? AND match_id = ?",
-                        (owner, mid),
-                    ).fetchone()
-                    is not None
-                )
+                existing_row = conn.execute(
+                    "SELECT rank_score FROM player_matches WHERE owner = ? AND match_id = ?",
+                    (owner, mid),
+                ).fetchone()
+                existed = existing_row is not None
+                existing_has_rank = bool(existing_row and float(existing_row["rank_score"] or 0.0) > 0.0)
                 played_ts = _parse_iso_ts(m.get("played_at") or m.get("timestamp"))
                 r_cls = str(m.get("rank_class") or "")[:32]
                 r_tier = _safe_int(m.get("rank_tier"), 0)
                 r_step = _safe_int(m.get("rank_step"), 0)
                 r_pct = _safe_opt_float(m.get("mythic_pct"))
                 r_place = _safe_opt_int(m.get("mythic_place"))
-                if not r_cls and not existed and (now - played_ts) <= 86400.0:
+                if not r_cls and not existing_has_rank and (now - played_ts) <= 86400.0:
                     fmt_lower = fmt_name.lower()
                     if fmt_bucket == "limited" and prof_ranks.get("limited_rank_class"):
                         r_cls = str(prof_ranks["limited_rank_class"] or "")[:32]
@@ -2711,10 +3126,20 @@ async def api_sync_push(request: Request):
             (owner,),
         ).fetchall()
         pending = [_deck_row_to_dict(r) for r in pending_rows]
+        is_patron_flag = bool(prof.get("is_patron"))
+        effective_replay_mode = normalize_replay_mode(prof.get("replay_mode"), is_patron=is_patron_flag)
 
     if counts["matches"] > 0 or counts["decks"] > 0 or isinstance(body.get("ranks"), dict):
         _notify_discord_feed()
-    return JSONResponse({"ok": True, "synced": counts, "pending_arena_decks": pending})
+    return JSONResponse(
+        {
+            "ok": True,
+            "synced": counts,
+            "pending_arena_decks": pending,
+            "is_patron": is_patron_flag,
+            "replay_mode": effective_replay_mode,
+        }
+    )
 
 
 @router.get("/v1/sync/pending-decks")
@@ -3584,14 +4009,31 @@ def record_match_from_bundle(
     dname = _clean_bundle_deck_name(deck_name)
     ap_val = None if autopilot_enabled is None else (1 if bool(autopilot_enabled) else 0)
     with _get_db().get_db() as conn:
-        ensure_profile(conn, owner, auth_source=auth_source)
+        prof = ensure_profile(conn, owner, auth_source=auth_source)
+        fb = canonical_format_bucket(fmt)
+        r_cls, r_tier, r_step, r_pct, r_place, r_score = "", 0, 0, None, None, 0.0
+        if (time.time() - float(received_at)) <= 86400.0 and _is_ranked_match(fmt, fb):
+            if fb == "limited" and prof.get("limited_rank_class"):
+                r_cls = str(prof["limited_rank_class"] or "")[:32]
+                r_tier = int(prof["limited_rank_tier"] or 0)
+                r_step = int(prof["limited_rank_step"] or 0)
+                r_pct = prof.get("limited_mythic_pct")
+                r_place = prof.get("limited_mythic_place")
+            elif fb != "limited" and prof.get("constructed_rank_class"):
+                r_cls = str(prof["constructed_rank_class"] or "")[:32]
+                r_tier = int(prof["constructed_rank_tier"] or 0)
+                r_step = int(prof["constructed_rank_step"] or 0)
+                r_pct = prof.get("constructed_mythic_pct")
+                r_place = prof.get("constructed_mythic_place")
+            if r_cls:
+                r_score = compute_rank_score(r_cls, r_tier, r_step, r_pct, r_place)
         conn.execute(
             """
             INSERT OR IGNORE INTO player_matches (
                 owner, match_id, played_at, result, format_name, format_bucket,
                 deck_identity, deck_name, deck_colors, opponent_colors, turns,
-                autopilot, rank_class, rank_tier
-            ) VALUES (?, ?, ?, ?, ?, ?, '', ?, '', '', 0, ?, '', 0)
+                autopilot, rank_class, rank_tier, rank_step, mythic_pct, mythic_place, rank_score
+            ) VALUES (?, ?, ?, ?, ?, ?, '', ?, '', '', 0, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 owner,
@@ -3599,9 +4041,15 @@ def record_match_from_bundle(
                 float(received_at),
                 res,
                 fmt,
-                canonical_format_bucket(fmt),
+                fb,
                 dname,
                 ap_val,
+                r_cls,
+                r_tier,
+                r_step,
+                r_pct,
+                r_place,
+                r_score,
             ),
         )
         refresh_owner_deck_stats(conn, owner)

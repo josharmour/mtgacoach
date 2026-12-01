@@ -104,6 +104,9 @@ DEFAULTS = {
     "share_match_logs": True,
     # Sync match history, ranks, wildcards, and decks with mtgacoach.com profile.
     "cloud_sync_enabled": True,
+    # Account-wide subscriber opt-in for lightweight turn-by-turn match replays:
+    # "off", "autopilot", or "all" (manual + autopilot). Mirrored from profile settings.
+    "replay_mode": "off",
     # Discord username for bug-report follow-up on MTGA Coach Discord.
     "discord_handle": "",
     "tts_server_url": "",

@@ -247,6 +247,11 @@ def submit_bug_report(
             "invite_url": "",
         }
 
+    gs = report_data.get("game_state") if isinstance(report_data, dict) else None
+    match_id = str(
+        (report_data or {}).get("match_id") or (gs.get("match_id") if isinstance(gs, dict) else "") or ""
+    ).strip()[:120]
+
     payload: dict[str, Any] = {
         "title": " ".join(str(title or "").split()),
         "note": str(note or "").strip(),
@@ -256,6 +261,7 @@ def submit_bug_report(
         "platform": f"{platform.system()} {platform.release()}".strip(),
         "existing_thread_id": str(existing_thread_id or "").strip(),
         "force_new": bool(force_new),
+        "match_id": match_id,
         "report_gz_b64": prepare_report_gz(report_data or {}),
         "screenshots": encode_screenshots(screenshot_paths or []) if include_screenshots else [],
     }

@@ -339,6 +339,12 @@ class ActionPlan:
                     if action.select_card_names
                     else "Confirm selection"
                 )
+            elif kind == ActionType.SEARCH_LIBRARY:
+                line = (
+                    f"Search for {', '.join(action.select_card_names)}"
+                    if action.select_card_names
+                    else "Search library"
+                )
             elif kind == ActionType.MULLIGAN_KEEP:
                 line = "Keep this hand"
             elif kind == ActionType.MULLIGAN_MULL:

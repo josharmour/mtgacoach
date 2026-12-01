@@ -6,6 +6,8 @@ import time
 import urllib.error
 import urllib.request
 
+from arenamcp.http_tls import https_handler
+
 _cache = {}
 _test_cache = {}
 
@@ -41,7 +43,7 @@ def current_models(base_url, key, headers):
     request_headers = dict(headers, Authorization="Bearer " + key)
     req = urllib.request.Request(cache_key[0] + "/models", headers=request_headers)
     try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=3) as response:
+        with urllib.request.build_opener(_NoRedirect, https_handler()).open(req, timeout=3) as response:
             data = json.loads(response.read(131073))
         found = any(isinstance(m, dict) and m.get("id") == "current" for m in data.get("data", []))
         result = [("Current hosted model", "current")] if found else []
@@ -73,7 +75,7 @@ def developer_test_models(base_url, key, headers):
     request_headers = dict(headers, Authorization="Bearer " + key)
     req = urllib.request.Request(cache_key[0] + "/models", headers=request_headers)
     try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=3) as response:
+        with urllib.request.build_opener(_NoRedirect, https_handler()).open(req, timeout=3) as response:
             data = json.loads(response.read(131073))
         ids = sorted(
             {m["id"] for m in data.get("data", []) if isinstance(m, dict) and is_test_model(m.get("id"))}
