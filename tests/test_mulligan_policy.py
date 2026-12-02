@@ -158,10 +158,9 @@ def test_g2_six_card_three_lander_with_sphinx_is_kept_and_keeps_the_bomb():
     assert sum(c.is_land for c in kept) == 3
 
 
-def test_g2_seven_card_four_lander_with_icy_reception_is_kept():
-    choice, reason = verdict(G2_SEVEN, mulligans=0, on_play=True)
-    assert choice == "keep"
-    assert "Icy Reception" in reason
+def test_g2_seven_card_four_lander_goes_to_the_model():
+    # Phase 1: 4-land 7-card hands (only 3 spells) defer to the pivotal LLM instead of auto-keeping.
+    assert verdict(G2_SEVEN, mulligans=0, on_play=True) is None
 
 
 def test_g1_seven_card_five_lander_goes_to_the_model():
@@ -232,7 +231,9 @@ def test_never_mulligan_to_three():
 
 def test_unknown_count_never_forces_a_mulligan():
     assert verdict([902, 901, 900, 903, 902, 901, 900], mulligans=None) is None
-    assert verdict(G2_SEVEN, mulligans=None, on_play=True)[0] == "keep"
+    # A clean 3-land hand with proactive early plays still auto-keeps when mulligan count is unknown.
+    clean_three_lander = [MOUNTAIN, MOUNTAIN, FOREST, 904, 902, 901, 903]
+    assert verdict(clean_three_lander, mulligans=None, on_play=True)[0] == "keep"
 
 
 # Colour screw: lands that cannot make the spells' colours are not "lands" for a keep.

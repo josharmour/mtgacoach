@@ -1126,16 +1126,16 @@ def _lethal_stack_estimate(
     return LossEstimate(confidence, reason, stack_facts, blockers)
 
 
-def estimate_loss(state: Any) -> LossEstimate:
-    """Confidence that confirmed lethal on the stack or declared combat kills us (see module doc)."""
+def estimate_loss(state: Any, *, require_confirmed_lethal: bool = False) -> LossEstimate:
+    """Confidence that confirmed lethal on the stack or combat kills us (see module doc)."""
     try:
-        return _estimate(state)
+        return _estimate(state, require_confirmed_lethal=require_confirmed_lethal)
     except Exception as error:  # never let the concede check break the coaching loop
         logger.debug("loss estimate failed: %s", error, exc_info=True)
         return _none(f"estimate failed: {error}")
 
 
-def _estimate(state: Any) -> LossEstimate:
+def _estimate(state: Any, *, require_confirmed_lethal: bool = False) -> LossEstimate:
     not_live = game_not_live(state)
     if not_live:
         return _none(not_live)
@@ -1269,7 +1269,7 @@ def _estimate(state: Any) -> LossEstimate:
         when = "this attack"
         life_after = assessment.our_life_now_attack
 
-    if not confirmed_attack:
+    if require_confirmed_lethal and not confirmed_attack:
         # Phase 2 calibration: never auto-concede on projected pre-combat attacks
         # before the opponent actually declares lethal attackers (advisory <= 0.85).
         caps.append((_PROJECTED_ATTACK_CAP, "projected pre-combat attack (attackers not yet declared)"))
@@ -2099,12 +2099,15 @@ class ConcedeController:
             bool(saved.get("conceded")),
         )
 
+    def require_confirmed_lethal(self) -> bool:
+        return bool(self._settings_get("concede_require_confirmed_lethal", False))
+
     # -- the coaching-loop hook ---------------------------------------------------
 
     def observe(self, state: dict, game_key: Any) -> LossEstimate:
         """Re-estimate; recommend once per game; offer, keep or abort the countdown."""
         self._apply_resume(game_key, state)
-        estimate = estimate_loss(state)
+        estimate = estimate_loss(state, require_confirmed_lethal=self.require_confirmed_lethal())
         threshold = self.threshold()
         self._last_estimate = estimate
         turn = _int(((state or {}).get("turn") or {}).get("turn_number")) or 0
@@ -2467,7 +2470,7 @@ class ConcedeController:
             _int(turn_info.get("active_player")) == armed.local and turn != armed.turn
         ):
             return "our new turn began (untap and a fresh draw)", {}
-        estimate = estimate_loss(fresh)
+        estimate = estimate_loss(fresh, require_confirmed_lethal=self.require_confirmed_lethal())
         threshold = self.threshold()
         if estimate.confidence < threshold:
             return f"loss confidence dropped to {estimate.confidence:.2f} ({estimate.reason})", {}

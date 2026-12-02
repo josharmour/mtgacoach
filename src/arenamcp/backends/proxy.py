@@ -507,6 +507,8 @@ _PLAYBOOK_MAX_BUDGET_S = 300.0
 CALL_CLASSES: dict[str, str] = {
     "decision.typed": "autopilot typed bridge decision (action_planner._llm_decision_options)",
     "decision.plan": "autopilot/coach plan_actions",
+    "decision.combat": "autopilot combat declaration decision (bounded thinking window)",
+    "decision.stack": "autopilot stack/instant-response decision (bounded thinking window)",
     "decision.block_repair": "plan_actions block-repair second call",
     "decision.pay": "plan_pay_or_decline",
     "decision.mulligan": "mulligan decision",

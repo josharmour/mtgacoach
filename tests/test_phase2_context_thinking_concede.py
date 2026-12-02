@@ -538,31 +538,40 @@ def test_guard_settings_profile_promotes_attack_line_and_mode_with_env_precedenc
 
 
 def test_projected_pre_combat_lethal_is_capped_advisory_and_never_auto_concedes():
+    from arenamcp.settings import DEFAULTS
+
+    assert DEFAULTS["concede_require_confirmed_lethal"] is True
+
     fliers = [
         creature(10, "Dragon A", 2, 6, 6, keywords=FLYING),
         creature(11, "Dragon B", 2, 6, 6, keywords=FLYING),
     ]
     # Opponent's Main1 (attackers NOT declared)
     opp_main1 = board(fliers, life=3, active=2, phase="Phase_Main1", step="")
-    est_m1 = estimate_loss(opp_main1)
+    est_m1 = estimate_loss(opp_main1, require_confirmed_lethal=True)
     assert est_m1.confidence <= 0.85
     assert est_m1.confidence < DEFAULT_THRESHOLD
     assert est_m1.facts["projected_only"] is True
     assert est_m1.facts["confirmed_lethal"] is False
 
+    # Opposite control: legacy mode (require_confirmed_lethal=False) still flags pre-combat lethal
+    est_legacy = estimate_loss(opp_main1, require_confirmed_lethal=False)
+    assert est_legacy.confidence >= DEFAULT_THRESHOLD
+
     # Our Main2 (projected opponent next attack)
     our_main2 = board(fliers, life=3, active=1, phase="Phase_Main2", step="")
-    est_m2 = estimate_loss(our_main2)
+    est_m2 = estimate_loss(our_main2, require_confirmed_lethal=True)
     assert est_m2.confidence <= 0.85
     assert est_m2.facts["projected_only"] is True
 
     # Opponent's BeginCombat (attackers still NOT declared)
     begin_combat = board(fliers, life=3, active=2, phase="Phase_Combat", step="Step_BeginCombat")
-    est_bc = estimate_loss(begin_combat)
+    est_bc = estimate_loss(begin_combat, require_confirmed_lethal=True)
     assert est_bc.confidence <= 0.85
 
-    # ConcedeController never arms or concedes on projected pre-combat state.
+    # ConcedeController with concede_require_confirmed_lethal=True never arms or concedes pre-combat.
     harness = Harness(opp_main1)
+    harness.settings["concede_require_confirmed_lethal"] = True
     harness.observe(times=3)
     assert harness.states == []
     assert harness.concedes == []
@@ -579,7 +588,7 @@ def test_confirmed_declared_lethal_attackers_auto_concedes_cleanly():
     ]
     for step in ("Step_DeclareBlock", "Step_DeclareBlockers", "Step_CombatDamage"):
         state = board(declared_fliers, life=5, active=2, phase="Phase_Combat", step=step)
-        est = estimate_loss(state)
+        est = estimate_loss(state, require_confirmed_lethal=True)
         assert est.confidence >= DEFAULT_THRESHOLD, (step, est.blockers)
         assert est.facts["confirmed_lethal"] is True
         assert est.facts["projected_only"] is False
@@ -587,6 +596,7 @@ def test_confirmed_declared_lethal_attackers_auto_concedes_cleanly():
     # End-to-end ConcedeController arms and sends concede cleanly on confirmed DeclareBlockers lethal.
     declared_state = board(declared_fliers, life=5, active=2, phase="Phase_Combat", step="Step_DeclareBlock")
     harness = Harness(declared_state)
+    harness.settings["concede_require_confirmed_lethal"] = True
     harness.observe()
     assert harness.states == ["offering"]
     harness.run_countdown()
@@ -600,7 +610,7 @@ def test_confirmed_declared_lethal_attackers_auto_concedes_cleanly():
     undeclared_dmg = board(
         undeclared_fliers, life=5, active=2, phase="Phase_Combat", step="Step_CombatDamage"
     )
-    assert estimate_loss(undeclared_dmg).confidence < DEFAULT_THRESHOLD
+    assert estimate_loss(undeclared_dmg, require_confirmed_lethal=True).confidence < DEFAULT_THRESHOLD
 
 
 def test_confirmed_declared_attackers_with_castable_out_does_not_concede(monkeypatch):

@@ -1534,9 +1534,23 @@ class ActionPlanner(_ActionLegalityMixin):
             logger.info("Declaration plan: high reasoning effort (%s)", effort_why)
             diag["effort"] = effort_why
 
+        from arenamcp.backends.proxy import trace_context
         from arenamcp.game_plan import live_decision_call
 
-        with live_decision_call():
+        _comb_turn = (game_state.get("turn") or {}).get("turn_number")
+        _comb_seq = (
+            f"combat:{_comb_turn}:{game_state.get('_bridge_request_type') or ''}"
+            if _comb_turn is not None
+            else None
+        )
+        with (
+            live_decision_call(),
+            trace_context(
+                match_id=game_state.get("match_id"),
+                decision_seq=_comb_seq,
+                deck_hash=game_state.get("deck_identity") or game_state.get("deck_hash"),
+            ),
+        ):
             try:
                 response = (
                     self._hedged_declaration(
@@ -4449,10 +4463,24 @@ class ActionPlanner(_ActionLegalityMixin):
         relay_costs = relay_cast_costs(game_state)
         decision, game_state = bind_offered_casts(decision, game_state)
         game_state = {**game_state, "_equipment_relay_costs": relay_costs}
+        from arenamcp.backends.proxy import trace_context
         from arenamcp.game_plan import live_decision_call
 
         self._land_strand_excluded = set()
-        with live_decision_call():
+        _req_id = getattr(decision, "request_id", None)
+        _dec_seq = (
+            f"{_req_id[0]}:{_req_id[1]}"
+            if isinstance(_req_id, (list, tuple)) and len(_req_id) >= 2
+            else (str(_req_id) if _req_id is not None else None)
+        )
+        with (
+            live_decision_call(),
+            trace_context(
+                match_id=game_state.get("match_id"),
+                decision_seq=_dec_seq,
+                deck_hash=game_state.get("deck_identity") or game_state.get("deck_hash"),
+            ),
+        ):
             chosen = self._plan_decision_options(decision, game_state)
         if self._land_strand_excluded:
             from dataclasses import replace

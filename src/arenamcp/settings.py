@@ -91,6 +91,9 @@ DEFAULTS = {
     "auto_concede": True,
     "concede_countdown_s": 3,  # clamped to 2-60
     "concede_threshold": 0.95,  # loss confidence needed; clamped to 0.90-0.99
+    # Require confirmed declared lethal attackers or active lethal stack spell
+    # before auto-conceding (caps projected pre-combat attacks at <= 0.85).
+    "concede_require_confirmed_lethal": True,
     # An auto-concede first sends Arena's "Good Game" emote to the opponent.
     "good_game_emote": True,
     # With autoplay on, send Arena's "Oops" emote when the autopilot gets stuck
