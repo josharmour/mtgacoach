@@ -1777,7 +1777,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         double strike and lifelink from Practiced Offense and the prompt
         counted neither).
         """
-        from arenamcp.combat_solver import _can_block, _has, _resolve_attacker
+        from arenamcp.combat_solver import _can_block, _has, _has_extended_keyword, _resolve_attacker
 
         if _has(atk, "menace") or not _can_block(atk, blk):
             return None  # This is a one-blocker example; the group solver handles menace.
@@ -1794,12 +1794,24 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         if atk_dies and blk_dies:
             return f"TRADE (both die){lifelink}", True, True
         elif atk_dies:
-            return f"{atk_name} dies, {blk_name} lives ({blk_tgh - atk_pow} left)", True, False
+            blk_left = blk_tgh - atk_pow
+            blk_surv = (
+                "indestructible"
+                if blk_left <= 0 and _has_extended_keyword(blk, "indestructible")
+                else f"{blk_left} left"
+            )
+            return f"{atk_name} dies, {blk_name} lives ({blk_surv})", True, False
         elif blk_dies:
             spill = outcome.damage_through
             trample_note = f", {spill} trample through" if spill > 0 else ""
+            atk_left = atk_tgh - blk_pow
+            atk_surv = (
+                "indestructible"
+                if atk_left <= 0 and _has_extended_keyword(atk, "indestructible")
+                else f"{atk_left} left"
+            )
             return (
-                f"{blk_name} dies, {atk_name} lives ({atk_tgh - blk_pow} left){trample_note}{lifelink}",
+                f"{blk_name} dies, {atk_name} lives ({atk_surv}){trample_note}{lifelink}",
                 False,
                 True,
             )
@@ -3160,7 +3172,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         # maximizes expected damage through while surviving worst-case
         # crackback. Surface its pick so the LLM can follow it.
         try:
-            from arenamcp.combat_solver import display_deadline, optimal_attacks
+            from arenamcp.combat_solver import display_deadline, optimal_attacks, own_combat_tricks
             from arenamcp.combat_strategy import combat_choice
 
             recipient_plan = combat_choice(game_state) if game_state else None
@@ -3172,6 +3184,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             your_remaining_blockers = [
                 c for c in your_creatures if c not in valid_attackers and not c.get("is_tapped")
             ]
+            tricks = own_combat_tricks(game_state) if game_state else ()
             # A main-phase prompt only shows the pick (no attack request pending): big boards
             # get the short deadline instead of 2 s on the decision path (#162/#182).
             solver_plan = optimal_attacks(
@@ -3184,6 +3197,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 deadline_s=display_deadline(len(valid_attackers)),
                 caller="coach prompt",
                 attack_budget=tax_budget,
+                own_tricks=tricks or None,
             )
             if solver_plan is not None:
                 lines.append(f"Computed optimal attack: {solver_plan.explanation}")
@@ -3450,6 +3464,9 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                     for c in attacking
                 ]
                 face_attacking = [c for c in attacking if c.get("attack_target_id") not in own_perm_by_id]
+            from arenamcp.combat_solver import own_combat_tricks
+
+            own_tricks = own_combat_tricks(game_state) if game_state else ()
             solver_plan = (
                 optimal_blocks(
                     face_attacking,
@@ -3458,6 +3475,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                     blocker_allowed_attackers=allowed_map or None,
                     recovery_credit=recovery.credit if recovery.commanders else None,
                     trick_exposure=exposure,
+                    own_tricks=own_tricks or None,
                 )
                 if face_attacking
                 else None
@@ -3965,6 +3983,198 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                     names[iid] = str(name)
         return names
 
+    @staticmethod
+    def _coerce_nonbool_int(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str):
+            text = val.strip()
+            if text and (text.isdigit() or (text[0] == "-" and text[1:].isdigit())):
+                try:
+                    return int(text)
+                except ValueError:
+                    return None
+        return None
+
+    @classmethod
+    def _iter_stack_annotations(cls, obj: dict[str, Any], game_state: dict[str, Any]) -> list[dict[str, Any]]:
+        anns: list[dict[str, Any]] = []
+        raw_obj_anns = obj.get("annotations")
+        if isinstance(raw_obj_anns, list):
+            anns.extend(a for a in raw_obj_anns if isinstance(a, dict))
+        iid = cls._coerce_nonbool_int(obj.get("instance_id"))
+        if iid is not None:
+            for ann in game_state.get("annotations") or ():
+                if not isinstance(ann, dict):
+                    continue
+                affected = ann.get("affectedIds") or ann.get("affected_ids") or ()
+                affector = cls._coerce_nonbool_int(ann.get("affectorId", ann.get("affector_id")))
+                if affector == iid or any(cls._coerce_nonbool_int(x) == iid for x in affected):
+                    anns.append(ann)
+        return anns
+
+    @classmethod
+    def _extract_stack_x_value(cls, obj: dict[str, Any], game_state: dict[str, Any]) -> int | None:
+        x_keys = ("x_value", "xValue", "chosen_x", "chosenX", "value_x", "valueX", "X")
+        containers: list[dict[str, Any]] = [obj]
+        for sub_key in ("details", "metadata", "casting_details"):
+            sub = obj.get(sub_key)
+            if isinstance(sub, dict):
+                containers.append(sub)
+        for container in containers:
+            for key in x_keys:
+                if key in container:
+                    val = cls._coerce_nonbool_int(container.get(key))
+                    if val is not None and val >= 0:
+                        return val
+        for ann in cls._iter_stack_annotations(obj, game_state):
+            ann_types = ann.get("type") or ()
+            if isinstance(ann_types, str):
+                ann_types = (ann_types,)
+            type_blob = " ".join(str(t) for t in ann_types).lower()
+            details = ann.get("details")
+            if isinstance(details, dict):
+                for key in x_keys:
+                    if key in details:
+                        val = cls._coerce_nonbool_int(details.get(key))
+                        if val is not None and val >= 0:
+                            return val
+            elif isinstance(details, list):
+                for kv in details:
+                    if not isinstance(kv, dict):
+                        continue
+                    k = str(kv.get("key") or "").strip()
+                    if k in x_keys or (k.lower() in {"value", "x", "amount"} and "x" in type_blob):
+                        raw_vals = kv.get("valueInt32") or kv.get("value_int32") or kv.get("value")
+                        if isinstance(raw_vals, list) and raw_vals:
+                            raw_vals = raw_vals[0]
+                        val = cls._coerce_nonbool_int(raw_vals)
+                        if val is not None and val >= 0:
+                            return val
+        iid = cls._coerce_nonbool_int(obj.get("instance_id"))
+        if iid is not None:
+            for evt in reversed(game_state.get("recent_events") or ()):
+                if not isinstance(evt, dict):
+                    continue
+                if cls._coerce_nonbool_int(evt.get("instance_id")) != iid:
+                    continue
+                for key in x_keys:
+                    if key in evt:
+                        val = cls._coerce_nonbool_int(evt.get(key))
+                        if val is not None and val >= 0:
+                            return val
+        return None
+
+    @classmethod
+    def _extract_stack_modes(cls, obj: dict[str, Any], game_state: dict[str, Any]) -> list[str]:
+        mode_keys = (
+            "chosen_modes",
+            "chosenModes",
+            "selected_modes",
+            "selectedModes",
+            "modes",
+            "mode_indices",
+            "modeIndices",
+            "chosen_mode",
+            "chosenMode",
+            "mode",
+        )
+        raw_items: list[Any] = []
+
+        def _collect(value: Any) -> None:
+            if value is None or isinstance(value, bool):
+                return
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    _collect(item)
+            elif isinstance(value, (str, int)):
+                if isinstance(value, str) and not value.strip():
+                    return
+                raw_items.append(value)
+
+        containers: list[dict[str, Any]] = [obj]
+        for sub_key in ("details", "metadata", "casting_details"):
+            sub = obj.get(sub_key)
+            if isinstance(sub, dict):
+                containers.append(sub)
+        for container in containers:
+            for key in mode_keys:
+                if key in container:
+                    _collect(container.get(key))
+            if raw_items:
+                break
+
+        if not raw_items:
+            for ann in cls._iter_stack_annotations(obj, game_state):
+                ann_types = ann.get("type") or ()
+                if isinstance(ann_types, str):
+                    ann_types = (ann_types,)
+                type_blob = " ".join(str(t) for t in ann_types).lower()
+                details = ann.get("details")
+                if isinstance(details, dict):
+                    for key in mode_keys:
+                        if key in details:
+                            _collect(details.get(key))
+                elif isinstance(details, list):
+                    for kv in details:
+                        if not isinstance(kv, dict):
+                            continue
+                        k = str(kv.get("key") or "").strip()
+                        if (
+                            k in mode_keys
+                            or ("mode" in k.lower())
+                            or ("mode" in type_blob and k.lower() in {"value", "choice", "index"})
+                        ):
+                            for vk in ("valueString", "value_string", "valueInt32", "value_int32", "value"):
+                                if vk in kv:
+                                    _collect(kv.get(vk))
+                                    break
+
+        if not raw_items:
+            iid = cls._coerce_nonbool_int(obj.get("instance_id"))
+            if iid is not None:
+                for evt in reversed(game_state.get("recent_events") or ()):
+                    if not isinstance(evt, dict):
+                        continue
+                    if cls._coerce_nonbool_int(evt.get("instance_id")) != iid:
+                        continue
+                    for key in mode_keys:
+                        if key in evt:
+                            _collect(evt.get(key))
+                    if raw_items:
+                        break
+
+        if not raw_items:
+            return []
+
+        oracle = str(obj.get("oracle_text") or "")
+        bullets = [
+            line.lstrip("•-* ").strip()
+            for line in oracle.splitlines()
+            if line.strip().startswith(("•", "\u2022"))
+        ]
+        numeric_vals = [cls._coerce_nonbool_int(x) for x in raw_items]
+        all_numeric = all(v is not None for v in numeric_vals)
+        zero_based = all_numeric and any(v == 0 for v in numeric_vals if v is not None)
+
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for item, num in zip(raw_items, numeric_vals, strict=True):
+            if num is not None:
+                if bullets:
+                    idx = num if zero_based else (num - 1)
+                    text = bullets[idx] if 0 <= idx < len(bullets) else f"mode #{num}"
+                else:
+                    text = f"mode #{num}"
+            else:
+                text = str(item).strip()
+            if text and text not in seen:
+                seen.add(text)
+                resolved.append(text)
+        return resolved
+
     def _format_stack_section(
         self,
         game_state: dict[str, Any],
@@ -3972,7 +4182,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         *,
         for_planner: bool = False,
     ) -> list[str]:
-        """Render the ordered stack with controller, targets and chosen modes.
+        """Render the ordered stack with controller, targets, X-value and chosen modes.
 
         Every snapshot's stack is top-first, as Arena's Stack zone lists it:
         the FIRST entry resolves next (arenamcp.stack_order). The previous
@@ -4012,12 +4222,11 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 if rendered:
                     detail += f" -> targets: {', '.join(rendered)}"
 
-            # Chosen modes are not currently captured by the state model; render
-            # them if a future GRE/bridge path ever supplies them.
-            modes = obj.get("chosen_modes") or obj.get("modes") or []
-            if isinstance(modes, str):
-                modes = [modes]
-            mode_strs = [str(m) for m in modes if m]
+            x_val = self._extract_stack_x_value(obj, game_state)
+            if x_val is not None:
+                detail += f" [X={x_val}]"
+
+            mode_strs = self._extract_stack_modes(obj, game_state)
             if mode_strs:
                 detail += f" [mode: {'; '.join(mode_strs)}]"
 
@@ -4039,6 +4248,313 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             lines.extend(note.splitlines())
         return lines
 
+    @staticmethod
+    def _normalize_zone_name(raw: Any, zone_id_map: dict[int, str]) -> str:
+        if isinstance(raw, bool) or raw is None:
+            return ""
+        if isinstance(raw, int):
+            return zone_id_map.get(raw, "")
+        text = str(raw).strip()
+        if not text:
+            return ""
+        if text.isdigit():
+            return zone_id_map.get(int(text), "")
+        cleaned = re.sub(r"^ZoneType_", "", text, flags=re.I).strip()
+        low = cleaned.lower()
+        canonical = {
+            "hand": "Hand",
+            "battlefield": "Battlefield",
+            "graveyard": "Graveyard",
+            "exile": "Exile",
+            "library": "Library",
+            "stack": "Stack",
+            "command": "Command",
+            "limbo": "Limbo",
+            "revealed": "Revealed",
+            "sideboard": "Sideboard",
+        }
+        return canonical.get(low, cleaned.title() if cleaned.islower() else cleaned)
+
+    @classmethod
+    def _build_zone_id_map(cls, game_state: dict[str, Any]) -> dict[int, str]:
+        zone_map: dict[int, str] = {}
+        zone_labels = (
+            ("battlefield", "Battlefield"),
+            ("hand", "Hand"),
+            ("graveyard", "Graveyard"),
+            ("exile", "Exile"),
+            ("stack", "Stack"),
+            ("command", "Command"),
+            ("library", "Library"),
+        )
+        containers: list[dict[str, Any]] = [game_state]
+        if isinstance(game_state.get("zones"), dict):
+            containers.append(game_state["zones"])
+        for container in containers:
+            for key, label in zone_labels:
+                cards = container.get(key)
+                if not isinstance(cards, (list, tuple)):
+                    continue
+                for card in cards:
+                    if not isinstance(card, dict):
+                        continue
+                    zid = cls._coerce_nonbool_int(card.get("zone_id"))
+                    if zid is not None and zid not in zone_map:
+                        zone_map[zid] = label
+        raw_zone_defs = game_state.get("zone_definitions") or game_state.get("zone_map")
+        if isinstance(raw_zone_defs, dict):
+            for k, v in raw_zone_defs.items():
+                zid = cls._coerce_nonbool_int(k)
+                if zid is not None:
+                    name = cls._normalize_zone_name(v, {})
+                    if name:
+                        zone_map[zid] = name
+        elif isinstance(raw_zone_defs, list):
+            for entry in raw_zone_defs:
+                if not isinstance(entry, dict):
+                    continue
+                zid = cls._coerce_nonbool_int(entry.get("zoneId", entry.get("zone_id")))
+                if zid is not None:
+                    name = cls._normalize_zone_name(entry.get("type") or entry.get("zone_type"), {})
+                    if name:
+                        zone_map[zid] = name
+        return zone_map
+
+    @classmethod
+    def _format_zone_transfer(cls, evt: dict[str, Any], zone_id_map: dict[int, str]) -> str:
+        card = str(evt.get("card") or "?")
+        from_name = cls._normalize_zone_name(evt.get("from_zone_name") or evt.get("from_zone"), zone_id_map)
+        to_name = cls._normalize_zone_name(evt.get("to_zone_name") or evt.get("to_zone"), zone_id_map)
+        raw_cat = str(evt.get("category") or "").strip()
+        cat = re.sub(r"^ZoneTransferCategory_", "", raw_cat, flags=re.I).strip()
+        if cat.lower() in {"", "none", "unspecified", "nil"}:
+            cat = ""
+        cat_label_map = {
+            "sba_damage": "died",
+            "destroy": "Destroy",
+            "discard": "Discard",
+            "sacrifice": "Sacrifice",
+            "countered": "Countered",
+            "mill": "Mill",
+            "exile": "Exile",
+            "castspell": "Cast",
+            "playland": "Land",
+            "draw": "Draw",
+            "returntohand": "Bounce",
+            "resolve": "Resolved",
+        }
+        cat_key = cat.lower()
+        cat_label = cat_label_map.get(cat_key, cat)
+
+        # Infer missing zone endpoints from well-known MTG transfer categories.
+        cat_inferred: dict[str, tuple[str, str]] = {
+            "discard": ("Hand", "Graveyard"),
+            "mill": ("Library", "Graveyard"),
+            "destroy": ("Battlefield", "Graveyard"),
+            "sba_damage": ("Battlefield", "Graveyard"),
+            "sacrifice": ("Battlefield", "Graveyard"),
+            "countered": ("Stack", "Graveyard"),
+            "draw": ("Library", "Hand"),
+            "playland": ("Hand", "Battlefield"),
+            "castspell": ("", "Stack"),
+            "exile": ("", "Exile"),
+            "returntohand": ("", "Hand"),
+        }
+        if (not from_name or not to_name) and cat_key in cat_inferred:
+            inf_from, inf_to = cat_inferred[cat_key]
+            from_name = from_name or inf_from
+            to_name = to_name or inf_to
+
+        informative_cat = (
+            cat_label
+            if cat_key in {"discard", "sacrifice", "countered", "mill", "destroy", "sba_damage"}
+            or (cat_key == "exile" and to_name != "Exile")
+            else ""
+        )
+        cat_suffix = f" ({informative_cat})" if informative_cat else ""
+        if from_name and to_name:
+            return f"{card}: {from_name} -> {to_name}{cat_suffix}"
+        if to_name:
+            return f"{card} -> {to_name}{cat_suffix}"
+        if from_name:
+            return f"{card} left {from_name}{cat_suffix}"
+        if cat_label:
+            return f"{card} ({cat_label})"
+        return f"{card} moved zones"
+
+    def _format_opponent_read_lines(
+        self,
+        game_state: dict[str, Any],
+        local_seat: int,
+        opp_seat: int | None,
+    ) -> list[str]:
+        """Return <=2 compact tactical lines summarizing public opponent read & posture.
+
+        Strictly reads public zones only (battlefield, graveyard, exile, stack,
+        command, revealed_cards). Returns [] when opponent has shown no public
+        cards yet. Safe when called on ``CoachEngine.__new__(CoachEngine)``.
+        """
+        if not isinstance(game_state, dict):
+            return []
+        target_opp = opp_seat
+        if target_opp is None and local_seat in (1, 2):
+            target_opp = 3 - local_seat
+        if target_opp is None:
+            return []
+
+        # Collect opponent's public non-face-down cards (never hidden zones).
+        zones = game_state.get("zones") if isinstance(game_state.get("zones"), dict) else {}
+        public_cards: list[tuple[str, dict[str, Any]]] = []
+        seen_ids: set[tuple[str, int]] = set()
+        for zone_name in ("battlefield", "graveyard", "exile", "stack", "command"):
+            for source in (game_state, zones):
+                cards = source.get(zone_name)
+                if not isinstance(cards, (list, tuple)):
+                    continue
+                for card in cards:
+                    if not isinstance(card, dict) or card.get("face_down"):
+                        continue
+                    seat = card.get("controller_seat_id")
+                    if seat is None:
+                        seat = card.get("owner_seat_id")
+                    if seat != target_opp:
+                        continue
+                    iid = self._coerce_nonbool_int(card.get("instance_id"))
+                    if iid is not None:
+                        dedup_key = (zone_name, iid)
+                        if dedup_key in seen_ids:
+                            continue
+                        seen_ids.add(dedup_key)
+                    public_cards.append((zone_name, card))
+
+        revealed = game_state.get("revealed_cards")
+        has_revealed = isinstance(revealed, list) and any(
+            isinstance(c, dict) and c.get("name") for c in revealed
+        )
+        if not public_cards and not has_revealed:
+            return []
+
+        reader = getattr(self, "_opponent_read", None)
+        if reader is None:
+            try:
+                from arenamcp.opponent_read import OpponentRead
+
+                reader = OpponentRead()
+                with contextlib.suppress(Exception):
+                    self._opponent_read = reader
+            except Exception:
+                reader = None
+
+        # Threat classes from OpponentRead + lightweight public scan (when object_kind is omitted).
+        classes: set[str] = set()
+        posture = None
+        plan_hint = ""
+        if reader is not None:
+            try:
+                state_for_read = (
+                    game_state
+                    if game_state.get("local_seat_id") in (1, 2)
+                    else {**game_state, "local_seat_id": local_seat}
+                )
+                classes.update(reader.threat_classes(state_for_read))
+                posture = reader.opponent_posture(state_for_read)
+                plan_block = reader.plan_block(state_for_read)
+                if plan_block:
+                    for raw_line in plan_block.splitlines():
+                        stripped = raw_line.strip()
+                        if stripped.startswith("Evidence ("):
+                            compact = re.sub(r"\s+", " ", stripped)
+                            if len(compact) > 160:
+                                compact = compact[:157].rstrip() + "..."
+                            plan_hint = compact
+                            break
+            except Exception as exc:
+                logger.debug("opponent read tactical summary failed: %s", exc)
+
+        # Lightweight public-card scan for threat classes & observed colors.
+        colors: set[str] = set()
+        opp_creatures = 0
+        for zone_name, card in public_cards:
+            tline = str(card.get("type_line") or "").lower()
+            oracle = str(card.get("oracle_text") or "").lower()
+            mana_cost = str(card.get("mana_cost") or "")
+            kws = {str(k).lower() for k in (card.get("keywords") or ())}
+            for sym in ("W", "U", "B", "R", "G"):
+                if f"{{{sym}}}" in mana_cost or f"{{{sym}/" in mana_cost or f"/{sym}}}" in mana_cost:
+                    colors.add(sym)
+            if "land" in tline:
+                for basic, sym in (
+                    ("plains", "W"),
+                    ("island", "U"),
+                    ("swamp", "B"),
+                    ("mountain", "R"),
+                    ("forest", "G"),
+                ):
+                    if basic in tline or f"add {{{sym.lower()}}}" in oracle:
+                        colors.add(sym)
+            if zone_name == "battlefield" and "creature" in tline:
+                opp_creatures += 1
+            if "creature" in tline and ("flying" in kws or bool(re.search(r"(?:^|\n|, )flying\b", oracle))):
+                classes.add("flyers")
+            if "counter target" in oracle:
+                classes.add("counterspells")
+            if any(
+                kw in oracle
+                for kw in (
+                    "destroy all creatures",
+                    "exile all creatures",
+                    "all creatures get -",
+                    "each creature gets -",
+                    "damage to each creature",
+                )
+            ):
+                classes.add("sweepers")
+            if (
+                zone_name == "graveyard"
+                and any(
+                    kw in oracle
+                    for kw in ("flashback", "escape", "unearth", "disturb", "from your graveyard")
+                )
+            ) or any(kw in oracle for kw in ("reanimate", "from your graveyard", "mill")):
+                classes.add("graveyard")
+            if any(kw in oracle for kw in ("deals 3 damage", "deals 2 damage", "haste")) and (
+                "instant" in tline or "sorcery" in tline or "creature" in tline
+            ):
+                classes.add("aggro_burn")
+            if "you win the game" in oracle:
+                classes.add("fast_combo")
+        if opp_creatures >= 4:
+            classes.add("wide_board")
+
+        parts: list[str] = []
+        color_order = [c for c in ("W", "U", "B", "R", "G") if c in colors]
+        if color_order:
+            parts.append("/".join(color_order))
+        if posture is not None and getattr(posture, "known", False):
+            if posture.tapped_out:
+                if posture.open_mana == 0:
+                    parts.append("tapped out")
+                elif posture.opp_hand == 0:
+                    parts.append("empty-handed")
+            else:
+                csum = f" ({posture.color_summary})" if posture.color_summary else ""
+                parts.append(f"{posture.open_mana} open mana{csum}")
+                if posture.sweeper_risk in ("high", "moderate"):
+                    parts.append(f"sweeper risk: {posture.sweeper_risk}")
+                if posture.interaction_risk in ("high", "moderate"):
+                    parts.append(f"interaction risk: {posture.interaction_risk}")
+                if posture.pass_signals:
+                    parts.append(posture.pass_signals[0])
+        if classes:
+            parts.append("threats: " + ", ".join(sorted(classes)))
+
+        out: list[str] = []
+        if parts:
+            out.append("Opp read: " + "; ".join(parts))
+        if plan_hint:
+            out.append(f"Opp read plan: {plan_hint}")
+        return out[:2]
+
     def _format_zones_and_events(
         self,
         game_state: dict[str, Any],
@@ -4059,6 +4575,11 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             _completed_ids = {
                 evt.get("instance_id") for evt in window if evt.get("type") == "resolution_complete"
             }
+            _zone_id_map = (
+                self._build_zone_id_map(game_state)
+                if any(isinstance(e, dict) and e.get("type") == "zone_transfer" for e in window)
+                else {}
+            )
             event_strs = []
             for evt in window:
                 etype = evt.get("type", "")
@@ -4085,7 +4606,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                         f"{evt.get('source', '?')} dealt {evt.get('amount', 0)} to {target_label}"
                     )
                 elif etype == "zone_transfer":
-                    event_strs.append(f"{evt.get('card', '?')} moved zones")
+                    event_strs.append(self._format_zone_transfer(evt, _zone_id_map))
                 elif etype == "counter_added":
                     event_strs.append(f"+{evt.get('amount', 1)} counter on {evt.get('card', '?')}")
                 elif etype == "counter_removed":
@@ -4212,6 +4733,29 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             # Without a search/scry/surveil/mill effect in play the inventory
             # only restates the deck reference minus the visible zones.
             lines.append(library_summary if game_state.get("library_listed", True) else LIBRARY_POINTER)
+
+        # Compact 1-2 line remaining library outs summary in the volatile user
+        # context (never in system_prompt, so KV-cache prefix matching stays 100%).
+        library_outs_compact = str(game_state.get("library_outs_compact") or "").strip()
+        if not library_outs_compact and (
+            game_state.get("deck_cards")
+            or game_state.get("library")
+            or (isinstance(game_state.get("zones"), dict) and game_state["zones"].get("library"))
+        ):
+            try:
+                from arenamcp.match_context import compact_library_outs_summary
+
+                library_outs_compact = compact_library_outs_summary(game_state)
+            except Exception as exc:
+                logger.debug("compact library outs skipped: %s", exc)
+                library_outs_compact = ""
+        if library_outs_compact:
+            lines.extend(library_outs_compact.splitlines()[:2])
+
+        # Compact <=2 line opponent read & threat posture from public cards only.
+        opp_read_lines = self._format_opponent_read_lines(game_state, local_seat, opp_seat)
+        if opp_read_lines:
+            lines.extend(opp_read_lines)
         return lines
 
     def _resolve_raw_legal_actions(self, game_state: dict[str, Any]) -> list[dict[str, Any]]:

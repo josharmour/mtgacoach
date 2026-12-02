@@ -35,6 +35,20 @@ GUARD_DEFAULTS = {
     "attack_line": "shadow",
     "attack_push": "on",
 }
+# Phase 2 opt-in promotion profile (ARENAMCP_GUARD_PROFILE=promoted|strict):
+# activates attack_line (T+2 crackback guard) and mode guard while keeping
+# default behavior backward-compatible with existing shadow-default baselines.
+GUARD_PROFILE_ENV = "ARENAMCP_GUARD_PROFILE"
+PROMOTED_GUARD_DEFAULTS = {
+    **GUARD_DEFAULTS,
+    "attack_line": "on",
+    "mode": "on",
+}
+GUARD_PROFILES = {
+    "default": GUARD_DEFAULTS,
+    "promoted": PROMOTED_GUARD_DEFAULTS,
+    "strict": PROMOTED_GUARD_DEFAULTS,
+}
 # (menu title, tooltip) for the desktop app's Tools > Autopilot Guards.
 GUARD_LABELS = {
     "planner_certain": (
@@ -78,8 +92,19 @@ def _normalised(value: object) -> str:
     return str(value or "").strip().lower()
 
 
+def active_guard_profile() -> str:
+    """Name of the active guard profile ('default', 'promoted', or 'strict')."""
+    profile = _normalised(os.environ.get(GUARD_PROFILE_ENV))
+    return profile if profile in GUARD_PROFILES else "default"
+
+
+def effective_guard_defaults() -> dict[str, str]:
+    """Default guard modes for the active profile."""
+    return dict(GUARD_PROFILES[active_guard_profile()])
+
+
 def setting_mode(kind: str, settings: object = None) -> str:
-    """The ``guard_<kind>`` setting if it is a valid mode, else the default (no env lookup)."""
+    """The ``guard_<kind>`` setting if it is a valid mode, else the profile default (no per-guard env)."""
     if kind not in GUARD_SETTINGS:
         return "shadow"
     try:
@@ -90,11 +115,11 @@ def setting_mode(kind: str, settings: object = None) -> str:
         value = _normalised(settings.get(GUARD_SETTINGS[kind]))
     except Exception:  # a settings problem never breaks a decision
         value = ""
-    return value if value in GUARD_MODES else GUARD_DEFAULTS[kind]
+    return value if value in GUARD_MODES else effective_guard_defaults()[kind]
 
 
 def guard_source(kind: str) -> str:
-    """Where ``guard_mode(kind)`` comes from: 'env', 'setting' or 'default'."""
+    """Where ``guard_mode(kind)`` comes from: 'env', 'setting', 'profile', or 'default'."""
     env = GUARD_ENV.get(kind)
     if env is None:
         return "default"
@@ -107,6 +132,9 @@ def guard_source(kind: str) -> str:
             return "setting"
     except Exception:
         pass
+    profile = active_guard_profile()
+    if profile != "default" and GUARD_PROFILES[profile][kind] != GUARD_DEFAULTS[kind]:
+        return "profile"
     return "default"
 
 

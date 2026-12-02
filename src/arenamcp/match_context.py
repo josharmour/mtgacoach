@@ -984,6 +984,12 @@ def prepare_match_context(
     if not total:
         lines.append("No original-deck cards remain in this estimate.")
     result["library_summary"] = "\n".join(lines)
+    result["library_outs_compact"] = compact_library_outs_summary(
+        result,
+        remaining=remaining,
+        catalog=catalog,
+        uncertain=uncertain,
+    )
     return result
 
 
@@ -1031,3 +1037,204 @@ def library_outs_summary(
         allow_private=True,
         card_lookup=card_lookup or (lambda grp_id: _local_card(grp_id, int(time.monotonic() // 30))),
     )
+
+
+_SWEEPER_OUT_RE = re.compile(
+    r"\b(?:destroy|exile|return) all (?:other )?(?:nonland )?(?:creatures?|permanents?)\b"
+    r"|\ball (?:other )?creatures get -\d+/-\d+"
+    r"|\beach (?:other )?creature gets -\d+/-\d+"
+    r"|\bdeals? (?:\d+|x) damage to each (?:other )?creature\b",
+    re.I,
+)
+_REMOVAL_INTERACTION_OUT_RE = re.compile(
+    r"\b(?:destroy|exile) target (?:[a-z-]+ )*?(?:creature|permanent|nonland permanent|planeswalker|artifact|enchantment)\b"
+    r"|\bcounter target (?:[a-z-]+ )*?spell\b"
+    r"|\bdeals? (?:\d+|x) damage to (?:any target|target (?:creature|planeswalker|opponent|player))\b"
+    r"|\btarget (?:[a-z-]+ )*?creature gets -\d+/-\d+"
+    r"|\breturn target (?:[a-z-]+ )*?(?:creature|nonland permanent|permanent) to its owner's hand\b"
+    r"|\bfight target creature\b"
+    r"|\benchanted creature (?:can't attack|loses all abilities)\b",
+    re.I,
+)
+_WINCON_OUT_RE = re.compile(r"\byou win the game\b|\bextra turn\b|\bextra combat\b", re.I)
+
+
+def _classify_library_card(info: dict[str, Any]) -> tuple[str, bool, bool]:
+    """Return ``(primary_bucket, is_sweeper, is_wincon)`` for one catalog card."""
+    type_line = str(info.get("type_line") or "").split("//", 1)[0].lower()
+    oracle = " ".join(oracle_lines(info.get("oracle_text") or "")).lower()
+    if "land" in type_line and "creature" not in type_line:
+        return "land", False, False
+    is_sweeper = bool(_SWEEPER_OUT_RE.search(oracle))
+    is_removal = not is_sweeper and bool(_REMOVAL_INTERACTION_OUT_RE.search(oracle))
+    is_creature = "creature" in type_line
+    is_pw = "planeswalker" in type_line
+    power = info.get("power")
+    try:
+        power_int = int(power) if power not in (None, "") else 0
+    except (TypeError, ValueError):
+        power_int = 0
+    cmc = info.get("cmc")
+    try:
+        cmc_val = float(cmc) if cmc not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        cmc_val = 0.0
+    is_wincon = (
+        is_pw
+        or bool(_WINCON_OUT_RE.search(oracle))
+        or (not is_sweeper and (power_int >= 5 or cmc_val >= 6.0))
+    )
+    if is_removal:
+        return "removal", is_sweeper, is_wincon
+    if is_creature:
+        return "creature", is_sweeper, is_wincon
+    return "other", is_sweeper, is_wincon
+
+
+def compact_library_outs_summary(
+    state: dict[str, Any] | None,
+    *,
+    remaining: Counter[int] | None = None,
+    catalog: dict[int, dict[str, Any]] | None = None,
+    uncertain: bool | None = None,
+    card_lookup: Callable[[int], Any] | None = None,
+) -> str:
+    """Build a compact 1–2 line summary of remaining local library outs for tactical prompts.
+
+    Volatile per-turn tactical information — intended strictly for user-message
+    game context, never for match-immutable system prompts.
+    """
+    if not isinstance(state, dict):
+        return ""
+    precomputed = state.get("library_outs_compact")
+    if isinstance(precomputed, str) and precomputed.strip() and remaining is None:
+        return precomputed.strip()
+
+    if remaining is None or catalog is None:
+        deck = Counter(_ids(state.get("deck_cards")))
+        if not deck:
+            return ""
+        local = state.get("local_seat_id") or next(
+            (p.get("seat_id") for p in state.get("players", []) if isinstance(p, dict) and p.get("is_local")),
+            None,
+        )
+        from arenamcp.deck_strategy import commander_ids
+
+        commanders = Counter(commander_ids(state))
+        cat_raw = catalog if catalog is not None else state.get("deck_catalog")
+        cat: dict[int, dict[str, Any]] = {}
+        if isinstance(cat_raw, dict) and cat_raw:
+            for gid in deck:
+                entry = cat_raw.get(gid) or cat_raw.get(str(gid))
+                if isinstance(entry, dict):
+                    cat[gid] = entry
+        if len(cat) < len(deck):
+            lookup = card_lookup or (lambda grp_id: _local_card(grp_id, int(time.monotonic() // 30)))
+            for gid in deck:
+                if gid in cat:
+                    continue
+                try:
+                    info = lookup(gid)
+                    cat[gid] = dict(info) if isinstance(info, dict) else vars(info).copy() if info else {}
+                except Exception:
+                    cat[gid] = {}
+        rem = deck.copy()
+        seen_ids: set[int] = set()
+        est_uncertain = local is None
+        for zone_name in _ZONES:
+            for card in _zone(state, zone_name):
+                if card.get("owner_seat_id") is None:
+                    est_uncertain = True
+                if local is None or card.get("owner_seat_id") != local:
+                    continue
+                kind = str(card.get("object_kind") or card.get("object_type") or "").lower()
+                if card.get("is_token") or "token" in kind or "ability" in kind:
+                    continue
+                identity = card.get("instance_id")
+                if identity is not None:
+                    if identity in seen_ids:
+                        continue
+                    seen_ids.add(identity)
+                if card.get("face_down"):
+                    est_uncertain = True
+                    continue
+                grp_id = card.get("original_grp_id") or card.get("base_grp_id") or card.get("grp_id")
+                if (card.get("is_copy") or card.get("copied_from_grp_id")) and not (
+                    card.get("original_grp_id") or card.get("base_grp_id")
+                ):
+                    est_uncertain = True
+                    continue
+                if rem[grp_id] > 0:
+                    rem[grp_id] -= 1
+                elif grp_id not in commanders:
+                    est_uncertain = True
+        observed = observed_library_count(state)
+        if observed is None or observed != sum(rem.values()):
+            est_uncertain = True
+        remaining = rem
+        catalog = cat
+        if uncertain is None:
+            uncertain = est_uncertain
+
+    total = sum(c for c in remaining.values() if c > 0)
+    if total <= 0:
+        return ""
+    is_uncertain = bool(uncertain)
+
+    lands = creatures = removal = sweepers = wincons = 0
+    for gid, count in remaining.items():
+        if count <= 0:
+            continue
+        info = catalog.get(gid) or catalog.get(str(gid)) or {}
+        bucket, is_sweeper, is_wincon = _classify_library_card(info)
+        if bucket == "land":
+            lands += count
+        elif bucket == "removal":
+            removal += count
+        elif bucket == "creature":
+            creatures += count
+        if is_sweeper:
+            sweepers += count
+        if is_wincon:
+            wincons += count
+
+    if is_uncertain:
+        parts = [
+            f"~{lands} lands",
+            f"~{creatures} creatures",
+            f"~{removal} removal/interaction",
+        ]
+        if sweepers:
+            parts.append(f"~{sweepers} sweepers")
+        if wincons:
+            parts.append(f"~{wincons} finishers")
+        lines = [f"Library outs (~{total} est., uncertain): {', '.join(parts)}."]
+    else:
+
+        def _pct(n: int) -> str:
+            return f"{n} ({round(100 * n / total)}%)"
+
+        parts = [
+            f"lands {_pct(lands)}",
+            f"creatures {_pct(creatures)}",
+            f"removal/interaction {_pct(removal)}",
+        ]
+        if sweepers:
+            parts.append(f"sweepers {_pct(sweepers)}")
+        if wincons:
+            parts.append(f"finishers {_pct(wincons)}")
+        lines = [f"Library outs ({total} left): {', '.join(parts)}."]
+
+    # Optional verified direct-removal outs line from private library_outs_summary fact.
+    outs_fact = state.get("_library_outs_fact")
+    if isinstance(outs_fact, dict) and outs_fact.get("threat"):
+        rem_total = outs_fact.get("remaining")
+        direct = outs_fact.get("direct_removal_total")
+        answers = outs_fact.get("answers") or {}
+        threat_name = str(outs_fact["threat"])
+        if isinstance(direct, int) and isinstance(rem_total, int) and rem_total > 0:
+            pct = round(100 * direct / rem_total)
+            names = ", ".join(f"{cnt}x {nm}" for nm, cnt in list(answers.items())[:3])
+            suffix = f" ({names})" if names else ""
+            lines.append(f"Direct outs vs {threat_name}: {direct}/{rem_total} ({pct}%){suffix}.")
+    return "\n".join(lines)

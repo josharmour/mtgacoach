@@ -8,19 +8,22 @@ user can cancel, then concedes the current game through the bridge
 ``estimate_loss`` is board math on top of ``board_assessment.assess``: no LLM,
 no I/O. It returns a confidence >= 0.95 only when all of these hold:
 
-* the opponent's next attack kills us through our best blocks, even after our
-  best castable plays, by a clear margin (damage through >= our life + 2) or
-  with evasion we cannot block;
-* that attack comes before our next draw: their turn before combat damage, or
-  our own turn once our combat is over (or when even an unblocked all-in attack
-  cannot kill them), and we have no lethal of our own;
-* we have no possible out: no card or activated ability we can use with our
-  untapped mana that could prevent damage, gain life, remove or tap an
-  attacker, or add a blocker; nothing we cast or activated this turn whose
-  lingering effect (a resolved fog, "doesn't untap") the board cannot show.
-  Anything unclear counts as an out;
-* nothing is unknown or in flight: empty stack, no half-finished decision,
-  known power/toughness, and their attackers are untapped or will untap.
+* lethal is **confirmed** — either the opponent has declared lethal attackers
+  targeting us in combat (``DeclareBlockers`` / ``DeclareAttack`` with
+  ``is_attacking=True`` / ``CombatDamage``) that kill us through our best
+  blocks by a clear margin (damage through >= our life + 2) or with evasion we
+  cannot block, OR the opponent has a confirmed lethal spell currently on the
+  stack; projected pre-combat ("next attack" before attackers are declared) is
+  capped at advisory confidence (<= 0.85) so Autopilot never concedes before an
+  opponent actually commits lethal;
+* we have no possible out: no card (including castable counterspells against a
+  lethal stack spell) or activated ability we can use with our untapped mana
+  that could prevent damage, gain life, remove or tap an attacker, or add a
+  blocker; nothing we cast or activated this turn whose lingering effect (a
+  resolved fog, "doesn't untap") the board cannot show. Anything unclear counts
+  as an out;
+* nothing is unknown or in flight: no conflicting stack objects, no
+  half-finished decision, and known power/toughness.
 
 Every unknown is resolved in our favour first (``_best_case_view``): an
 attacker aimed at a planeswalker deals us nothing, a creature that may be
@@ -103,7 +106,18 @@ CONFIRM_OBSERVATIONS = 2
 MIN_GAP_S = 0.5
 # Caps for "maybe": below the lowest allowed threshold (0.90).
 _MAYBE = 0.85
+_PROJECTED_ATTACK_CAP = _MAYBE
 _LIKELY_OUT = 0.6
+
+# Confirmed lethal stack spell patterns (opponent's spell currently on the stack).
+_STACK_TARGET_DMG = re.compile(
+    r"\bdeals? (\d+|x) damage to (?:any target|target player(?: or planeswalker)?|target opponent|defending player)\b"
+)
+_STACK_EACH_DMG = re.compile(r"\bdeals? (\d+|x) damage to (?:each opponent|each player)\b")
+_STACK_TARGET_LOSS = re.compile(r"\btarget (?:player|opponent) loses (\d+|x) life\b")
+_STACK_EACH_LOSS = re.compile(r"\beach (?:opponent|player) loses (\d+|x) life\b")
+_STACK_TARGET_LOSE_GAME = re.compile(r"\btarget (?:player|opponent) loses the game\b")
+_STACK_CONDITIONAL_GUARD = re.compile(r"\b(?:unless|prevent|flip a coin|choose one|if you do)\b")
 
 # Steps after which a combat's damage has been dealt.
 _COMBAT_DONE_STEPS = ("Step_EndCombat",)
@@ -455,8 +469,8 @@ def _opponent_lost_life_this_turn(state: dict, opponent: int | None, turn: int) 
     return False
 
 
-def _harmless_card(card: dict, text: str) -> bool:
-    """A card that cannot stop the attack: pure card draw, selection, ramp or a spell counter."""
+def _harmless_card(card: dict, text: str, *, allow_counter_outs: bool = False) -> bool:
+    """A card that cannot stop the threat: pure card draw, selection, ramp or (on board) spell counter."""
     if not text.strip():
         return False  # unknown text is never harmless
     stripped = _PROTECTION_GRANT.sub(" ", text)
@@ -466,6 +480,8 @@ def _harmless_card(card: dict, text: str) -> bool:
     if role in _HARMLESS_ROLES:
         return _harmless_text(text)
     if role == "counter":
+        if allow_counter_outs:
+            return False  # counterspells stop an active lethal spell on the stack
         return _harmless_text(_PURE_COUNTER.sub(" ", text))
     return False
 
@@ -518,7 +534,13 @@ class _Outs:
 
 
 def _castable_faces(
-    card: dict, *, flash_granted: bool, sorcery_window: bool, sources: list, life: int | None
+    card: dict,
+    *,
+    flash_granted: bool,
+    sorcery_window: bool,
+    sources: list,
+    life: int | None,
+    allow_counter_outs: bool = False,
 ) -> tuple[str | None, list[tuple[str, int]]]:
     """('instant speed' | 'castable now', or None) for the card's best face, plus digs."""
     digs: list[tuple[str, int]] = []
@@ -539,7 +561,7 @@ def _castable_faces(
         free = not cost.strip() or bool(_ALT_COST.search(text))
         if not free and not _affordable(cost, sources, life):
             continue
-        if _harmless_card(face, text):
+        if _harmless_card(face, text, allow_counter_outs=allow_counter_outs):
             if card_role(face) in _DIG_ROLES:
                 spare = len(sources) - (0 if free else _mana_needed(cost, life))
                 digs.append((_name(card), spare))
@@ -561,6 +583,7 @@ def _scan_outs(
     opponent: int | None = None,
     evasive: list[dict] | tuple = (),
     combat_ahead: bool = False,
+    allow_counter_outs: bool = False,
 ) -> _Outs:
     """Possible outs (names), digs, and confidence caps for things we cannot rule out.
 
@@ -627,7 +650,12 @@ def _scan_outs(
                 continue
             outs.append(f"{name} (from hand: {_printed_cost(cost)})")
         how, digs = _castable_faces(
-            card, flash_granted=flash_granted, sorcery_window=sorcery_window, sources=sources, life=our_life
+            card,
+            flash_granted=flash_granted,
+            sorcery_window=sorcery_window,
+            sources=sources,
+            life=our_life,
+            allow_counter_outs=allow_counter_outs,
         )
         found.digs.extend(digs)
         if how:
@@ -659,7 +687,12 @@ def _scan_outs(
                 ),
             )
         how, _ = _castable_faces(
-            card, flash_granted=flash_granted, sorcery_window=sorcery_window, sources=sources, life=our_life
+            card,
+            flash_granted=flash_granted,
+            sorcery_window=sorcery_window,
+            sources=sources,
+            life=our_life,
+            allow_counter_outs=allow_counter_outs,
         )
         if how:
             outs.append(f"{_name(card)} (command zone, {how})")
@@ -717,7 +750,9 @@ def _scan_outs(
         name, text = _name(card), _text(card)
         if _GRAVE_CAST.search(text):
             instant = hand_card(card).instant_speed or flash_granted
-            if (instant or sorcery_window) and not _harmless_card(card, text):
+            if (instant or sorcery_window) and not _harmless_card(
+                card, text, allow_counter_outs=allow_counter_outs
+            ):
                 outs.append(f"{name} (from graveyard)")
         for cost, effect in _abilities(text):
             if not _GRAVE_COST.search(cost) or _harmless_text(effect):
@@ -732,7 +767,9 @@ def _scan_outs(
         name, text = _name(card), _text(card)
         if _EXILE_CAST.search(text) or "adventure" in _types(card):
             instant = hand_card(card).instant_speed or flash_granted
-            if (instant or sorcery_window) and not _harmless_card(card, text):
+            if (instant or sorcery_window) and not _harmless_card(
+                card, text, allow_counter_outs=allow_counter_outs
+            ):
                 outs.append(f"{name} (from exile)")
     outs[:] = list(dict.fromkeys(outs))
     return found
@@ -950,8 +987,147 @@ def _best_case_view(
 # --- the estimate --------------------------------------------------------------------
 
 
+def _stack_spell_x_value(item: dict) -> int | None:
+    for container in (item, item.get("details"), item.get("metadata")):
+        if not isinstance(container, dict):
+            continue
+        for key in ("x_value", "xValue", "chosen_x", "chosenX", "value_x", "X"):
+            raw = container.get(key)
+            if isinstance(raw, bool) or raw is None:
+                continue
+            val = _int(raw)
+            if val is not None and val >= 0:
+                return val
+    return None
+
+
+def _find_lethal_stack_spell(
+    view: dict, *, local: int, opponent: int, our_life: int
+) -> tuple[dict, int | None] | None:
+    """Return ``(stack_item, damage_or_None_for_lose_game)`` for a confirmed lethal opponent spell."""
+    stack = view.get("stack")
+    if not isinstance(stack, list) or not stack:
+        return None
+    for item in stack:
+        if not isinstance(item, dict) or _controller(item) != opponent:
+            continue
+        text = _text(item)
+        if not text.strip() or _STACK_CONDITIONAL_GUARD.search(text):
+            continue
+        targets = [_int(t) for t in item.get("targeting") or ()]
+        targets_us = local in targets
+        if targets_us and _STACK_TARGET_LOSE_GAME.search(text):
+            return item, None
+        x_val = _stack_spell_x_value(item)
+        dmg = 0
+        patterns = (
+            (_STACK_TARGET_DMG, True),
+            (_STACK_TARGET_LOSS, True),
+            (_STACK_EACH_DMG, False),
+            (_STACK_EACH_LOSS, False),
+        )
+        for pat, needs_target in patterns:
+            if needs_target and not targets_us:
+                continue
+            for match in pat.finditer(text):
+                tok = match.group(1).lower()
+                if tok == "x":
+                    if x_val is None:
+                        continue
+                    amt = x_val
+                else:
+                    amt = int(tok)
+                dmg = max(dmg, amt)
+        if dmg >= our_life:
+            return item, dmg
+    return None
+
+
+def _lethal_stack_estimate(
+    view: dict,
+    *,
+    local: int,
+    opponent: int,
+    turn: int,
+    our_turn: bool,
+    our_life: int,
+    battlefield: list[dict],
+    ours: list[dict],
+    base_caps: list[tuple[float, str]],
+    facts: dict[str, Any],
+) -> LossEstimate | None:
+    """Evaluate a confirmed lethal opponent spell currently on the stack.
+
+    Counts castable counterspells, instant-speed lifegain/prevention/hexproof,
+    and activated abilities as outs (``sorcery_window=False`` because the stack
+    is non-empty). Returns None when no confirmed lethal spell is on the stack.
+    """
+    found = _find_lethal_stack_spell(view, local=local, opponent=opponent, our_life=our_life)
+    if found is None:
+        return None
+    lethal_item, dmg = found
+    spell_name = _name(lethal_item)
+    caps = list(base_caps)
+
+    # Check any OTHER stack items (ours, or opponent spells that could alter resolution).
+    other_stack = [item for item in (view.get("stack") or []) if item is not lethal_item]
+    if other_stack:
+        caps.extend(_stack_caps({**view, "stack": other_stack}, local=local, opponent=opponent))
+
+    scan = _scan_outs(
+        view,
+        local=local,
+        turn=turn,
+        our_turn=our_turn,
+        sorcery_window=False,
+        battlefield=battlefield,
+        ours=ours,
+        our_life=our_life,
+        opponent=opponent,
+        evasive=(),
+        combat_ahead=False,
+        allow_counter_outs=True,
+    )
+    caps.extend(scan.caps)
+    outs = scan.outs
+    if outs:
+        caps.append((_LIKELY_OUT, "possible out: " + ", ".join(outs[:3])))
+    dig = next((name for name, spare in scan.digs if spare >= 1), None)
+    if dig:
+        caps.append((_MAYBE, f"{dig} could dig for an answer with mana to spare"))
+    caps.extend(_recent_effects(view, local=local, turn=turn))
+    pending = str(view.get("pending_decision") or "").strip()
+    if pending.lower() not in _BENIGN_DECISIONS:
+        caps.append((0.7, f"a decision is in progress ({pending})"))
+
+    stack_facts = dict(facts)
+    stack_facts.update(
+        outs=outs,
+        confirmed_lethal=True,
+        projected_only=False,
+        lethal_stack_spell=spell_name,
+        lethal_stack_damage=dmg,
+    )
+    confidence = min([DEAD_CONFIDENCE] + [cap for cap, _ in caps])
+    blockers = [why for cap, why in sorted(caps, key=lambda item: item[0])]
+    if confidence >= DEFAULT_THRESHOLD:
+        if dmg is None:
+            reason = (
+                f"Concede: their {spell_name} on the stack causes you to lose the game, "
+                "and nothing you can cast stops it."
+            )
+        else:
+            reason = (
+                f"Concede: their {spell_name} on the stack deals {dmg} vs your {our_life} life, "
+                "and nothing you can cast stops it."
+            )
+    else:
+        reason = f"Lethal spell on stack ({spell_name}), but " + blockers[0]
+    return LossEstimate(confidence, reason, stack_facts, blockers)
+
+
 def estimate_loss(state: Any) -> LossEstimate:
-    """Confidence that the opponent's next attack kills us whatever we do (see module doc)."""
+    """Confidence that confirmed lethal on the stack or declared combat kills us (see module doc)."""
     try:
         return _estimate(state)
     except Exception as error:  # never let the concede check break the coaching loop
@@ -1021,10 +1197,41 @@ def _estimate(state: Any) -> LossEstimate:
     declared = not our_turn and any(b["_attacking"] for b in theirs)
     annotate_attack(theirs, battlefield, opponent, untapped_only=not our_turn, declared=declared)
 
+    # Active confirmed lethal spell on the stack (e.g. burn targeting us, lose-the-game).
+    stack_est = _lethal_stack_estimate(
+        view,
+        local=local,
+        opponent=opponent,
+        turn=turn,
+        our_turn=our_turn,
+        our_life=our_life,
+        battlefield=battlefield,
+        ours=ours,
+        base_caps=caps,
+        facts=facts,
+    )
+    if stack_est is not None:
+        return stack_est
+
     # --- when does their next attack come, and can we win first? ---------------
     combat_done = phase in ("Phase_Main2", "Phase_Ending") or (
         phase == "Phase_Combat" and step in _COMBAT_DONE_STEPS
     )
+    decision_ctx = view.get("decision_context") if isinstance(view.get("decision_context"), dict) else {}
+    in_declare_blockers = (
+        str(decision_ctx.get("type") or "").strip().lower() == "declare_blockers"
+        or str(view.get("pending_decision") or "").strip().lower() == "declare blockers"
+        or step in ("Step_DeclareBlock", "Step_DeclareBlockers")
+    )
+    confirmed_attack = bool(
+        declared
+        and not our_turn
+        and not combat_done
+        and step != "Step_FirstStrikeDamage"
+        and (phase == "Phase_Combat" or in_declare_blockers)
+    )
+    facts["confirmed_lethal"] = confirmed_attack
+    facts["projected_only"] = not confirmed_attack
     sorcery_window = our_turn and phase in ("Phase_Main1", "Phase_Main2")
     if not phase:
         caps.append((0.5, "phase unknown"))
@@ -1057,13 +1264,23 @@ def _estimate(state: Any) -> LossEstimate:
             caps.append((0.5, "our turn (untap and draw) comes before their next attack"))
         if step == "Step_FirstStrikeDamage":
             caps.append((0.5, "first-strike damage was just dealt; the rest of this combat is unclear"))
-        elif step == "Step_CombatDamage":
+        elif step == "Step_CombatDamage" and not confirmed_attack:
             caps.append((0.5, "combat damage is being dealt; the rest of this combat is unclear"))
         when = "this attack"
         life_after = assessment.our_life_now_attack
 
+    if not confirmed_attack:
+        # Phase 2 calibration: never auto-concede on projected pre-combat attacks
+        # before the opponent actually declares lethal attackers (advisory <= 0.85).
+        caps.append((_PROJECTED_ATTACK_CAP, "projected pre-combat attack (attackers not yet declared)"))
+
     if not (assessment.opp_lethal_on_board and assessment.dead_in == 1):
         return _none("not dead next attack", **facts)
+    if life_after is None and confirmed_attack:
+        declared_atks = [b for b in theirs if b["_attacking"]]
+        avail_blks = [b for b in ours if not b["_tapped"] and b["_can_block"]]
+        if declared_atks:
+            life_after = _most_chumped_life(declared_atks, avail_blks, our_life)
     timing_known = life_after is not None
     if life_after is None:
         caps.append((0.5, "their attack timing is unclear"))
