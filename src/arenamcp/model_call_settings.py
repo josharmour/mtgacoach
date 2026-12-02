@@ -76,6 +76,35 @@ HOSTED_FAMILIES = frozenset({"glm", "deepseek", "openrouter-test"})
 # Families the default-off selective-thinking experiment may run on.
 SELECTIVE_FAMILIES = frozenset({"glm", "deepseek"})
 
+# Call classes that receive bounded low thinking (~128 tokens, ~0.9 s at 138 tok/s)
+# under a "cap_low" decision policy (stack responses, combat windows, mulligans).
+# Routine decision.typed stays unthinking unless stack_active=True or pivotal=True.
+BOUNDED_THINKING_CALL_CLASSES = frozenset({"decision.stack", "decision.combat", "decision.mulligan"})
+BOUNDED_LOW_THINKING_BUDGET = 128
+PIVOTAL_AMPLE_CLOCK_BUDGET = 384
+AMPLE_CLOCK_THRESHOLD_S = 10.0
+
+
+def _bounded_thinking_window(call_class: str, *, stack_active: bool = False, pivotal: bool = False) -> bool:
+    """True when this decision call class warrants bounded low thinking under cap_low."""
+    cc = str(call_class or "")
+    if cc in BOUNDED_THINKING_CALL_CLASSES:
+        return True
+    return cc == "decision.typed" and bool(stack_active or pivotal)
+
+
+def _bounded_low_thinking_budget() -> int | None:
+    """Default 128-token budget for bounded stack/combat/mulligan windows; env-overridable."""
+    raw = os.environ.get("ARENAMCP_BOUNDED_THINKING_BUDGET")
+    if raw is not None and raw.strip() != "":
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            logger.warning("[SETTINGS] Invalid ARENAMCP_BOUNDED_THINKING_BUDGET=%r; using default", raw)
+        else:
+            return val if val > 0 else None
+    return BOUNDED_LOW_THINKING_BUDGET
+
 
 def group_for_call_class(call_class) -> str:
     """Map a proxy call class onto its row group; "" when the row does not govern it."""
@@ -179,20 +208,42 @@ def effective_row(family: str, *, idle_playbook: bool = False) -> dict:
     return merged
 
 
-def apply_policy(row: dict, group: str, reasoning_effort):
-    """Return the effort a row dictates for a group; unchanged when it does not govern it."""
+def apply_policy(row: dict, group: str, reasoning_effort, *, promote_bounded_low: bool = False):
+    """Return the effort a row dictates for a group; unchanged when it does not govern it.
+
+    Under ``cap_low``, high/max are capped to ``low``; when ``promote_bounded_low``
+    is True (stack/combat/mulligan or stack-active/pivotal typed decisions), an
+    unthinking request (None/"none") is promoted to ``low`` while explicit ``none``
+    row policies (e.g. DeepSeek, OpenRouter, or an ``ARENAMCP_THINKING_ROWS``
+    kill-switch) still force ``none``.
+    """
     policy = row.get(group)
     if policy is None:
         return reasoning_effort
     if policy == "cap_low":
-        return "low" if reasoning_effort in {"high", "max"} else reasoning_effort
+        if reasoning_effort in {"high", "max"}:
+            return "low"
+        if promote_bounded_low and reasoning_effort in (None, "none"):
+            return "low"
+        return reasoning_effort
     return policy
 
 
-def alias_effort(model, call_class: str, reasoning_effort):
+def alias_effort(
+    model,
+    call_class: str,
+    reasoning_effort,
+    *,
+    stack_active: bool = False,
+    pivotal: bool = False,
+):
     """Effort decided from the alias string alone (the pre-response fallback)."""
+    promote = _bounded_thinking_window(call_class, stack_active=stack_active, pivotal=pivotal)
     return apply_policy(
-        effective_row(family_from_alias(model)), group_for_call_class(call_class), reasoning_effort
+        effective_row(family_from_alias(model)),
+        group_for_call_class(call_class),
+        reasoning_effort,
+        promote_bounded_low=promote,
     )
 
 
@@ -277,8 +328,17 @@ def family_for_backend(backend) -> str:
     return family
 
 
-def effort_for_backend(backend, call_class: str, reasoning_effort, *, idle_playbook=False):
+def effort_for_backend(
+    backend,
+    call_class: str,
+    reasoning_effort,
+    *,
+    idle_playbook: bool = False,
+    stack_active: bool = False,
+    pivotal: bool = False,
+):
     """Effort for a call on ``backend``, decided from the model actually served."""
+    promote = _bounded_thinking_window(call_class, stack_active=stack_active, pivotal=pivotal)
     family, name = _resolve_family(backend)
     if not family:
         seen = getattr(backend, "_call_settings_unknown_logged", None)
@@ -294,9 +354,17 @@ def effort_for_backend(backend, call_class: str, reasoning_effort, *, idle_playb
         # Conservative unknown policy (UNKNOWN_FAMILY_ROW): leave the request
         # as asked - but overrides still reach it so an experiment can pin an
         # unknown model's row.
-        return apply_policy(effective_row(""), group_for_call_class(call_class), reasoning_effort)
+        return apply_policy(
+            effective_row(""),
+            group_for_call_class(call_class),
+            reasoning_effort,
+            promote_bounded_low=promote,
+        )
     return apply_policy(
-        effective_row(family, idle_playbook=idle_playbook), group_for_call_class(call_class), reasoning_effort
+        effective_row(family, idle_playbook=idle_playbook),
+        group_for_call_class(call_class),
+        reasoning_effort,
+        promote_bounded_low=promote,
     )
 
 
@@ -307,8 +375,21 @@ def decision_thinking_budget(
     requested_effort,
     effective_effort,
     explicit_budget: int | None = None,
+    stack_active: bool = False,
+    pivotal: bool = False,
+    remaining_clock_s: float | None = None,
 ) -> int | None:
-    """Explicit thinking-token cap for bounded live decisions on GLM/DeepSeek, else None."""
+    """Explicit thinking-token cap for bounded live decisions on GLM/DeepSeek, else None.
+
+    - Pivotal windows (``requested_effort`` in ``{"high", "max"}`` or ``pivotal=True``)
+      use ``pivotal_thinking_token_budget()`` (default 256), expanding up to
+      :data:`PIVOTAL_AMPLE_CLOCK_BUDGET` (384) when ``remaining_clock_s`` indicates
+      ample clock (``>= 10.0`` s) and ``ARENAMCP_PIVOTAL_THINKING_BUDGET`` is unset.
+    - Bounded stack / combat / mulligan / stack-active windows use
+      :data:`BOUNDED_LOW_THINKING_BUDGET` (128).
+    - ``background.game_plan`` and kill-switched ``effective_effort == "none"`` calls
+      always return ``None``.
+    """
     if group_for_call_class(call_class) != "decision":
         return None
     if effective_effort in (None, "none"):
@@ -332,9 +413,23 @@ def decision_thinking_budget(
             return env_val
     if explicit_budget is not None:
         return explicit_budget if explicit_budget > 0 else None
-    if requested_effort in {"high", "max"} and effective_effort == "low":
+    is_pivotal = requested_effort in {"high", "max"} or bool(pivotal)
+    if is_pivotal and effective_effort == "low":
         from arenamcp.selective_thinking import pivotal_thinking_token_budget
 
         capped = pivotal_thinking_token_budget()
-        return capped if capped > 0 else None
+        if capped <= 0:
+            return None
+        pivotal_env_pinned = bool(os.environ.get("ARENAMCP_PIVOTAL_THINKING_BUDGET", "").strip())
+        if (
+            not pivotal_env_pinned
+            and remaining_clock_s is not None
+            and remaining_clock_s >= AMPLE_CLOCK_THRESHOLD_S
+        ):
+            return max(capped, PIVOTAL_AMPLE_CLOCK_BUDGET)
+        return capped
+    if effective_effort == "low" and _bounded_thinking_window(
+        call_class, stack_active=stack_active, pivotal=False
+    ):
+        return _bounded_low_thinking_budget()
     return None

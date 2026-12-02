@@ -32,7 +32,7 @@ from itertools import combinations, product
 from typing import Any
 
 from arenamcp.combat_hit import loses_on_combat_hit
-from arenamcp.combat_keywords import can_be_blocked_by, has_combat_keyword
+from arenamcp.combat_keywords import ABILITY_KEYWORDS, can_be_blocked_by, has_combat_keyword
 from arenamcp.combat_loss import LossState, infect_source, loss_state, player_hit
 from arenamcp.combat_protection import future_protection, prevents_damage, protection_key
 from arenamcp.death_triggers import swing_of
@@ -59,6 +59,9 @@ def _card_key(c: dict) -> tuple:
         c.get("toughness"),
         c.get("oracle_text"),
         tuple(c.get("keywords") or ()),
+        tuple(c.get("ability_grp_ids") or ()),
+        tuple(c.get("granted_abilities") or ()),
+        tuple(c.get("removed_abilities") or ()),
         c.get("cant_be_blocked"),
         c.get("minimum_blocker_power"),
         c.get("combat_hit_bonus"),
@@ -103,6 +106,59 @@ def _text(c: dict) -> str:
 # The canonical keyword function already has this exact calling convention.
 # Keep the private alias without a forwarding call in every combat operation.
 _has = has_combat_keyword
+
+_KEYWORD_ALIASES = {
+    "doublestrike": "double strike",
+    "double_strike": "double strike",
+    "firststrike": "first strike",
+    "first_strike": "first strike",
+}
+
+
+def _normalize_keyword_token(raw: Any) -> str:
+    token = str(raw or "").strip().lower()
+    if token.startswith("keyword_"):
+        token = token[8:]
+    return _KEYWORD_ALIASES.get(token, token.replace("_", " "))
+
+
+def _has_extended_keyword(card: dict, keyword: str) -> bool:
+    """Combat keyword check including GRE ability IDs and Keyword_* aliases."""
+    if _has(card, keyword):
+        return True
+    wanted = keyword.lower()
+    raw_kws = card.get("keywords")
+    if raw_kws:
+        for kw in raw_kws:
+            if _normalize_keyword_token(kw) == wanted:
+                return True
+    removed = set(card.get("removed_abilities") or ())
+    for field_name in ("ability_grp_ids", "granted_abilities"):
+        for aid in card.get(field_name) or ():
+            if aid in removed:
+                continue
+            if ABILITY_KEYWORDS.get(aid) == wanted:
+                return True
+    return False
+
+
+_YOUR_TURN_INDESTRUCTIBLE_RE = re.compile(
+    r"(?:as long as it(?:'s| is) your turn|during your turn),\s*"
+    r"(?:[^.\n]{0,40}?)\b(?:has|have|gains?)\b[^.\n]{0,40}?\bindestructible\b"
+    r"|\bindestructible\b[^.\n]{0,30}?\bas long as it(?:'s| is) your turn\b"
+)
+
+
+def _with_turn_indestructible(card: dict) -> dict:
+    """Mark attackers whose rules/GRE abilities grant indestructible during their controller's turn."""
+    if _has(card, "indestructible"):
+        return card
+    if _has_extended_keyword(card, "indestructible"):
+        return _with_keyword(card, "indestructible")
+    text = _plain_rules(card).replace("’", "'")
+    if _YOUR_TURN_INDESTRUCTIBLE_RE.search(text):
+        return _with_keyword(card, "indestructible")
+    return card
 
 
 def _pt(card: dict) -> tuple[int, int]:
@@ -711,7 +767,7 @@ def _resolve_attacker_damage_uncached(attacker: dict, assigned: list[dict]) -> C
     atk_dth = _has(attacker, "deathtouch")
     atk_trample = _has(attacker, "trample")
     atk_fs = _has(attacker, "first strike") or atk_ds
-    atk_indestructible = _has(attacker, "indestructible")
+    atk_indestructible = _has_extended_keyword(attacker, "indestructible")
 
     assigned = _damage_order(atk_p, assigned, atk_dth, attacker)
 
@@ -743,7 +799,7 @@ def _resolve_attacker_damage_uncached(attacker: dict, assigned: list[dict]) -> C
             take = min(dmg_left, lethal)
             prevented = prevents_damage(blk, attacker)
             dealt += 0 if prevented else take
-            if not prevented and take >= lethal and not _has(blk, "indestructible"):
+            if not prevented and take >= lethal and not _has_extended_keyword(blk, "indestructible"):
                 out.blockers_died.append(blk)
             dmg_left -= take
             if dmg_left <= 0:
@@ -781,7 +837,7 @@ def _resolve_attacker_damage_uncached(attacker: dict, assigned: list[dict]) -> C
             prevented = prevents_damage(blk, attacker)
             dealt += 0 if prevented else take
             marked[id(blk)] += 0 if prevented else take
-            if not prevented and take >= lethal and not _has(blk, "indestructible"):
+            if not prevented and take >= lethal and not _has_extended_keyword(blk, "indestructible"):
                 out.blockers_died.append(blk)
             dmg_left -= take
             if dmg_left <= 0:
@@ -858,6 +914,8 @@ class BlockPlan:
     poison_given: int = 0
     cards_milled: int = 0
     draw_loss_pending: bool = False  # milling alone does not lose the game
+    # Name of our own affordable combat trick backing this block plan, if any.
+    own_trick_used: str = ""
 
     @property
     def net_life_lost(self) -> int:
@@ -1030,6 +1088,443 @@ def _blowout_loss(attacker: dict, assigned: list[dict], outcome: CombatOutcome) 
     return max(0, planned - worst)
 
 
+# --- Our own castable combat tricks & on-board pump/protection activations ----
+
+_OWN_TRICK_ARENA_PIP = re.compile(r"o(\([^)]*\)|\d+|[a-z])", re.IGNORECASE)
+_OWN_TRICK_KEYWORDS = (
+    "indestructible",
+    "hexproof",
+    "double strike",
+    "first strike",
+    "lifelink",
+    "trample",
+    "deathtouch",
+    "flying",
+    "menace",
+)
+_OWN_TRICK_WORD_NUMS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4}
+_OWN_TRICK_ABILITY_RE = re.compile(r"^\s*(?P<cost>[^:\n\"“”]{1,90}?)\s*:\s*(?P<effect>.+)$")
+_OWN_TRICK_LOYALTY_RE = re.compile(r"^[+−–-]?(?:\d+|x)$")
+_OWN_TRICK_TAP_RE = re.compile(r"\{o?t\}", re.IGNORECASE)
+_OWN_TRICK_MANA_PIP_RE = re.compile(r"\{[^}]+\}")
+_OWN_TRICK_SELF_SAC_RE = re.compile(
+    r"\bsacrifice\s+(?:this\s+(?:creature|permanent|artifact|enchantment)|~|cardname)\b"
+)
+_OWN_TRICK_HAND_GY_RE = re.compile(r"\bdiscard\s+(?:this card|~)\b|\bfrom your graveyard\b|^channel\b")
+_OWN_TRICK_SILENCE_RE = re.compile(
+    r"\bduring your turn,\s*(?:your )?opponents can't cast spells\b"
+    r"|\b(?:your )?opponents can't cast spells during your turn\b"
+    r"|\bplayers can't cast spells during combat\b"
+)
+_OWN_TRICK_TEAM_PT_RE = re.compile(
+    r"\b(?:attacking |blocking )?creatures you control get \+(\d+)/([+-]\d+)(?!\s+for each)"
+)
+_OWN_TRICK_TARGET_PT_RE = re.compile(
+    r"\b(?:target (?:other )?(?:attacking |blocking |tapped |untapped )?"
+    r"(?:creature|permanent)(?: you control)?|enchanted creature|equipped creature)"
+    r"\s+gets \+(\d+)/([+-]\d+)(?!\s+for each)"
+)
+_OWN_TRICK_COUNTER_RE = re.compile(
+    r"\bput (a|an|one|two|three|four|\d+) \+1/\+1 counters? on "
+    r"(?P<who>target (?:other )?(?:attacking |blocking )?creature(?: you control)?"
+    r"|each creature you control|this creature|~|cardname)\b"
+)
+_OWN_TRICK_HAND_CARD_COST = 2.5
+_OWN_TRICK_BOARD_TIEBREAK = 0.1
+_OWN_TRICK_MAX_REPEATS = 6
+
+
+@dataclass(frozen=True)
+class OwnCombatTrick:
+    """An affordable instant-speed combat trick we hold in hand or on the battlefield."""
+
+    name: str
+    source_kind: str  # "hand" | "board"
+    power_bonus: int = 0
+    toughness_bonus: int = 0
+    keywords: tuple[str, ...] = ()
+    affects_all: bool = False
+    self_only: bool = False
+    source_instance_id: int | None = None
+    mana_cost: str = ""
+    uses_tap: bool = False
+    max_activations: int = 1
+
+    @property
+    def total_power_bonus(self) -> int:
+        return self.power_bonus * max(1, self.max_activations)
+
+    @property
+    def total_toughness_bonus(self) -> int:
+        return self.toughness_bonus * max(1, self.max_activations)
+
+
+def _normalize_mana_cost(raw: str) -> str:
+    """Convert Arena's '{o1oG}' style symbols to standard '{1}{G}'."""
+    if not raw:
+        return ""
+
+    def _expand(match: re.Match) -> str:
+        inner = match.group(1)
+        pips = _OWN_TRICK_ARENA_PIP.findall(inner)
+        if pips and "".join(f"o{pip}" for pip in pips).lower() == inner.lower():
+            return "".join("{" + pip.strip("()").upper() + "}" for pip in pips)
+        return "{" + inner.upper() + "}"
+
+    return re.sub(r"\{([^}]*)\}", _expand, str(raw))
+
+
+def _mana_cost_affordable(cost: str, sources: list) -> bool:
+    """True when ``sources`` can pay every mana symbol in ``cost``."""
+    from arenamcp.mulligan_policy import _mana_value, _pip_matching, _pips
+
+    norm = _normalize_mana_cost(cost)
+    mana_part = "".join(
+        sym for sym in _OWN_TRICK_MANA_PIP_RE.findall(norm) if sym.upper() not in ("{T}", "{Q}")
+    )
+    if not mana_part:
+        return True
+    if "{X}" in mana_part:
+        return False
+    return _mana_value(mana_part) <= len(sources) and _pip_matching(_pips(mana_part), sources)
+
+
+def _repeatable_activations(cost: str, sources: list, cap: int = _OWN_TRICK_MAX_REPEATS) -> int:
+    """How many times a repeatable mana-only activation cost can be paid from ``sources``."""
+    from arenamcp.mulligan_policy import _mana_value
+
+    norm = _normalize_mana_cost(cost)
+    mana_part = "".join(
+        sym for sym in _OWN_TRICK_MANA_PIP_RE.findall(norm) if sym.upper() not in ("{T}", "{Q}")
+    )
+    mv = _mana_value(mana_part)
+    if mv <= 0:
+        return 1
+    max_possible = min(cap, len(sources) // mv)
+    count = 0
+    for k in range(1, max_possible + 1):
+        if _mana_cost_affordable(mana_part * k, sources):
+            count = k
+        else:
+            break
+    return max(1, count)
+
+
+def _extract_trick_keywords(
+    text: str, *, allow_self: bool, card_name_lower: str
+) -> tuple[tuple[str, ...], bool, bool]:
+    """Return (keywords, affects_all, self_only) granted to friendly creature(s) in ``text``."""
+    found: list[str] = []
+    affects_all = False
+    has_targeted = False
+    has_self = False
+    names = ["this creature", "this permanent", "~", "cardname"]
+    if card_name_lower:
+        names.append(card_name_lower)
+        short = card_name_lower.split(",", 1)[0].strip()
+        if short and short != card_name_lower:
+            names.append(short)
+    self_pattern = "|".join(re.escape(n) for n in sorted(set(names), key=len, reverse=True))
+    for sentence in re.split(r"[.\n]+", text):
+        s = sentence.strip()
+        if not s or "opponent controls" in s or "you don't control" in s:
+            continue
+        if not re.search(r"\b(?:gains?|has|have)\b", s):
+            continue
+        matched_kws = [kw for kw in _OWN_TRICK_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", s)]
+        if not matched_kws:
+            continue
+        if re.search(r"\b(?:attacking |blocking )?creatures you control\b", s):
+            affects_all = True
+            for kw in matched_kws:
+                if kw not in found:
+                    found.append(kw)
+        elif re.search(
+            r"\b(?:target (?:other )?(?:attacking |blocking |tapped |untapped )?"
+            r"(?:creature|permanent)(?: you control)?|enchanted creature|equipped creature|"
+            r"it gains?|that creature gains?)\b",
+            s,
+        ):
+            has_targeted = True
+            for kw in matched_kws:
+                if kw not in found:
+                    found.append(kw)
+        elif allow_self and re.search(rf"\b(?:{self_pattern})\b", s):
+            has_self = True
+            for kw in matched_kws:
+                if kw not in found:
+                    found.append(kw)
+    self_only = has_self and not has_targeted and not affects_all
+    return tuple(found), affects_all, self_only
+
+
+def _parse_trick_effect(
+    text: str, *, card_name: str, allow_self: bool
+) -> tuple[int, int, tuple[str, ...], bool, bool] | None:
+    """Parse (power_bonus, toughness_bonus, keywords, affects_all, self_only) from rules text."""
+    clean = _without_reminders(text.lower()).replace("’", "'").replace("−", "-").replace("–", "-")
+    if "activate only as a sorcery" in clean:
+        return None
+    card_name_lower = card_name.lower().strip()
+    power_bonus = 0
+    toughness_bonus = 0
+    affects_all = False
+    targeted = False
+    self_matched = False
+
+    if team_match := _OWN_TRICK_TEAM_PT_RE.search(clean):
+        power_bonus += int(team_match.group(1))
+        toughness_bonus += int(team_match.group(2))
+        affects_all = True
+    if tgt_match := _OWN_TRICK_TARGET_PT_RE.search(clean):
+        if "opponent controls" not in clean[max(0, tgt_match.start() - 25) : tgt_match.end() + 20]:
+            power_bonus += int(tgt_match.group(1))
+            toughness_bonus += int(tgt_match.group(2))
+            targeted = True
+    if allow_self and not targeted and not affects_all:
+        names = ["this creature", "this permanent", "~", "cardname"]
+        if card_name_lower:
+            names.append(card_name_lower)
+            short = card_name_lower.split(",", 1)[0].strip()
+            if short and short != card_name_lower:
+                names.append(short)
+        self_re = re.compile(
+            rf"\b(?:{'|'.join(re.escape(n) for n in sorted(set(names), key=len, reverse=True))})"
+            r"\s+gets \+(\d+)/([+-]\d+)(?!\s+for each)"
+        )
+        if self_match := self_re.search(clean):
+            power_bonus += int(self_match.group(1))
+            toughness_bonus += int(self_match.group(2))
+            self_matched = True
+    if ctr_match := _OWN_TRICK_COUNTER_RE.search(clean):
+        raw_n = ctr_match.group(1)
+        n = _OWN_TRICK_WORD_NUMS.get(raw_n, int(raw_n) if raw_n.isdigit() else 1)
+        who = ctr_match.group("who")
+        if "opponent controls" not in clean[ctr_match.start() : ctr_match.end() + 25]:
+            power_bonus += n
+            toughness_bonus += n
+            if "each creature you control" in who:
+                affects_all = True
+            elif who.startswith("target"):
+                targeted = True
+            elif allow_self:
+                self_matched = True
+
+    kws, kw_all, kw_self_only = _extract_trick_keywords(
+        clean, allow_self=allow_self, card_name_lower=card_name_lower
+    )
+    affects_all = affects_all or kw_all
+    self_only = (self_matched or kw_self_only) and not targeted and not affects_all
+    if power_bonus <= 0 and toughness_bonus <= 0 and not kws:
+        return None
+    return power_bonus, toughness_bonus, kws, affects_all, self_only
+
+
+def _opponent_forbids_our_spells(state: dict, local_seat: Any) -> bool:
+    """True when an active opponent permanent unconditionally forbids us casting spells."""
+    active = (state.get("turn") or {}).get("active_player")
+    for card in state.get("battlefield") or []:
+        if not isinstance(card, dict) or card.get("is_phased_out"):
+            continue
+        controller = source_controller(card)
+        if controller is None or controller == local_seat or controller != active:
+            continue
+        text = re.sub(r"<[^>]*>", "", str(card.get("oracle_text") or "")).lower().replace("’", "'")
+        if _OWN_TRICK_SILENCE_RE.search(text):
+            return True
+    return False
+
+
+def own_combat_tricks(
+    state: dict | None,
+    *,
+    attacking_ids: Iterable[int] | None = None,
+    local_seat: int | None = None,
+) -> tuple[OwnCombatTrick, ...]:
+    """Affordable instant-speed combat tricks in our hand and pump/protection abilities on board.
+
+    Returns an empty tuple when ``state`` is missing or has no open mana/tricks.
+    Excludes non-vigilant attackers in ``attacking_ids`` from mana sources and ``{T}`` abilities.
+    """
+    if not isinstance(state, dict):
+        return ()
+    players = [p for p in state.get("players") or [] if isinstance(p, dict)]
+    local = local_seat
+    if local is None:
+        local = state.get("local_seat_id") or next(
+            (p.get("seat_id") for p in players if p.get("is_local")), None
+        )
+    if local is None:
+        return ()
+    battlefield = [c for c in state.get("battlefield") or [] if isinstance(c, dict)]
+    tapped_by_attack = set(attacking_ids or ())
+    vigilant_ids = {
+        int(c.get("instance_id") or 0)
+        for c in battlefield
+        if source_controller(c) == local and _has(c, "vigilance")
+    }
+    unavailable_tap_ids = tapped_by_attack - vigilant_ids
+
+    try:
+        from arenamcp.opponent_tricks import _mana_sources
+
+        all_sources = [
+            s
+            for s in _mana_sources(state, local)
+            if getattr(s, "instance_id", None) not in unavailable_tap_ids
+        ]
+    except Exception as error:
+        logger.debug("own_combat_tricks: mana sources unavailable (%s)", error)
+        return ()
+    spell_sources = [s for s in all_sources if not getattr(s, "restricted", False)]
+
+    tricks: list[OwnCombatTrick] = []
+    seen_keys: set[tuple] = set()
+
+    # 1) Hand instant-speed combat tricks (Instants and Flash Auras)
+    if not _opponent_forbids_our_spells(state, local):
+        zones = state.get("zones") if isinstance(state.get("zones"), dict) else {}
+        hand = state.get("hand") if isinstance(state.get("hand"), list) else zones.get("my_hand") or []
+        for card in hand:
+            if not isinstance(card, dict):
+                continue
+            types = f"{card.get('type_line') or ''} {' '.join(str(t) for t in card.get('card_types') or ())}".lower()
+            if "land" in types:
+                continue
+            is_instant = "instant" in types
+            is_flash_aura = "aura" in types and (_has(card, "flash") or "flash" in _text(card))
+            if not (is_instant or is_flash_aura):
+                continue
+            raw_cost = str(card.get("mana_cost") or "").split("//")[0].strip()
+            if not raw_cost:
+                continue
+            if not _mana_cost_affordable(raw_cost, spell_sources):
+                continue
+            name = str(card.get("name") or "Combat Trick")
+            oracle = str(card.get("oracle_text") or "")
+            parsed = _parse_trick_effect(oracle, card_name=name, allow_self=False)
+            if parsed is None:
+                continue
+            p_bonus, t_bonus, kws, affects_all, _ = parsed
+            trick = OwnCombatTrick(
+                name=name,
+                source_kind="hand",
+                power_bonus=p_bonus,
+                toughness_bonus=t_bonus,
+                keywords=kws,
+                affects_all=affects_all,
+                self_only=False,
+                source_instance_id=card.get("instance_id"),
+                mana_cost=_normalize_mana_cost(raw_cost),
+            )
+            dedup_key = (
+                trick.name,
+                trick.source_kind,
+                trick.power_bonus,
+                trick.toughness_bonus,
+                trick.keywords,
+            )
+            if dedup_key not in seen_keys:
+                seen_keys.add(dedup_key)
+                tricks.append(trick)
+
+    # 2) On-board instant-speed pump / protection activated abilities
+    for card in battlefield:
+        if source_controller(card) != local or card.get("is_phased_out"):
+            continue
+        oracle = str(card.get("oracle_text") or "")
+        if not oracle or ":" not in oracle:
+            continue
+        iid = card.get("instance_id")
+        name = str(card.get("name") or "Activated Pump")
+        tapped = bool(card.get("is_tapped"))
+        clean_oracle = _without_reminders(oracle.lower()).replace("’", "'")
+        for line in clean_oracle.splitlines():
+            match = _OWN_TRICK_ABILITY_RE.match(line.strip())
+            if not match:
+                continue
+            cost, effect = match.group("cost").strip(" ,"), match.group("effect").strip()
+            if _OWN_TRICK_LOYALTY_RE.match(cost) or _OWN_TRICK_HAND_GY_RE.search(cost):
+                continue
+            if _OWN_TRICK_SELF_SAC_RE.search(cost) or effect.startswith("add "):
+                continue
+            uses_tap = bool(_OWN_TRICK_TAP_RE.search(cost))
+            if uses_tap and (tapped or iid in unavailable_tap_ids):
+                continue
+            # Skip non-mana additional costs we can't verify (discard, exile, sacrifice)
+            cost_no_mana = _OWN_TRICK_MANA_PIP_RE.sub("", cost).strip(" ,")
+            if cost_no_mana and not re.fullmatch(r"(?:pay \d+ life)?", cost_no_mana):
+                continue
+            if not _mana_cost_affordable(cost, all_sources):
+                continue
+            parsed = _parse_trick_effect(effect, card_name=name, allow_self=True)
+            if parsed is None:
+                continue
+            p_bonus, t_bonus, kws, affects_all, self_only = parsed
+            repeatable = (
+                not uses_tap
+                and "only once each turn" not in effect
+                and (p_bonus > 0 or t_bonus > 0)
+                and bool(_OWN_TRICK_MANA_PIP_RE.search(cost))
+            )
+            max_act = _repeatable_activations(cost, all_sources) if repeatable else 1
+            trick = OwnCombatTrick(
+                name=name,
+                source_kind="board",
+                power_bonus=p_bonus,
+                toughness_bonus=t_bonus,
+                keywords=kws,
+                affects_all=affects_all,
+                self_only=self_only,
+                source_instance_id=iid,
+                mana_cost=_normalize_mana_cost(cost),
+                uses_tap=uses_tap,
+                max_activations=max_act,
+            )
+            dedup_key = (
+                trick.name,
+                trick.source_kind,
+                trick.source_instance_id,
+                trick.power_bonus,
+                trick.toughness_bonus,
+                trick.keywords,
+                trick.max_activations,
+            )
+            if dedup_key not in seen_keys:
+                seen_keys.add(dedup_key)
+                tricks.append(trick)
+
+    return tuple(tricks)
+
+
+def apply_own_trick(creature: dict, trick: OwnCombatTrick) -> dict:
+    """Return a copy of ``creature`` with ``trick`` applied."""
+    power, toughness = _pt(creature)
+    existing = list(creature.get("keywords") or ())
+    existing_norm = {_normalize_keyword_token(k) for k in existing}
+    added = [kw for kw in trick.keywords if kw not in existing_norm]
+    updated = {
+        **creature,
+        "power": max(0, power + trick.total_power_bonus),
+        "toughness": toughness + trick.total_toughness_bonus,
+    }
+    if added:
+        updated["keywords"] = [*existing, *added]
+    return updated
+
+
+def _trick_applies_to_creature(
+    trick: OwnCombatTrick, creature: dict, *, attacking_ids: set[int] | None = None
+) -> bool:
+    if trick.uses_tap and attacking_ids and trick.source_instance_id in attacking_ids:
+        return False
+    if trick.self_only:
+        return (
+            trick.source_instance_id is not None and creature.get("instance_id") == trick.source_instance_id
+        )
+    return True
+
+
 def _can_block_this_attacker(attacker: dict, blocker: dict, allowed_ids: set[int] | None) -> bool:
     if allowed_ids is not None and int(attacker.get("instance_id") or 0) not in allowed_ids:
         return False
@@ -1055,14 +1550,15 @@ def optimal_blocks(
     max_options: int = 50_000,
     recovery_credit: Callable[[frozenset[int]], float] | None = None,
     trick_exposure: TrickExposure | None = None,
+    own_tricks: Iterable[OwnCombatTrick] | None = None,
     deadline_s: float | None = None,
     caller: str = "",
 ) -> BlockPlan | None:
     """Best block assignment (memoized; see `_search_blocks`)."""
-    if recovery_credit is not None:
-        # Recovery reads the whole live board, tax and surviving mana. Never
-        # reuse the body-only cache for a stateful forecast.
-        return _search_blocks(
+    tricks = tuple(own_tricks) if own_tricks else ()
+
+    def _compute() -> BlockPlan | None:
+        base = _search_blocks(
             attackers,
             blockers,
             your_life,
@@ -1075,6 +1571,28 @@ def optimal_blocks(
             deadline_s=deadline_s,
             caller=caller,
         )
+        if base is None or not tricks or not blockers:
+            return base
+        return _improve_blocks_with_tricks(
+            base,
+            attackers,
+            blockers,
+            your_life,
+            tricks,
+            defender=defender,
+            defending_player=defending_player,
+            blocker_allowed_attackers=blocker_allowed_attackers,
+            max_options=max_options,
+            recovery_credit=recovery_credit,
+            trick_exposure=trick_exposure,
+            deadline_s=deadline_s,
+            caller=caller,
+        )
+
+    if recovery_credit is not None:
+        # Recovery reads the whole live board, tax and surviving mana. Never
+        # reuse the body-only cache for a stateful forecast.
+        return _compute()
     allowed = (
         None
         if blocker_allowed_attackers is None
@@ -1090,24 +1608,81 @@ def optimal_blocks(
         allowed,
         max_options,
         trick_exposure,
+        tricks or None,
         # A search cut by a short deadline must not answer a caller that allows a longer one.
         deadline_s,
     )
-    return _memoized(
-        key,
-        lambda: _search_blocks(
-            attackers,
-            blockers,
-            your_life,
-            defender=defender,
-            defending_player=defending_player,
-            blocker_allowed_attackers=blocker_allowed_attackers,
-            max_options=max_options,
-            trick_exposure=trick_exposure,
-            deadline_s=deadline_s,
-            caller=caller,
-        ),
-    )
+    return _memoized(key, _compute)
+
+
+def _improve_blocks_with_tricks(
+    base: BlockPlan,
+    attackers: list[dict],
+    blockers: list[dict],
+    your_life: int,
+    tricks: tuple[OwnCombatTrick, ...],
+    *,
+    defender: LossState,
+    defending_player: bool,
+    blocker_allowed_attackers: dict[int, set[int]] | None,
+    max_options: int,
+    recovery_credit: Callable[[frozenset[int]], float] | None,
+    trick_exposure: TrickExposure | None,
+    deadline_s: float | None,
+    caller: str,
+) -> BlockPlan:
+    """Try backing our blockers with an affordable own combat trick; keep only clear upgrades."""
+    best = base
+    best_eff_score = base.score
+    for trick in tricks[:3]:
+        candidate_boards: list[list[dict]] = []
+        if trick.affects_all:
+            candidate_boards.append([apply_own_trick(b, trick) for b in blockers])
+        elif trick.self_only:
+            for idx, blk in enumerate(blockers):
+                if _trick_applies_to_creature(trick, blk):
+                    updated = list(blockers)
+                    updated[idx] = apply_own_trick(blk, trick)
+                    candidate_boards.append(updated)
+                    break
+        else:
+            # Try pumping up to 4 most impactful blockers (highest power+toughness first).
+            ranked = sorted(range(len(blockers)), key=lambda i: sum(_pt(blockers[i])), reverse=True)[:4]
+            for idx in ranked:
+                if _trick_applies_to_creature(trick, blockers[idx]):
+                    updated = list(blockers)
+                    updated[idx] = apply_own_trick(blockers[idx], trick)
+                    candidate_boards.append(updated)
+        for cand_blockers in candidate_boards:
+            cand = _search_blocks(
+                attackers,
+                cand_blockers,
+                your_life,
+                defender=defender,
+                defending_player=defending_player,
+                blocker_allowed_attackers=blocker_allowed_attackers,
+                max_options=max_options,
+                recovery_credit=recovery_credit,
+                trick_exposure=trick_exposure,
+                deadline_s=deadline_s,
+                caller=caller,
+            )
+            if cand is None or not cand.assignments:
+                continue
+            saves_life = base.score <= -1_000.0 and cand.score > -1_000.0
+            card_cost = (
+                0.0
+                if saves_life
+                else (_OWN_TRICK_HAND_CARD_COST if trick.source_kind == "hand" else _OWN_TRICK_BOARD_TIEBREAK)
+            )
+            eff_score = cand.score - card_cost
+            if eff_score > best_eff_score + 0.25:
+                cand.score = eff_score
+                cand.own_trick_used = trick.name
+                cand.explanation = f"{cand.explanation} [with {trick.name}]"
+                best = cand
+                best_eff_score = eff_score
+    return best
 
 
 _ASSIGNMENT_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
@@ -2068,6 +2643,9 @@ class AttackPlan:
     opponent_life_gained: int = 0  # lifelink blockers, not death triggers
     opponent_loses: bool = False
     lose_to_crackback: bool = False
+    # Name of our own affordable combat trick backing this attack, if any.
+    trick_used: str = ""
+    trick_lethal: bool = False
 
 
 # Attack searches with more candidates than this are "big" for the callers that only show the
@@ -2100,10 +2678,42 @@ def optimal_attacks(
     creature_died_this_turn: bool | None = None,
     caller: str = "",
     attack_budget=None,
+    own_tricks: Iterable[OwnCombatTrick] | None = None,
+    state: dict | None = None,
 ) -> AttackPlan | None:
     """Best attack (memoized; see `_search_attacks`). ``caller`` names the asker in the deadline
     log; a deadline under a second is the caller's own cap (``display_deadline``) and logs at
     DEBUG."""
+    resolved_tricks = (
+        tuple(own_tricks)
+        if own_tricks is not None
+        else (own_combat_tricks(state) if state is not None else ())
+    )
+    extra: dict[str, Any] = {}
+    if our_walker_loyalties:
+        extra["our_walker_loyalties"] = tuple(our_walker_loyalties)
+    if creature_died_this_turn is not None:
+        extra["creature_died_this_turn"] = creature_died_this_turn
+    if caller:
+        extra["caller"] = caller
+    if attack_budget is not None:
+        extra["attack_budget"] = attack_budget
+    if resolved_tricks and (state is None or own_tricks is not None):
+        extra["own_tricks"] = resolved_tricks
+    if state is not None:
+        extra["state"] = state
+        # Stateful evaluations depend on live engines/mana; bypass the body-only cache.
+        return _search_attacks(
+            candidate_attackers,
+            opponent_blockers,
+            opponent_life,
+            your_life,
+            opponent_attackers_next_turn,
+            your_remaining_blockers,
+            budget,
+            deadline_s,
+            **extra,
+        )
     key = (
         "attacks",
         attack_budget.key if attack_budget is not None else None,
@@ -2118,16 +2728,8 @@ def optimal_attacks(
         deadline_s,
         tuple(our_walker_loyalties),
         creature_died_this_turn,
+        resolved_tricks or None,
     )
-    extra: dict[str, Any] = {}
-    if our_walker_loyalties:
-        extra["our_walker_loyalties"] = tuple(our_walker_loyalties)
-    if creature_died_this_turn is not None:
-        extra["creature_died_this_turn"] = creature_died_this_turn
-    if caller:
-        extra["caller"] = caller
-    if attack_budget is not None:
-        extra["attack_budget"] = attack_budget
     return _memoized(
         key,
         lambda: _search_attacks(
@@ -2158,6 +2760,8 @@ def _search_attacks(
     creature_died_this_turn: bool | None = None,
     caller: str = "",
     attack_budget=None,
+    own_tricks: Iterable[OwnCombatTrick] | None = None,
+    state: dict | None = None,
 ) -> AttackPlan | None:
     """Pick the attacker subset that maximizes damage while surviving crackback.
 
@@ -2189,11 +2793,20 @@ def _search_attacks(
     # than scored with a cruder model than its rivals.
     remaining = budget
     started = time.monotonic()
+    tricks = (
+        tuple(own_tricks)
+        if own_tricks is not None
+        else (own_combat_tricks(state) if state is not None else ())
+    )
     extra: dict[str, Any] = {}
     if our_walker_loyalties:
         extra["our_walker_loyalties"] = our_walker_loyalties
     if creature_died_this_turn is not None:
         extra["creature_died_this_turn"] = creature_died_this_turn
+    if state is not None:
+        extra["state"] = state
+    if tricks:
+        extra["own_tricks"] = tricks
 
     seeds: list[tuple[int, ...]] = []
     if n >= SEED_ATTACKERS:
@@ -2248,6 +2861,16 @@ def _search_attacks(
         if cost > remaining:
             continue
         remaining -= cost
+        subset_extra = extra
+        if state is not None and own_tricks is None and tricks and attacking:
+            non_vig_ids = tuple(
+                int(a["instance_id"])
+                for a in attacking
+                if a.get("instance_id") is not None and not _has(a, "vigilance")
+            )
+            if non_vig_ids:
+                subset_tricks = own_combat_tricks(state, attacking_ids=non_vig_ids)
+                subset_extra = {**extra, "own_tricks": subset_tricks}
         plan = evaluate_attack(
             attacking,
             our_defenders,
@@ -2255,7 +2878,7 @@ def _search_attacks(
             opponent_life,
             your_life,
             opponent_attackers_next_turn,
-            **extra,
+            **subset_extra,
         )
         # Ties go to the lowest bitmask (no attack first), whatever order
         # the subsets were searched in. When every attack dies to their crackback anyway
@@ -2271,7 +2894,7 @@ def _search_attacks(
             hold_plan = plan
         if mask == everyone:
             all_in_plan = plan
-        if _every_attack_doomed(
+        if not tricks and _every_attack_doomed(
             hold_plan,
             all_in_plan,
             candidate_attackers,
@@ -2532,39 +3155,33 @@ def _attack_order(candidates: list[dict], seeds: list[tuple[int, ...]]) -> Itera
     )
 
 
-def evaluate_attack(
+def _choice_from_assignments(
+    attacking: list[dict], opponent_blockers: list[dict], assignments: dict[int, int]
+) -> tuple[int | None, ...]:
+    """Convert blocker_id -> attacker_id dict back into a choice tuple for ``_rebuild_block_plan``."""
+    atk_index = {int(a.get("instance_id") or 0): i for i, a in enumerate(attacking)}
+    choice: list[int | None] = []
+    for blk in opponent_blockers:
+        bid = int(blk.get("instance_id") or 0)
+        aid = assignments.get(bid)
+        choice.append(atk_index.get(aid) if aid is not None else None)
+    return tuple(choice)
+
+
+def _build_attack_plan(
     attacking: list[dict],
     our_defenders: list[dict],
     opponent_blockers: list[dict],
     opponent_life: int,
     your_life: int,
     opponent_attackers_next_turn: list[dict],
+    opp_block: BlockPlan | None,
     *,
     our_walker_loyalties: tuple[int, ...] = (),
     creature_died_this_turn: bool | None = None,
     state: dict | None = None,
 ) -> AttackPlan:
-    """Score one attack: `our_defenders` are the creatures left home to block.
-
-    ``state`` (the snapshot): their next turn's engines count in the crackback
-    (``next_turn_engines``: their creatures grow first, their drains add to it).
-
-    ``our_walker_loyalties``: our planeswalkers' loyalty. Their crackback may
-    finish one instead of hitting us (``walker_crackback_cost``).
-
-    The crackback is their next attack as we would really meet it: defenders
-    that leave at our end step (``leaves_at_our_end_step``) and attackers of
-    ours that die in this combat do not block; their creatures that die in it,
-    or cannot attack next turn (``can_attack_next_turn``: a tapped "doesn't
-    untap" creature unless a morbid untap applies; ``creature_died_this_turn``
-    None means unknown), do not attack; and we do not chump where the chump
-    guard would refuse to (``combat_strategy.guarded_block_plan``).
-    """
-    # Opponent blocks optimally — from THEIR perspective, lower
-    # "damage_through" is good; we invert by using their life.
-    opp_block = _search_blocks(
-        attacking, opponent_blockers, opponent_life, symmetric=True, defender=loss_state(state, opponent=True)
-    )
+    """Build and score an AttackPlan given a resolved ``opp_block``."""
     opponent_death_loss = 0
     if opp_block is None:
         unblocked = [_resolve_attacker(a, []) for a in attacking]
@@ -2589,6 +3206,7 @@ def evaluate_attack(
     # opponent will attack with next turn.
     killed = opp_block.blockers_lost_ids if opp_block is not None else frozenset()
     lost = opp_block.attackers_killed_ids if opp_block is not None else frozenset()
+    attacking_iids = {a.get("instance_id") for a in attacking if a.get("instance_id")}
     counter_deltas = {}
     if opp_block and any(infect_source(c) for c in (*attacking, *opponent_blockers)):
         from arenamcp.combat_infect import add_deltas
@@ -2612,7 +3230,11 @@ def evaluate_attack(
         future_protection(card)
         for card in our_defenders
         if not leaves_at_our_end_step(card)
-        and not (card.get("instance_id") and card in attacking and card.get("instance_id") in lost)
+        and not (
+            card.get("instance_id")
+            and (card in attacking or card.get("instance_id") in attacking_iids)
+            and card.get("instance_id") in lost
+        )
     ]
     if counter_deltas:
         from arenamcp.combat_infect import apply_deltas
@@ -2674,6 +3296,221 @@ def evaluate_attack(
             f"; death triggers: them {-opp_block.death_drain:+d}, us {opp_block.attacker_death_life:+d} life"
         )
     return plan
+
+
+def evaluate_attack(
+    attacking: list[dict],
+    our_defenders: list[dict],
+    opponent_blockers: list[dict],
+    opponent_life: int,
+    your_life: int,
+    opponent_attackers_next_turn: list[dict],
+    *,
+    our_walker_loyalties: tuple[int, ...] = (),
+    creature_died_this_turn: bool | None = None,
+    state: dict | None = None,
+    own_tricks: Iterable[OwnCombatTrick] | None = None,
+) -> AttackPlan:
+    """Score one attack: `our_defenders` are the creatures left home to block.
+
+    ``state`` (the snapshot): their next turn's engines count in the crackback
+    (``next_turn_engines``: their creatures grow first, their drains add to it).
+
+    ``our_walker_loyalties``: our planeswalkers' loyalty. Their crackback may
+    finish one instead of hitting us (``walker_crackback_cost``).
+
+    ``own_tricks``: our own affordable instant-speed pump/protection tricks in
+    hand or on board (auto-extracted from ``state`` when ``own_tricks`` is None
+    and ``state`` is provided). Evaluates minimax / post-blocks outcomes and
+    lethal reach without breaking callers that pass no hand/mana info.
+
+    The crackback is their next attack as we would really meet it: defenders
+    that leave at our end step (``leaves_at_our_end_step``) and attackers of
+    ours that die in this combat do not block; their creatures that die in it,
+    or cannot attack next turn (``can_attack_next_turn``: a tapped "doesn't
+    untap" creature unless a morbid untap applies; ``creature_died_this_turn``
+    None means unknown), do not attack; and we do not chump where the chump
+    guard would refuse to (``combat_strategy.guarded_block_plan``).
+    """
+    eff_attacking = [_with_turn_indestructible(a) for a in attacking]
+    opp_defender = loss_state(state, opponent=True)
+    # Opponent blocks optimally — from THEIR perspective, lower
+    # "damage_through" is good; we invert by using their life.
+    opp_block = _search_blocks(
+        eff_attacking, opponent_blockers, opponent_life, symmetric=True, defender=opp_defender
+    )
+    base_plan = _build_attack_plan(
+        eff_attacking,
+        our_defenders,
+        opponent_blockers,
+        opponent_life,
+        your_life,
+        opponent_attackers_next_turn,
+        opp_block,
+        our_walker_loyalties=our_walker_loyalties,
+        creature_died_this_turn=creature_died_this_turn,
+        state=state,
+    )
+    if not eff_attacking or base_plan.score >= 10_000.0:
+        return base_plan
+
+    non_vigilant_ids = {int(a.get("instance_id") or 0) for a in eff_attacking if not _has(a, "vigilance")}
+    if own_tricks is not None:
+        tricks = tuple(own_tricks)
+    elif state is not None:
+        tricks = own_combat_tricks(state, attacking_ids=non_vigilant_ids)
+    else:
+        tricks = ()
+    if not tricks:
+        return base_plan
+
+    best = base_plan
+    for trick in tricks[:3]:
+        candidates: list[tuple[list[dict], set[int]]] = []
+        if trick.affects_all:
+            if not (trick.uses_tap and trick.source_instance_id in non_vigilant_ids):
+                candidates.append(
+                    (
+                        [apply_own_trick(a, trick) for a in eff_attacking],
+                        {int(a.get("instance_id") or 0) for a in eff_attacking},
+                    )
+                )
+        elif trick.self_only:
+            for idx, atk in enumerate(eff_attacking):
+                if _trick_applies_to_creature(trick, atk, attacking_ids=non_vigilant_ids):
+                    pumped = list(eff_attacking)
+                    pumped[idx] = apply_own_trick(atk, trick)
+                    candidates.append((pumped, {int(atk.get("instance_id") or 0)}))
+                    break
+        else:
+            # Try pumping up to 4 highest-impact attackers (blocked/trample/evasive/power).
+            blocked_ids = set((opp_block.assignments or {}).values()) if opp_block else set()
+            ranked = sorted(
+                range(len(eff_attacking)),
+                key=lambda i: (
+                    int(eff_attacking[i].get("instance_id") or 0) in blocked_ids,
+                    _has(eff_attacking[i], "trample") or _has(eff_attacking[i], "double strike"),
+                    _pt(eff_attacking[i])[0],
+                ),
+                reverse=True,
+            )[:4]
+            for idx in ranked:
+                atk = eff_attacking[idx]
+                if _trick_applies_to_creature(trick, atk, attacking_ids=non_vigilant_ids):
+                    pumped = list(eff_attacking)
+                    pumped[idx] = apply_own_trick(atk, trick)
+                    candidates.append((pumped, {int(atk.get("instance_id") or 0)}))
+
+        card_cost = _OWN_TRICK_HAND_CARD_COST if trick.source_kind == "hand" else _OWN_TRICK_BOARD_TIEBREAK
+        for pumped_attacking, target_ids in candidates:
+            # Minimax branch: opponent sees/anticipates the pumped attacker(s) and blocks optimally.
+            minimax_block = _search_blocks(
+                pumped_attacking, opponent_blockers, opponent_life, symmetric=True, defender=opp_defender
+            )
+            minimax_plan = _build_attack_plan(
+                pumped_attacking,
+                our_defenders,
+                opponent_blockers,
+                opponent_life,
+                your_life,
+                opponent_attackers_next_turn,
+                minimax_block,
+                our_walker_loyalties=our_walker_loyalties,
+                creature_died_this_turn=creature_died_this_turn,
+                state=state,
+            )
+            if minimax_plan.score >= 10_000.0:
+                minimax_plan.trick_used = trick.name
+                minimax_plan.trick_lethal = True
+                minimax_plan.explanation += f" [with {trick.name} -> LETHAL]"
+                return minimax_plan
+
+            if trick.source_kind == "board":
+                cand = minimax_plan
+                cand.score -= card_cost
+            else:
+                # Hand trick: compare opponent's two responses (block unpumped board -> walk into trick,
+                # vs dodge trick by not blocking our target -> we keep our card and deal unpumped damage).
+                minimax_blocked_targets = bool(
+                    minimax_block and any(aid in target_ids for aid in minimax_block.assignments.values())
+                )
+                if minimax_blocked_targets:
+                    dodge_plan = minimax_plan
+                    dodge_plan.score -= card_cost
+                else:
+                    # Opponent declined to block the threatened target: evaluate keeping our trick in hand.
+                    dodge_choice = (
+                        _choice_from_assignments(eff_attacking, opponent_blockers, minimax_block.assignments)
+                        if minimax_block
+                        else tuple(None for _ in opponent_blockers)
+                    )
+                    dodge_opp_block = (
+                        _rebuild_block_plan(
+                            eff_attacking,
+                            opponent_blockers,
+                            dodge_choice,
+                            opponent_life,
+                            defender=opp_defender,
+                        )
+                        if opponent_blockers
+                        else None
+                    )
+                    keep_card_plan = _build_attack_plan(
+                        eff_attacking,
+                        our_defenders,
+                        opponent_blockers,
+                        opponent_life,
+                        your_life,
+                        opponent_attackers_next_turn,
+                        dodge_opp_block,
+                        our_walker_loyalties=our_walker_loyalties,
+                        creature_died_this_turn=creature_died_this_turn,
+                        state=state,
+                    )
+                    spend_card_plan = minimax_plan
+                    spend_card_plan.score -= card_cost
+                    dodge_plan = (
+                        spend_card_plan if spend_card_plan.score > keep_card_plan.score else keep_card_plan
+                    )
+
+                if opp_block is not None and any(aid in target_ids for aid in opp_block.assignments.values()):
+                    post_choice = _choice_from_assignments(
+                        pumped_attacking, opponent_blockers, opp_block.assignments
+                    )
+                    post_opp_block = _rebuild_block_plan(
+                        pumped_attacking,
+                        opponent_blockers,
+                        post_choice,
+                        opponent_life,
+                        defender=opp_defender,
+                    )
+                    post_plan = _build_attack_plan(
+                        pumped_attacking,
+                        our_defenders,
+                        opponent_blockers,
+                        opponent_life,
+                        your_life,
+                        opponent_attackers_next_turn,
+                        post_opp_block,
+                        our_walker_loyalties=our_walker_loyalties,
+                        creature_died_this_turn=creature_died_this_turn,
+                        state=state,
+                    )
+                    if post_plan.score < 10_000.0:
+                        post_plan.score -= card_cost
+                    cand = dodge_plan if dodge_plan.score <= post_plan.score else post_plan
+                    cand.worst_case_crackback = max(
+                        dodge_plan.worst_case_crackback, post_plan.worst_case_crackback
+                    )
+                else:
+                    cand = dodge_plan
+
+            if cand.score > best.score + 0.25:
+                cand.trick_used = trick.name
+                cand.explanation += f" [backed by {trick.name}]"
+                best = cand
+
+    return best
 
 
 def _attack_subsets(n: int) -> Iterable[tuple[int, ...]]:
