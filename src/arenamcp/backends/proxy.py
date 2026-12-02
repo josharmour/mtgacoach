@@ -5,6 +5,7 @@ through the OpenAI chat completions interface.
 """
 
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from typing import Any
 
 from arenamcp import llm_trace
 from arenamcp.backend_health import BACKEND_ERROR_PREFIX, BackendHealth
@@ -24,7 +26,7 @@ from arenamcp.backends.health import (
     circuit_enabled,
     get_circuit,
 )
-from arenamcp.client_metadata import get_client_headers
+from arenamcp.client_metadata import get_client_headers, get_client_metadata
 from arenamcp.model_call_settings import (
     decision_thinking_budget,
     effort_for_backend,
@@ -1009,6 +1011,209 @@ class CompletionUsage:
 _VALID_CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
 _CANCEL_SOURCES = frozenset({"request_changed", "hedge_loser", "timeout"})
 
+# ── End-to-end trace correlation context & LiteLLM metadata ───────────
+#
+# Non-PII technical join keys propagated via ContextVar (per-decision scope)
+# and an optional process-wide active-match context (for background workers).
+# Sent in LiteLLM ``extra_body["metadata"]`` so Langfuse traces and
+# LiteLLM_SpendLogs join 1:1 to a MatchPacket decision without wall-clock
+# heuristics. Never carries emails, license keys, player names, or account IDs.
+ALLOWED_TRACE_METADATA_KEYS = frozenset(
+    {
+        "match_id",
+        "decision_seq",
+        "call_class",
+        "install_id",
+        "app_version",
+        "policy_version",
+        "deck_hash",
+        "correlation_id",
+        "trace_id",
+    }
+)
+_SAFE_TRACE_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,96}$")
+_TRACE_SECRET_PREFIX_RE = re.compile(r"(?i)^(sk-|mc_|gh[pousr]_|bearer|eyj)")
+
+_TRACE_CONTEXT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "arenamcp_trace_context", default=None
+)
+_ACTIVE_MATCH_LOCK = threading.Lock()
+_ACTIVE_MATCH_CONTEXT: dict[str, Any] = {}
+
+_METADATA_ENV = "ARENAMCP_LLM_METADATA"
+_metadata_lock = threading.Lock()
+_metadata_rejected_endpoints: dict[tuple[str, str], str] = {}
+
+
+def _sanitize_trace_value(key: str, value: Any) -> str | int | None:
+    """Validate one trace metadata field against strict non-PII technical bounds."""
+    if key not in ALLOWED_TRACE_METADATA_KEYS or value is None:
+        return None
+    if key == "decision_seq":
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or not _SAFE_TRACE_VALUE_RE.fullmatch(cleaned):
+        return None
+    if _TRACE_SECRET_PREFIX_RE.match(cleaned):
+        return None
+    lower = cleaned.lower()
+    if lower.startswith(("/users/", "/home/")):
+        return None
+    return cleaned
+
+
+def sanitize_trace_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a copy containing only allowlisted, sanitized non-PII trace keys."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or key not in ALLOWED_TRACE_METADATA_KEYS:
+            continue
+        cleaned = _sanitize_trace_value(key, value)
+        if cleaned is not None:
+            out[key] = cleaned
+    return out
+
+
+def set_active_match_context(
+    match_id: str | None = None,
+    *,
+    decision_seq: int | None = None,
+    policy_version: str | None = None,
+    deck_hash: str | None = None,
+    call_class: str | None = None,
+    correlation_id: str | None = None,
+    trace_id: str | None = None,
+    **_ignored: Any,
+) -> dict[str, Any]:
+    """Set (or clear when all args are None) the process-wide active match trace context."""
+    raw = {
+        "match_id": match_id,
+        "decision_seq": decision_seq,
+        "policy_version": policy_version,
+        "deck_hash": deck_hash,
+        "call_class": call_class,
+        "correlation_id": correlation_id,
+        "trace_id": trace_id,
+    }
+    cleaned = sanitize_trace_metadata(raw)
+    with _ACTIVE_MATCH_LOCK:
+        _ACTIVE_MATCH_CONTEXT.clear()
+        _ACTIVE_MATCH_CONTEXT.update(cleaned)
+        return dict(_ACTIVE_MATCH_CONTEXT)
+
+
+def clear_active_match_context() -> None:
+    """Clear the process-wide active match trace context."""
+    with _ACTIVE_MATCH_LOCK:
+        _ACTIVE_MATCH_CONTEXT.clear()
+
+
+@contextlib.contextmanager
+def trace_context(
+    match_id: str | None = None,
+    *,
+    decision_seq: int | None = None,
+    call_class: str | None = None,
+    policy_version: str | None = None,
+    deck_hash: str | None = None,
+    correlation_id: str | None = None,
+    trace_id: str | None = None,
+    **_ignored: Any,
+):
+    """Scope non-PII trace correlation metadata to the current execution context."""
+    current = dict(_TRACE_CONTEXT.get() or {})
+    updates = sanitize_trace_metadata(
+        {
+            "match_id": match_id,
+            "decision_seq": decision_seq,
+            "call_class": call_class,
+            "policy_version": policy_version,
+            "deck_hash": deck_hash,
+            "correlation_id": correlation_id,
+            "trace_id": trace_id,
+        }
+    )
+    merged = {**current, **updates}
+    token = _TRACE_CONTEXT.set(merged)
+    try:
+        yield dict(merged)
+    finally:
+        _TRACE_CONTEXT.reset(token)
+
+
+def get_trace_context() -> dict[str, Any]:
+    """Return the effective sanitized trace context (active match + scoped ContextVar)."""
+    with _ACTIVE_MATCH_LOCK:
+        base = dict(_ACTIVE_MATCH_CONTEXT)
+    scoped = _TRACE_CONTEXT.get()
+    if scoped:
+        base.update(scoped)
+    return sanitize_trace_metadata(base)
+
+
+def _resolve_trace_id(
+    explicit_trace_id: str | None,
+    match_id: str | None,
+    decision_seq: int | None,
+    call_id: str,
+) -> str:
+    """Deterministic trace identifier for metrics and Langfuse correlation."""
+    cleaned = _sanitize_trace_value("trace_id", explicit_trace_id)
+    if isinstance(cleaned, str):
+        return cleaned
+    if match_id and decision_seq is not None:
+        candidate = f"{match_id[:72]}:d{decision_seq}"
+        valid = _sanitize_trace_value("trace_id", candidate)
+        if isinstance(valid, str):
+            return valid
+    return call_id
+
+
+def metadata_enabled(base_url: str | None = None, model: str | None = None) -> bool:
+    """True unless disabled by env or rejected by ``(base_url, model)`` this session."""
+    if os.environ.get(_METADATA_ENV, "").strip().lower() in _FALSE_VALUES:
+        return False
+    if base_url is None and model is None:
+        return not _metadata_rejected_endpoints
+    return _thinking_budget_endpoint_key(base_url, model) not in _metadata_rejected_endpoints
+
+
+def reset_metadata_state() -> None:
+    """Forget session-level metadata rejections (tests, engine reload)."""
+    with _metadata_lock:
+        _metadata_rejected_endpoints.clear()
+
+
+def _disable_metadata(error: Exception, *, base_url: str | None = None, model: str | None = None) -> None:
+    key = _thinking_budget_endpoint_key(base_url, model)
+    with _metadata_lock:
+        first = key not in _metadata_rejected_endpoints
+        _metadata_rejected_endpoints[key] = str(error)[:300] or type(error).__name__
+    if first:
+        logger.warning(
+            "[PROXY] Server rejected 'metadata' for %s (%s); request metadata disabled for this session",
+            key[1] or "default",
+            str(error)[:200],
+        )
+
+
+def _rejects_metadata(error: Exception) -> bool:
+    if getattr(error, "status_code", None) not in (400, 422):
+        return False
+    return "metadata" in f"{error} {getattr(error, 'body', '')}".lower()
+
+
+def _sent_metadata(params: dict | None) -> dict | None:
+    extra = (params or {}).get("extra_body") or {}
+    value = extra.get("metadata")
+    return value if isinstance(value, dict) and value else None
+
 
 def _valid_correlation_id(value) -> str | None:
     """Accept only bounded ASCII correlation identifiers; never log free text."""
@@ -1029,6 +1234,9 @@ class _CallContext:
     priority: int | None = None
     call_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     correlation_id: str | None = None
+    trace_id: str | None = None
+    match_id: str | None = None
+    decision_seq: int | None = None
     cancel_reason: str | None = None
     cancel_source: str | None = None
     first_token_at: float | None = None
@@ -1295,8 +1503,10 @@ class ProxyBackend:
         base_url: str | None = None,
         api_key: str | None = None,
         supports_priority: bool | None = None,
+        supports_metadata: bool | None = None,
     ):
         self._priority_capability = supports_priority
+        self._metadata_capability = supports_metadata
         self.model = model
         self.enable_thinking = enable_thinking
         self._base_url = base_url
@@ -1541,7 +1751,9 @@ class ProxyBackend:
         # Full deck analysis is off the tactical path and can need longer than
         # a live action window. Opt in per request; never mutate the shared
         # client's timeout or relax the default decision budget.
-        resolved_class = _resolve_call_class(call_class)
+        active_trace = get_trace_context()
+        resolved_class = _resolve_call_class(call_class or active_trace.get("call_class"))
+        resolved_correlation_id = _valid_correlation_id(correlation_id) or active_trace.get("correlation_id")
         budget = 120.0 if background else self._CLIENT_HARD_TIMEOUT_S
         if idle_playbook and resolved_class == "background.deck_playbook":
             # Q3 (owner-approved scope, 2026-11-11): an idle playbook build
@@ -1559,10 +1771,18 @@ class ProxyBackend:
             max_tokens=max_tokens,
             budget_s=budget,
             handle=_CallHandle(resolved_class, cancel_event),
-            correlation_id=_valid_correlation_id(correlation_id),
+            correlation_id=resolved_correlation_id,
+            match_id=active_trace.get("match_id"),
+            decision_seq=active_trace.get("decision_seq"),
             completion_usage=completion_usage,
             first_token_timeout_s=_positive_or_none(first_token_timeout_s),
             background=is_background,
+        )
+        call.trace_id = _resolve_trace_id(
+            active_trace.get("trace_id"),
+            call.match_id,
+            call.decision_seq,
+            call.call_id,
         )
         is_commentary = resolved_class == "background.commentary"
         if not is_commentary:
@@ -1621,6 +1841,10 @@ class ProxyBackend:
                 response_format=response_format,
                 thinking_enabled=thinking_enabled,
                 reasoning_effort=_normalize_reasoning_effort(self.model, reasoning_effort),
+                call_class=call.call_class,
+                correlation_id=call.correlation_id,
+                trace_id=call.trace_id,
+                active_trace=active_trace,
             )
             call.priority = self._resolve_priority(priority, is_background)
             # Provenance binds to the alias actually in the request params,
@@ -1630,6 +1854,9 @@ class ProxyBackend:
                 params.setdefault("extra_body", {})["thinking_token_budget"] = token_budget
             if call.priority is not None:
                 params.setdefault("extra_body", {})["priority"] = call.priority
+            trace_headers = self._build_trace_headers(call, params)
+            if trace_headers:
+                params["extra_headers"] = trace_headers
             if cancel_event is not None:
                 watch_done = threading.Event()
                 threading.Thread(
@@ -1677,6 +1904,7 @@ class ProxyBackend:
             auth_refreshed = False
             priority_dropped = False
             thinking_budget_dropped = False
+            metadata_dropped = False
             while True:
                 attempt += 1
                 reason = call.handle.cancelled()
@@ -1732,6 +1960,19 @@ class ProxyBackend:
                         thinking_budget_dropped = True
                         _disable_thinking_budget(e, base_url=self._base_url, model=self.model)
                         params["extra_body"].pop("thinking_token_budget", None)
+                        continue
+                    if (
+                        not is_commentary
+                        and not metadata_dropped
+                        and _sent_metadata(params) is not None
+                        and _rejects_metadata(e)
+                    ):
+                        # Retry once immediately without metadata for non-LiteLLM
+                        # servers (e.g. local Ollama/strict OpenAI proxies).
+                        metadata_dropped = True
+                        _disable_metadata(e, base_url=self._base_url, model=self.model)
+                        params["extra_body"].pop("metadata", None)
+                        params.pop("extra_headers", None)
                         continue
                     err = self._classify_call_error(e, call)
                     if (
@@ -1809,6 +2050,71 @@ class ProxyBackend:
             if lane_held:
                 _BACKGROUND_LANE.release(call.handle)
 
+    def _is_non_litellm_local_endpoint(self) -> bool:
+        """True for local non-LiteLLM servers (such as Ollama) that reject extra metadata."""
+        if getattr(self, "_is_online", False):
+            return False
+        url = str(getattr(self, "_base_url", None) or "").strip().lower()
+        return ":11434" in url or "ollama" in url
+
+    def _should_send_metadata(self, has_trace_context: bool) -> bool:
+        """Send LiteLLM metadata on online gateways or when trace context is active."""
+        base_url = getattr(self, "_base_url", None)
+        model = getattr(self, "model", None)
+        if not metadata_enabled(base_url, model):
+            return False
+        capability = getattr(self, "_metadata_capability", None)
+        if capability is not None:
+            return capability is True
+        if self._is_non_litellm_local_endpoint():
+            return False
+        if getattr(self, "_is_online", False) or base_url == ONLINE_BASE_URL:
+            return True
+        return bool(has_trace_context)
+
+    def _build_trace_metadata(
+        self,
+        *,
+        call_class: str | None = None,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
+        active_trace: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build strictly non-PII LiteLLM ``extra_body['metadata']`` payload."""
+        active = get_trace_context() if active_trace is None else sanitize_trace_metadata(active_trace)
+        has_trace_context = bool(active) or bool(_valid_correlation_id(correlation_id))
+        if not self._should_send_metadata(has_trace_context):
+            return {}
+        raw: dict[str, Any] = dict(active)
+        try:
+            client_meta = get_client_metadata()
+        except Exception:
+            client_meta = {}
+        if isinstance(client_meta, dict):
+            if client_meta.get("install_id"):
+                raw.setdefault("install_id", client_meta["install_id"])
+            if client_meta.get("version"):
+                raw.setdefault("app_version", client_meta["version"])
+        if call_class:
+            raw["call_class"] = call_class
+        if correlation_id:
+            raw["correlation_id"] = correlation_id
+        if trace_id:
+            raw["trace_id"] = trace_id
+        return sanitize_trace_metadata(raw)
+
+    @staticmethod
+    def _build_trace_headers(call: _CallContext, params: dict[str, Any]) -> dict[str, str]:
+        """Optional non-PII trace correlation headers when metadata is active."""
+        if not _sent_metadata(params):
+            return {}
+        headers: dict[str, str] = {}
+        if call.match_id:
+            headers["X-MTGACoach-Trace-Match"] = call.match_id
+        if call.decision_seq is not None:
+            headers["X-MTGACoach-Decision-Seq"] = str(call.decision_seq)
+        return headers
+
     def _build_params(
         self,
         system_prompt: str,
@@ -1819,6 +2125,10 @@ class ProxyBackend:
         response_format: dict | None,
         thinking_enabled: bool,
         reasoning_effort: str | None,
+        call_class: str | None = None,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
+        active_trace: dict[str, Any] | None = None,
     ) -> dict:
         """Chat-completion params for this model; transport options are added per attempt."""
         params = {
@@ -1847,21 +2157,29 @@ class ProxyBackend:
                 effort = reasoning_effort if reasoning_effort in ("low", "medium", "high") else None
                 reasoning = {"effort": effort or ("high" if reasoning_effort == "max" else "low")}
             params["extra_body"] = {"reasoning": reasoning}
-            return params
-
-        # GLM's separated-reasoning workaround is model-specific. The stable
-        # current alias must honor thinking=False when its engine changes.
-        if "glm" in self.model.lower():
-            ctk = {"thinking": True}
-            if reasoning_effort or not thinking_enabled:
-                ctk["reasoning_effort"] = reasoning_effort or "low"
-        elif reasoning_effort == "none" or (not thinking_enabled and not reasoning_effort):
-            ctk = {"thinking": False, "reasoning_effort": "none"}
         else:
-            ctk = {"thinking": True}
-            if reasoning_effort:
-                ctk["reasoning_effort"] = reasoning_effort
-        params["extra_body"] = {"chat_template_kwargs": ctk}
+            # GLM's separated-reasoning workaround is model-specific. The stable
+            # current alias must honor thinking=False when its engine changes.
+            if "glm" in self.model.lower():
+                ctk = {"thinking": True}
+                if reasoning_effort or not thinking_enabled:
+                    ctk["reasoning_effort"] = reasoning_effort or "low"
+            elif reasoning_effort == "none" or (not thinking_enabled and not reasoning_effort):
+                ctk = {"thinking": False, "reasoning_effort": "none"}
+            else:
+                ctk = {"thinking": True}
+                if reasoning_effort:
+                    ctk["reasoning_effort"] = reasoning_effort
+            params["extra_body"] = {"chat_template_kwargs": ctk}
+
+        metadata = self._build_trace_metadata(
+            call_class=call_class,
+            correlation_id=correlation_id,
+            trace_id=trace_id,
+            active_trace=active_trace,
+        )
+        if metadata:
+            params["extra_body"]["metadata"] = metadata
         return params
 
     def _priority_supported(self) -> bool:
@@ -2136,6 +2454,9 @@ class ProxyBackend:
         metrics = {
             "model": self.model,
             "call_id": call.call_id if call is not None else None,
+            "trace_id": call.trace_id if call is not None else None,
+            "match_id": call.match_id if call is not None else None,
+            "decision_seq": call.decision_seq if call is not None else None,
             "correlation_id": call.correlation_id if call is not None else None,
             "cancel_reason": call.cancel_reason if call is not None else None,
             "cancel_source": call.cancel_source if call is not None else None,
@@ -2518,11 +2839,21 @@ class ProxyBackend:
         if getattr(self, "_vision_dead", False):
             return f"{BACKEND_ERROR_PREFIX} vision endpoint disabled after repeated failures"
 
+        active_trace = get_trace_context()
         call = _CallContext(
-            call_class=_resolve_call_class(call_class),
+            call_class=_resolve_call_class(call_class or active_trace.get("call_class")),
             max_tokens=600,
             budget_s=request_timeout_s if request_timeout_s is not None else self._CLIENT_HARD_TIMEOUT_S,
             handle=_CallHandle("vision"),
+            correlation_id=active_trace.get("correlation_id"),
+            match_id=active_trace.get("match_id"),
+            decision_seq=active_trace.get("decision_seq"),
+        )
+        call.trace_id = _resolve_trace_id(
+            active_trace.get("trace_id"),
+            call.match_id,
+            call.decision_seq,
+            call.call_id,
         )
         request_start = time.perf_counter()
         breaker = self._circuit()
@@ -2573,6 +2904,17 @@ class ProxyBackend:
                     else {"thinking": False, "reasoning_effort": "none"}
                 )
             }
+            metadata = self._build_trace_metadata(
+                call_class=call.call_class,
+                correlation_id=call.correlation_id,
+                trace_id=call.trace_id,
+                active_trace=active_trace,
+            )
+            if metadata:
+                params["extra_body"]["metadata"] = metadata
+                trace_headers = self._build_trace_headers(call, params)
+                if trace_headers:
+                    params["extra_headers"] = trace_headers
 
             request_start = time.perf_counter()
             response = client.chat.completions.create(**params)

@@ -50,6 +50,9 @@ PLAYER_LOG_CAP = 6 * 1024 * 1024
 BUG_REPORT_CAP = 1024 * 1024
 MAX_BUG_REPORTS = 5
 FINAL_STATE_CAP = 1024 * 1024
+TAKEOVER_EVENTS_CAP = 512 * 1024
+MAX_TAKEOVER_EVENTS = 50
+MAX_RECOVERY_CAPTURES = 10
 SNAPSHOT_GZIP_TARGET = 150_000
 GZIP_CAP = 8 * 1024 * 1024
 MAX_ADVICE_ENTRIES = 50
@@ -555,6 +558,157 @@ def collect_bug_reports(bug_dir: Path | None, since: float, limit: int = MAX_BUG
 
 
 _BUG_REPORT_HEAVY_KEYS = ("bepinex_log", "recent_logs", "llm_context", "advice_history", "game_state")
+_TAKEOVER_FORBIDDEN_KEYS = frozenset(
+    {
+        "screenshots",
+        "screenshot_error",
+        "screenshot_path",
+        "image_bytes",
+        "speech_transcript",
+        "events_path",
+        "mtga_log",
+        "bepinex_log",
+        "recent_logs",
+        "recent_gre_log",
+        "advice_history",
+        "settings",
+        "llm_context",
+        "voice_advice",
+        "planned_voice_advice",
+        "player_names",
+        "opponent_name",
+        "opponent_screen_name",
+    }
+)
+
+
+def _strip_takeover_forbidden(obj: Any, *, depth: int = 0) -> Any:
+    if depth > 8:
+        return None
+    if isinstance(obj, dict):
+        return {
+            k: _strip_takeover_forbidden(v, depth=depth + 1)
+            for k, v in obj.items()
+            if isinstance(k, str) and k not in _TAKEOVER_FORBIDDEN_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_takeover_forbidden(v, depth=depth + 1) for v in obj]
+    return obj
+
+
+def _sanitize_takeover_event(event: Any) -> dict[str, Any] | None:
+    if not isinstance(event, dict):
+        return None
+    cleaned = _strip_takeover_forbidden(event)
+    if not isinstance(cleaned, dict) or not cleaned:
+        return None
+    return cleaned
+
+
+def collect_autopilot_recovery_files(
+    bug_dir: Path | None, since: float, limit: int = MAX_RECOVERY_CAPTURES
+) -> list[Path]:
+    """Local autopilot_bug_*.json files saved since *since* (epoch), newest *limit*."""
+    if bug_dir is None or not Path(bug_dir).is_dir():
+        return []
+    found: list[tuple[float, Path]] = []
+    for path in Path(bug_dir).glob("autopilot_bug_*.json"):
+        with contextlib.suppress(OSError):
+            mtime = path.stat().st_mtime
+            if mtime >= since - 5:
+                found.append((mtime, path))
+    found.sort()
+    return [p for _, p in found[-limit:]]
+
+
+def _collect_takeover_events_and_names(
+    ctx: MatchBundleContext,
+    *,
+    bug_dir: Path | None,
+    explicit_events: list[dict[str, Any]] | None,
+    share_enabled: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Gather capped, compact, non-PII takeover events + recovery diffs for a match."""
+    if not share_enabled:
+        return [], []
+
+    raw_events: list[dict[str, Any]] = []
+    extra_states: list[dict[str, Any]] = []
+
+    for item in explicit_events or []:
+        if isinstance(item, dict):
+            raw_events.append(dict(item))
+
+    try:
+        from arenamcp.autopilot_telemetry import get_takeover_events_for_match
+
+        raw_events.extend(get_takeover_events_for_match(ctx.bundle_id, arena_match_id=ctx.match_id))
+    except Exception:
+        logger.debug("[BUNDLE] could not pull in-memory takeover events", exc_info=True)
+
+    target_match_ids = {m for m in (ctx.match_id, ctx.bundle_id) if m}
+    recovery_files = collect_autopilot_recovery_files(bug_dir, ctx.started_at)
+    if recovery_files:
+        try:
+            from arenamcp.autopilot_bug_capture import load_recovery_summary_from_files
+        except Exception:
+            load_recovery_summary_from_files = None
+        for path in recovery_files:
+            raw_report = _load_json_file(path)
+            if isinstance(raw_report, dict):
+                gs = raw_report.get("game_state")
+                if isinstance(gs, dict):
+                    report_mid = str(gs.get("match_id") or "").strip()
+                    if report_mid and target_match_ids and report_mid not in target_match_ids:
+                        continue
+                    extra_states.append(gs)
+            if load_recovery_summary_from_files is None:
+                continue
+            summary = load_recovery_summary_from_files(path)
+            if not isinstance(summary, dict):
+                continue
+            summary_mid = str(summary.get("match_id") or "").strip()
+            if summary_mid and target_match_ids and summary_mid not in target_match_ids:
+                continue
+            raw_events.append(summary)
+
+    # Deduplicate by capture_id (prefer richer recovery_action_diffs) or by tuple key.
+    by_capture_id: dict[str, dict[str, Any]] = {}
+    others: list[dict[str, Any]] = []
+    seen_other_keys: set[tuple[Any, ...]] = set()
+    for item in raw_events:
+        cleaned = _sanitize_takeover_event(item)
+        if cleaned is None:
+            continue
+        cid = str(cleaned.get("capture_id") or "").strip()
+        if cid:
+            prev = by_capture_id.get(cid)
+            if prev is None or len(cleaned.get("recovery_action_diffs") or []) >= len(
+                prev.get("recovery_action_diffs") or []
+            ):
+                by_capture_id[cid] = cleaned
+        else:
+            dedupe_key = (
+                round(float(cleaned.get("timestamp") or 0.0), 3),
+                cleaned.get("trigger_reason"),
+                cleaned.get("decision_seq"),
+                cleaned.get("attribution"),
+                json.dumps(cleaned.get("autopilot_planned_action"), sort_keys=True, default=str),
+                json.dumps(cleaned.get("human_observed_action"), sort_keys=True, default=str),
+            )
+            if dedupe_key in seen_other_keys:
+                continue
+            seen_other_keys.add(dedupe_key)
+            others.append(cleaned)
+
+    merged = [*others, *by_capture_id.values()]
+    merged.sort(key=lambda item: float(item.get("timestamp") or 0.0))
+    merged = merged[-MAX_TAKEOVER_EVENTS:]
+
+    # Enforce raw JSON byte cap (drop oldest entries first).
+    while merged and _json_size(merged) > TAKEOVER_EVENTS_CAP:
+        merged.pop(0)
+    return merged, extra_states
 
 
 def _bug_report_entry(path: Path) -> dict[str, Any] | None:
@@ -669,6 +823,7 @@ def build_bundle(
     bug_dir: Path | None = None,
     coach_log_end: int | None = None,
     player_log_end: int | None = None,
+    takeover_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble and redact the bundle dict for one match."""
     if packet is None and packet_path:
@@ -680,12 +835,19 @@ def build_bundle(
     if events_dropped:
         info["start_marker_found"] = False
 
+    effective_bug_dir = bug_dir if bug_dir is not None else LOG_DIR / "bug_reports"
     reports = list(bug_reports or ctx.bug_reports or [])
     if not reports:
-        reports = collect_bug_reports(
-            bug_dir if bug_dir is not None else LOG_DIR / "bug_reports", ctx.started_at
-        )
+        reports = collect_bug_reports(effective_bug_dir, ctx.started_at)
     report_entries = [e for e in (_bug_report_entry(p) for p in reports[-MAX_BUG_REPORTS:]) if e]
+
+    share_enabled = _setting(settings, "share_match_logs", True) is not False
+    takeover_entries, recovery_states = _collect_takeover_events_and_names(
+        ctx,
+        bug_dir=effective_bug_dir,
+        explicit_events=takeover_events,
+        share_enabled=share_enabled,
+    )
 
     state = dict(final_state) if isinstance(final_state, dict) else None
     if state is not None and _json_size(state) > FINAL_STATE_CAP:
@@ -711,13 +873,17 @@ def build_bundle(
         opp = gs.get("opponent_name") if isinstance(gs, dict) else None
         if isinstance(opp, str) and opp.strip():
             names.setdefault(opp, "opponent")
+    for gs in recovery_states:
+        opp = gs.get("opponent_name") if isinstance(gs, dict) else None
+        if isinstance(opp, str) and opp.strip():
+            names.setdefault(opp, "opponent")
 
     from arenamcp.player_names import clean_names
 
     report_states = [
         entry["report"].get("game_state") for entry in report_entries if isinstance(entry.get("report"), dict)
     ]
-    for source in [state, *report_states]:
+    for source in [state, *report_states, *recovery_states]:
         if not isinstance(source, dict):
             continue
         for seat, name in clean_names(source.get("player_names")).items():
@@ -742,6 +908,7 @@ def build_bundle(
         "player_log": _events_section(events, events_dropped, info),
         "bug_reports": report_entries,
         "advice_history": history,
+        "takeover_events": takeover_entries,
         # The shipped match_review detectors are NOT run here: the post-match
         # path already runs them (and appends to win_prob_calibration.jsonl);
         # the offline reviewer recomputes them from the slice.
@@ -1043,6 +1210,7 @@ def process_match(
     opener: Callable[..., tuple[int, str]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     upload: bool = True,
+    takeover_events: list[dict[str, Any]] | None = None,
 ) -> Path | None:
     """Build, save and upload the bundle for *ctx* synchronously. Never raises."""
     try:
@@ -1064,6 +1232,7 @@ def process_match(
             settings=settings,
             config=config,
             bug_dir=bug_dir,
+            takeover_events=takeover_events,
         )
         data = encode_bundle(bundle)
         # 2026-10-19 09:54:09 and 10:07:00 (#29): a restarted coach saved a
