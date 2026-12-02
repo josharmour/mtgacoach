@@ -1,0 +1,169 @@
+# Dual RTX PRO 6000 96GB Blackwell — Data-Parallel (DP=2) vLLM Serving Stack
+# ============================================================================
+# STATUS: READY-TO-DEPLOY STAGING TEMPLATE (DO NOT AUTO-DEPLOY OVER LIVE GLM!)
+#
+# Why DP=2 (2 x independent TP=1 replicas) instead of TP=2:
+#   - Current glm53-flash-2x-rtxpro6000 (TP=2, DCP=2) consumes 192.98 / 195.77 GB
+#     VRAM across BOTH GPUs, leaving only 3.85 GB KV cache and max_num_seqs=8.
+#   - Gemma-4-26B-A4B (26B total / 4B active MoE) in FP8 needs ~26.5 GB weights
+#     (or ~14.0 GB in NVFP4), fitting completely on a SINGLE 96 GB Blackwell GPU.
+#   - Running 1 independent TP=1 replica per GPU gives:
+#       * ~65-75 GB KV cache PER GPU (130-150 GB total = 35-40x GLM-5.3-Flash!)
+#       * max_num_seqs=128 PER GPU (256 total = 32x GLM-5.3-Flash; ~100x active players!)
+#       * Zero cross-GPU NCCL AllReduce overhead per decode token
+#       * Hot-swappable champion/canary LoRA adapters on identical base weights
+#       * Split Mode: stop GPU 1 replica cleanly to run overnight LoRA fine-tuning,
+#         Stage 3B hindsight teacher, or CardFacts compilation while GPU 0 serves
+#         live customers at 128 concurrent sequences with ZERO latency impact!
+#
+# Usage (on blackwell 10.0.0.10, ONLY after passing B3/B3-v2/concurrency gates):
+#   Full 2-GPU DP=2 serving (256 concurrent seqs):
+#     docker compose --profile dp2 up -d
+#   Split Mode (GPU 0 live serving = 128 seqs, GPU 1 overnight LoRA / teacher):
+#     docker compose --profile split up -d
+#   Graceful switch from DP=2 -> Split Mode (LiteLLM drains GPU 1 automatically):
+#     docker compose stop vllm-gemma4-gpu1 && docker compose --profile split up -d flywheel-worker-gpu1
+
+x-vllm-common: &vllm-common
+  image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.10.2-cu128}
+  restart: unless-stopped
+  ipc: host
+  ulimits:
+    memlock: -1
+    stack: 67108864
+  environment:
+    HF_HOME: /root/.cache/huggingface
+    HUGGING_FACE_HUB_TOKEN: ${HF_TOKEN:-}
+    VLLM_ALLOW_RUNTIME_LORA_UPDATING: "True"
+    VLLM_USE_V1: "1"
+    VLLM_ATTENTION_BACKEND: FLASH_ATTN
+    NCCL_P2P_DISABLE: "1"
+    TORCH_CUDA_ARCH_LIST: "12.0"
+  volumes:
+    - ${HF_CACHE_DIR:-/home/joshu/.cache/huggingface}:/root/.cache/huggingface
+    - ${LORA_ADAPTERS_DIR:-/home/joshu/mtgacoach-loras}:/loras:ro
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+    interval: 15s
+    timeout: 5s
+    retries: 10
+    start_period: 180s
+  networks:
+    - blackwell-ai
+
+x-vllm-command: &vllm-command
+  - "--model"
+  - "${VLLM_BASE_MODEL:-google/gemma-4-26b-a4b-it}"
+  - "--served-model-name"
+  - "${VLLM_SERVED_MODEL_NAME:-gemma-4-26b-a4b-local}"
+  - "--host"
+  - "0.0.0.0"
+  - "--port"
+  - "8000"
+  - "--tensor-parallel-size"
+  - "1"
+  - "--quantization"
+  - "${VLLM_QUANTIZATION:-fp8}"
+  - "--kv-cache-dtype"
+  - "${VLLM_KV_CACHE_DTYPE:-fp8}"
+  - "--gpu-memory-utilization"
+  - "${VLLM_GPU_MEM_UTIL:-0.92}"
+  - "--max-model-len"
+  - "${VLLM_MAX_MODEL_LEN:-32768}"
+  - "--max-num-seqs"
+  - "${VLLM_MAX_NUM_SEQS:-128}"
+  - "--max-num-batched-tokens"
+  - "${VLLM_MAX_BATCHED_TOKENS:-16384}"
+  - "--enable-prefix-caching"
+  - "--enable-chunked-prefill"
+  - "--scheduling-policy"
+  - "priority"
+  - "--enable-lora"
+  - "--max-loras"
+  - "4"
+  - "--max-lora-rank"
+  - "64"
+  - "--max-cpu-loras"
+  - "8"
+  - "--lora-modules"
+  - "coach-champion=/loras/coach-champion"
+  - "coach-canary=/loras/coach-canary"
+  - "--disable-log-requests"
+
+services:
+  # --------------------------------------------------------------------------
+  # GPU 0 Primary Serving Replica (Active in BOTH `dp2` and `split` profiles)
+  # ~26.5 GB weights (FP8) + ~62-65 GB KV cache (or ~75 GB KV in NVFP4)
+  # 128 concurrent sequences (~300+ active MTGA Coach players on GPU 0 alone)
+  # --------------------------------------------------------------------------
+  vllm-gemma4-gpu0:
+    <<: *vllm-common
+    container_name: vllm-gemma4-gpu0
+    profiles: ["dp2", "split"]
+    ports:
+      - "127.0.0.1:8010:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    command: *vllm-command
+
+  # --------------------------------------------------------------------------
+  # GPU 1 Secondary Serving Replica (Active in `dp2` profile for full 256 seqs)
+  # Identical weights + LoRAs as GPU 0; LiteLLM load-balances via least-busy.
+  # --------------------------------------------------------------------------
+  vllm-gemma4-gpu1:
+    <<: *vllm-common
+    container_name: vllm-gemma4-gpu1
+    profiles: ["dp2"]
+    ports:
+      - "127.0.0.1:8011:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    command: *vllm-command
+
+  # --------------------------------------------------------------------------
+  # Split Mode GPU 1 Worker (Active ONLY in `split` profile)
+  # Runs overnight Stage 3B LoRA SFT/DPO, Hindsight Teacher rollouts, or
+  # CardFacts compilation on GPU 1 with ZERO interference to live GPU 0 traffic.
+  # --------------------------------------------------------------------------
+  flywheel-worker-gpu1:
+    image: ${FLYWHEEL_TRAIN_IMAGE:-nvcr.io/nvidia/pytorch:25.03-py3}
+    container_name: flywheel-worker-gpu1
+    profiles: ["split"]
+    restart: "no"
+    ipc: host
+    environment:
+      CUDA_VISIBLE_DEVICES: "0"
+      TORCH_CUDA_ARCH_LIST: "12.0"
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      HF_HOME: /root/.cache/huggingface
+      HUGGING_FACE_HUB_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ${HF_CACHE_DIR:-/home/joshu/.cache/huggingface}:/root/.cache/huggingface
+      - ${LORA_ADAPTERS_DIR:-/home/joshu/mtgacoach-loras}:/loras
+      - ${FLYWHEEL_DATA_DIR:-/home/joshu/mtgacoach-flywheel}:/workspace/flywheel
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    working_dir: /workspace/flywheel
+    command: ["sleep", "infinity"]
+    networks:
+      - blackwell-ai
+
+networks:
+  blackwell-ai:
+    name: ${BLACKWELL_DOCKER_NETWORK:-blackwell-ai}
+    external: true

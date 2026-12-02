@@ -1,0 +1,201 @@
+# Ready-to-Review LiteLLM Routing Config: DP=2 Load-Balancing + Champion/Canary LoRA + Tenant Isolation
+# ======================================================================================================
+# STATUS: REVIEW / STAGING EXAMPLE ONLY — DO NOT OVERWRITE LIVE gateway/config.yaml DIRECTLY!
+#
+# Architecture:
+#   1. Customer-facing `current` alias fans out across BOTH RTX PRO 6000 GPUs (DP=2)
+#      with weighted percentage split between `coach-champion` (90%) and `coach-canary` (10%)
+#      LoRA adapters served hot on the SAME base Gemma-4-26B-A4B weights.
+#   2. Owner-only evaluation aliases (`gemma-4-26b-base-eval`, `gemma-4-26b-canary-eval`)
+#      use access_groups=["owner-eval"] so ZERO customers can hit an unproven adapter while
+#      you run B3, B3-v2, and 100-player concurrency load tests.
+#   3. Strict tenant isolation:
+#        - `coding-admission` gets its own access group, RPM/concurrency ceiling, and can be
+#          pinned to GPU 1 (or lower priority) so coding bursts NEVER starve live MTGA decisions.
+#        - `sc-generator` (sobriety-copilot) is isolated into its own access group and rate
+#          budget (or routed to plex R9700 / GPU 1 low-priority lane) so it cannot contend with
+#          customer tactical latency.
+#   4. Instant rollback: keep `glm-5.3-flash-rollback` registered (or flip `current` weights
+#      back to 100% champion / GLM) with zero client app updates required.
+
+model_list:
+  # ==========================================================================
+  # 1. LIVE CUSTOMER ALIAS (`current`): DP=2 + 90/10 Champion/Canary LoRA Split
+  # ==========================================================================
+  # Champion LoRA on GPU 0 (45% of total `current` traffic; 100% of GPU 0 in Split Mode)
+  - model_name: current
+    litellm_params:
+      model: openai/coach-champion
+      api_base: http://vllm-gemma4-gpu0:8000/v1
+      api_key: none
+      weight: 45
+      rpm: 3000
+      tpm: 15000000
+      timeout: 30
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: current-champion-gpu0
+      access_groups: ["mtga-customer", "mtga-trial", "owner-eval"]
+      tags: ["tier:champion", "gpu:0", "base:gemma-4-26b-a4b-fp8"]
+
+  # Champion LoRA on GPU 1 (45% of total `current` traffic; automatically cooled down in Split Mode)
+  - model_name: current
+    litellm_params:
+      model: openai/coach-champion
+      api_base: http://vllm-gemma4-gpu1:8000/v1
+      api_key: none
+      weight: 45
+      rpm: 3000
+      tpm: 15000000
+      timeout: 30
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: current-champion-gpu1
+      access_groups: ["mtga-customer", "mtga-trial", "owner-eval"]
+      tags: ["tier:champion", "gpu:1", "base:gemma-4-26b-a4b-fp8"]
+
+  # Canary LoRA on GPU 0 (5% of total `current` traffic — set weight: 0 until B3/B3-v2 pass!)
+  - model_name: current
+    litellm_params:
+      model: openai/coach-canary
+      api_base: http://vllm-gemma4-gpu0:8000/v1
+      api_key: none
+      weight: 5
+      rpm: 600
+      tpm: 3000000
+      timeout: 30
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: current-canary-gpu0
+      access_groups: ["mtga-customer", "mtga-trial", "owner-eval"]
+      tags: ["tier:canary", "gpu:0", "base:gemma-4-26b-a4b-fp8"]
+
+  # Canary LoRA on GPU 1 (5% of total `current` traffic — set weight: 0 until B3/B3-v2 pass!)
+  - model_name: current
+    litellm_params:
+      model: openai/coach-canary
+      api_base: http://vllm-gemma4-gpu1:8000/v1
+      api_key: none
+      weight: 5
+      rpm: 600
+      tpm: 3000000
+      timeout: 30
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: current-canary-gpu1
+      access_groups: ["mtga-customer", "mtga-trial", "owner-eval"]
+      tags: ["tier:canary", "gpu:1", "base:gemma-4-26b-a4b-fp8"]
+
+  # ==========================================================================
+  # 2. OWNER-ONLY BENCHMARK & QUANTIZATION-MATCHED CONTROL ALIASES
+  # ==========================================================================
+  # Iteration-0 control: untuned base model on identical FP8 weights (Addendum 6 §N parity!)
+  - model_name: gemma-4-26b-base-eval
+    litellm_params:
+      model: openai/gemma-4-26b-a4b-local
+      api_base: http://vllm-gemma4-gpu0:8000/v1
+      api_key: none
+      timeout: 45
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: eval-gemma4-base-gpu0
+      access_groups: ["owner-eval"]
+
+  # Direct canary pin for offline B3 / B3-v2 / concurrency proof before setting weight > 0
+  - model_name: gemma-4-26b-canary-eval
+    litellm_params:
+      model: openai/coach-canary
+      api_base: http://vllm-gemma4-gpu0:8000/v1
+      api_key: none
+      timeout: 45
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: eval-gemma4-canary-gpu0
+      access_groups: ["owner-eval"]
+
+  # ==========================================================================
+  # 3. STRICT TENANT ISOLATION: CODING-ADMISSION & SOBRIETY-COPILOT
+  # ==========================================================================
+  # Coding workloads NEVER share `current` grants and are pinned to GPU 1 with strict RPM caps
+  # so heavy long-context coding sessions cannot degrade MTGA customer TTFT on GPU 0.
+  - model_name: coding-admission
+    litellm_params:
+      model: openai/gemma-4-26b-a4b-local
+      api_base: http://vllm-gemma4-gpu1:8000/v1
+      api_key: none
+      rpm: 120
+      tpm: 1000000
+      timeout: 120
+      extra_body:
+        priority: 100  # Lower vLLM priority (higher integer) than MTGA tactical priority=10
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: isolated-coding-admission-gpu1
+      access_groups: ["coding-internal"]
+      tags: ["tenant:coding-admission", "isolated:true"]
+
+  # Sobriety Copilot (`sc-generator`): isolated to dedicated low-priority lane / optional plex R9700
+  # Never offered to MTGA customers; strict RPM/TPM cap protects live match latency.
+  - model_name: sc-generator
+    litellm_params:
+      model: openai/gemma-4-26b-a4b-local
+      api_base: http://vllm-gemma4-gpu1:8000/v1
+      api_key: none
+      rpm: 60
+      tpm: 500000
+      timeout: 60
+      extra_body:
+        priority: 100
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: isolated-sobriety-copilot-gpu1
+      access_groups: ["sobriety-copilot"]
+      tags: ["tenant:sobriety-copilot", "isolated:true"]
+
+  # ==========================================================================
+  # 4. ROLLBACK / TEACHER REFERENCE ALIAS (Optional during migration)
+  # ==========================================================================
+  - model_name: glm-5.3-flash-rollback
+    litellm_params:
+      model: openai/glm-5.3-flash-local
+      api_base: http://glm53-flash-2x-rtxpro6000:8001/v1
+      api_key: none
+      timeout: 120
+      input_cost_per_token: 0
+      output_cost_per_token: 0
+    model_info:
+      id: rollback-glm53-flash
+      access_groups: ["owner-eval"]
+
+router_settings:
+  # least-busy balances live in-flight sequence counts across GPU 0 and GPU 1;
+  # weights enforce the 90/10 champion/canary split across healthy deployments.
+  routing_strategy: least-busy
+  enable_pre_call_checks: true
+  allowed_fails: 2
+  cooldown_time: 15
+  num_retries: 2
+  retry_after: 1
+  timeout: 30
+
+litellm_settings:
+  success_callback: [langfuse]
+  drop_params: true
+  num_retries: 2
+  request_timeout: 60
+  require_auth_for_metrics_endpoint: false
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_model_in_db: true
+  store_prompts_in_spend_logs: true
+  prometheus_metrics: true
