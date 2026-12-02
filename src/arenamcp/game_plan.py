@@ -4338,6 +4338,7 @@ def _round(x: Any, default: int = 0) -> int:
 
 _CRITICAL_LOCK = threading.Lock()
 _critical_inflight = 0
+_live_decision_inflight = 0
 
 
 _PLAN_KEYS = frozenset(
@@ -4619,6 +4620,27 @@ def critical_decision_call_inflight() -> bool:
         return _critical_inflight > 0
 
 
+@contextlib.contextmanager
+def live_decision_call(active: bool = True):
+    """Mark any live tactical decision in flight; no new background game-plan reform starts meanwhile."""
+    global _live_decision_inflight
+    if not active:
+        yield
+        return
+    with _CRITICAL_LOCK:
+        _live_decision_inflight += 1
+    try:
+        yield
+    finally:
+        with _CRITICAL_LOCK:
+            _live_decision_inflight -= 1
+
+
+def live_decision_inflight() -> bool:
+    with _CRITICAL_LOCK:
+        return _live_decision_inflight > 0
+
+
 def _decision_pending(game_state: dict[str, Any]) -> bool:
     """A decision (log or bridge) is waiting on us in this snapshot."""
     return bool(
@@ -4839,6 +4861,34 @@ class GamePlanManager:
             self._abandon_inflight_locked()
             self._resume_after_yield = True
             # Let the re-request happen as soon as no decision is pending.
+            self._last_attempt_at = None
+            return True
+
+    def cancel_in_flight_for_decision(self) -> bool:
+        """Preempt any in-flight background reform when a live decision begins.
+
+        Unlike :meth:`yield_for_decision` (which lets initial, threat, or older
+        reforms keep sharing the server), this unconditionally cancels active
+        background game-plan work so live decisions never get downgraded from
+        pivotal effort or blocked on Leg-2 / second-look calls. The reform is
+        armed to resume once no live decision is in flight.
+
+        Returns True when no background reform remains in flight (always True
+        unless ``separate_strategy_planning`` keeps strategy on an isolated
+        lane).
+        """
+        with self._lock:
+            if not self._inflight or self._inflight_cancel is None or self._inflight_cancel.is_set():
+                return True
+            if self.separate_strategy_planning:
+                return False
+            logger.info("Game plan reform preempted by live decision; it will resume afterwards")
+            self._plan_cancels += 1
+            self._plan_outcome = "yielded to a decision"
+            self._abandon_inflight_locked()
+            if self._plan is not None:
+                self._resume_after_yield = True
+            # Allow immediate retry on the next quiet moment after the decision.
             self._last_attempt_at = None
             return True
 
@@ -5639,9 +5689,11 @@ class GamePlanManager:
             suspended = getattr(self, "background_suspended_fn", None)
             if callable(suspended) and suspended():
                 return False
-            if not self.separate_strategy_planning and critical_decision_call_inflight():
+            if not self.separate_strategy_planning and (
+                critical_decision_call_inflight() or live_decision_inflight()
+            ):
                 # Re-requested at the next window: nothing was attempted.
-                logger.debug("Game plan reform waits: a critical decision call is in flight")
+                logger.debug("Game plan reform waits: a live decision call is in flight")
                 return False
             if game_state.get("stack") or game_state.get("game_over"):
                 return False
@@ -6891,7 +6943,13 @@ class GamePlanManager:
         """
         rejected = [issue for issue in plan.issues if "not mana-legal" in issue]
         remaining = deadline - time.monotonic()
-        if not rejected or remaining <= 0 or _decision_pending(state) or critical_decision_call_inflight():
+        if (
+            not rejected
+            or remaining <= 0
+            or _decision_pending(state)
+            or critical_decision_call_inflight()
+            or live_decision_inflight()
+        ):
             return plan
         if cancel is not None and cancel.is_set():
             return None

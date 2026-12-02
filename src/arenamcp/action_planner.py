@@ -1534,43 +1534,46 @@ class ActionPlanner(_ActionLegalityMixin):
             logger.info("Declaration plan: high reasoning effort (%s)", effort_why)
             diag["effort"] = effort_why
 
-        try:
-            response = (
-                self._hedged_declaration(
-                    _complete,
-                    deadline=model_deadline,
-                    usable=lambda answer: bool(
-                        self._parse_response(
-                            answer,
-                            effective_legal_actions,
-                            decision_context=decision_context,
-                            bridge_request=game_state.get("_bridge_request_type"),
-                            game_state=game_state,
-                        ).actions
-                    ),
+        from arenamcp.game_plan import live_decision_call
+
+        with live_decision_call():
+            try:
+                response = (
+                    self._hedged_declaration(
+                        _complete,
+                        deadline=model_deadline,
+                        usable=lambda answer: bool(
+                            self._parse_response(
+                                answer,
+                                effective_legal_actions,
+                                decision_context=decision_context,
+                                bridge_request=game_state.get("_bridge_request_type"),
+                                game_state=game_state,
+                            ).actions
+                        ),
+                    )
+                    if effort and declaration_admission is None
+                    else _bounded_complete()
                 )
-                if effort and declaration_admission is None
-                else _bounded_complete()
-            )
-            elapsed = (time.perf_counter() - start) * 1000
-            logger.info(f"Action planning took {elapsed:.0f}ms")
-        except concurrent.futures.TimeoutError:
-            elapsed = (time.perf_counter() - start) * 1000
-            logger.error(f"Action planning timed out after {elapsed:.0f}ms (limit {self._timeout}s)")
-            return self._llm_unavailable_plan(trigger, current_turn, diag, start, "timeout")
-        except LLMUnavailableError as e:
-            logger.error(f"Backend returned error sentinel; no plan: {str(e)[:160]}")
-            return self._llm_unavailable_plan(
-                trigger, current_turn, diag, start, f"llm_error_sentinel: {str(e)[:160]}"
-            )
-        except Exception as e:
-            cancel_event = getattr(self, "_decision_cancel_event", None)
-            if cancel_event is not None and cancel_event.is_set():
-                # The autopilot cancelled it: a newer request replaced this one.
-                logger.info(f"Action planning cancelled (request changed): {e}")
-            else:
-                logger.error(f"Action planning LLM call failed: {e}")
-            return self._llm_unavailable_plan(trigger, current_turn, diag, start, f"llm_error: {e}")
+                elapsed = (time.perf_counter() - start) * 1000
+                logger.info(f"Action planning took {elapsed:.0f}ms")
+            except concurrent.futures.TimeoutError:
+                elapsed = (time.perf_counter() - start) * 1000
+                logger.error(f"Action planning timed out after {elapsed:.0f}ms (limit {self._timeout}s)")
+                return self._llm_unavailable_plan(trigger, current_turn, diag, start, "timeout")
+            except LLMUnavailableError as e:
+                logger.error(f"Backend returned error sentinel; no plan: {str(e)[:160]}")
+                return self._llm_unavailable_plan(
+                    trigger, current_turn, diag, start, f"llm_error_sentinel: {str(e)[:160]}"
+                )
+            except Exception as e:
+                cancel_event = getattr(self, "_decision_cancel_event", None)
+                if cancel_event is not None and cancel_event.is_set():
+                    # The autopilot cancelled it: a newer request replaced this one.
+                    logger.info(f"Action planning cancelled (request changed): {e}")
+                else:
+                    logger.error(f"Action planning LLM call failed: {e}")
+                return self._llm_unavailable_plan(trigger, current_turn, diag, start, f"llm_error: {e}")
 
         diag["elapsed_ms"] = (time.perf_counter() - start) * 1000
         diag["response_len"] = len(response) if response else 0
@@ -1629,7 +1632,8 @@ class ActionPlanner(_ActionLegalityMixin):
                 )
             user_message += repair_instruction
             try:
-                repair_response = _bounded_complete(f"decision.{repair_kind}_repair")
+                with live_decision_call():
+                    repair_response = _bounded_complete(f"decision.{repair_kind}_repair")
                 plan = self._parse_response(
                     repair_response,
                     effective_legal_actions,
@@ -4445,8 +4449,11 @@ class ActionPlanner(_ActionLegalityMixin):
         relay_costs = relay_cast_costs(game_state)
         decision, game_state = bind_offered_casts(decision, game_state)
         game_state = {**game_state, "_equipment_relay_costs": relay_costs}
+        from arenamcp.game_plan import live_decision_call
+
         self._land_strand_excluded = set()
-        chosen = self._plan_decision_options(decision, game_state)
+        with live_decision_call():
+            chosen = self._plan_decision_options(decision, game_state)
         if self._land_strand_excluded:
             from dataclasses import replace
 
@@ -4587,6 +4594,10 @@ class ActionPlanner(_ActionLegalityMixin):
             chosen,
             released=release.get("card", "") if chosen == [release.get("option_id")] else "",
         )
+        try:
+            self._record_spell_hold_outcome(decision, game_state, chosen)
+        except Exception as error:  # tempo-decay bookkeeping never blocks a decision
+            logger.debug("spell hold tracking skipped: %s", error)
         self._bound_decision_evidence = (
             self._decision_evidence_key(decision, game_state, chosen),
             {"reasoning": self.get_decision_reasoning(chosen), "trace": self.get_last_decision_trace()},
@@ -5568,6 +5579,15 @@ class ActionPlanner(_ActionLegalityMixin):
         line = line_fallback_option_pick(effective, game_state, picked)
         if line is not None:
             (picked, why), source = line, "line"
+        if (
+            picked == ["pass"]
+            and why.startswith("passing: no safe payable cast from the searched line")
+            and getattr(self, "last_llm_failure", "") != "set_aside"
+            and _own_main_phase_with_empty_stack(game_state)
+        ):
+            proactive = self._proactive_fallback_pick(effective, game_state)
+            if proactive is not None:
+                (picked, why), source = proactive, "proactive_fallback"
         lead = self._fallback_lead()
         self._last_decision_option_ids = picked
         self._last_decision_reasoning = f"{lead}; {why}."
@@ -5660,6 +5680,153 @@ class ActionPlanner(_ActionLegalityMixin):
         log_fn("typed-decision fallback (%s): %s -> %s", lead.lower(), why, picked)
         self._remember_chosen_x(decision, picked)
         return picked
+
+    _HARD_SECOND_LOOK_CONCERNS: frozenset[str] = frozenset(
+        {
+            "damage_attribution",
+            "unpayable_x_cast",
+            "false_combat_board",
+            "false_cast_premise",
+            "unevaluated_outcome",
+            "false_lethal",
+            "attack_only",
+            "sneak_gap",
+            "line_gap",
+            "face_burn",
+        }
+    )
+
+    def _is_valid_non_self_harm_leg1(
+        self,
+        decision: Any,
+        game_state: dict[str, Any],
+        chosen: list[str],
+        data: dict[str, Any],
+    ) -> bool:
+        """True when a Leg-1 option list is legal, payable, and passes self-harm checks."""
+        if not isinstance(chosen, list):
+            return False
+        if not chosen and not decision.selection_is_valid([]):
+            return False
+        if not decision.selection_is_valid(chosen):
+            return False
+        for oid in chosen:
+            opt = decision.find(oid)
+            if opt is None or opt.payable is False:
+                return False
+        if decision.request_type == "ActionsAvailable":
+            from arenamcp.play_safety import unsafe_play_reason
+
+            for oid in chosen:
+                if oid == "pass":
+                    continue
+                opt = decision.find(oid)
+                meta = (opt.meta if opt is not None else None) or {}
+                action_type = str(meta.get("actionType") or "")
+                if action_type in ("ActionType_Cast", "ActionType_Activate", "ActionType_CastOmen"):
+                    card = find_source(game_state, meta)
+                    if card and unsafe_play_reason(game_state, card, action_type, meta):
+                        return False
+        elif decision.request_type == "SelectTargets" and chosen:
+            from arenamcp.self_harm_guard import lethal_friendly_damage
+
+            acknowledgments = data.get("target_controllers") or {}
+            exceptions = data.get("unusual_target_reasons") or {}
+            acknowledgments = acknowledgments if isinstance(acknowledgments, dict) else {}
+            exceptions = exceptions if isinstance(exceptions, dict) else {}
+            unsafe = lethal_friendly_damage(
+                game_state,
+                self._decision_source_oracle(decision, game_state),
+                chosen,
+                kicked=bool(self._recorded_kick(game_state)),
+                justifications={
+                    oid: reason for oid, reason in exceptions.items() if acknowledgments.get(oid) == "self"
+                },
+            )
+            if unsafe:
+                return False
+        return True
+
+    def _proactive_fallback_pick(
+        self, decision: Any, game_state: dict[str, Any]
+    ) -> tuple[list[str], str] | None:
+        """Safe proactive land or on-curve creature/planeswalker fallback on our main phase.
+
+        Used only when the LLM genuinely failed and board-math / line_search did
+        not produce a cast: avoids blindly passing away turns when we have a safe
+        land drop or payable non-self-harm threat, while never forcing casts on
+        the opponent's turn, with a non-empty stack, or for reactive/harmful/X spells.
+        """
+        if decision.request_type != "ActionsAvailable" or not _own_main_phase_with_empty_stack(game_state):
+            return None
+        from arenamcp.board_assessment import has_unmodelled_additional_cost, option_role
+        from arenamcp.board_math_picks import (
+            _creature_stat_tiebreak,
+            _has_mandatory_cast_or_etb_target,
+            _is_holdable_flash_creature,
+            untapped_land_drop,
+        )
+        from arenamcp.cast_notes import unpayable_graveyard_flashback
+        from arenamcp.mana import mana_cost_to_cmc
+        from arenamcp.play_safety import unsafe_play_reason
+
+        options = [option for option in decision.options if option.payable is not False]
+        lands = [
+            option
+            for option in options
+            if (option.meta or {}).get("actionType") == "ActionType_Play"
+            and not self._should_hold_bluff_land(option, game_state)
+        ]
+        if lands:
+            pick = (
+                next((option for option in lands if untapped_land_drop(game_state, [option])), None)
+                or lands[0]
+            )
+            card = find_source(game_state, pick.meta or {})
+            name = str(card.get("name") or _option_text(decision, pick.option_id))
+            return [pick.option_id], f"proactive fallback: playing {name} instead of passing"
+
+        phase_norm = str((game_state.get("turn") or {}).get("phase") or "").lower().replace("_", "")
+        in_main2 = "main2" in phase_norm
+        candidates: list[tuple[tuple[int, int], Any, str]] = []
+        for option in options:
+            meta = option.meta or {}
+            if option.payable is not True or meta.get("actionType") != "ActionType_Cast":
+                continue
+            card = find_source(game_state, meta)
+            name = str(card.get("name") or "")
+            cost = str(card.get("mana_cost") or "")
+            if not name or "{x}" in cost.lower():
+                continue
+            if has_unmodelled_additional_cost(card):
+                continue
+            if unsafe_play_reason(game_state, card, "ActionType_Cast", meta):
+                continue
+            if (
+                "flash" in re.sub(r"\([^()]*\)", "", str(card.get("oracle_text") or "")).lower()
+                and unpayable_graveyard_flashback(game_state, card, meta) is not None
+            ):
+                continue
+            try:
+                role = option_role(option, game_state)
+            except Exception:
+                role = "other"
+            if role not in ("creature", "planeswalker"):
+                continue
+            if _is_holdable_flash_creature(card, role):
+                continue
+            if _has_mandatory_cast_or_etb_target(card):
+                continue
+            if in_main2 and self._LEAVES_AT_END_RE.search(str(card.get("oracle_text") or "")):
+                continue
+            cmc = mana_cost_to_cmc(cost)
+            candidates.append(((cmc, _creature_stat_tiebreak(card)), option, name))
+        if not candidates:
+            return None
+        _, best_option, best_name = max(candidates, key=lambda item: item[0])
+        return [
+            best_option.option_id
+        ], f"proactive fallback: deploying safe threat {best_name} instead of passing"
 
     def _second_look(
         self,
@@ -5757,6 +5924,24 @@ class ActionPlanner(_ActionLegalityMixin):
                 )
             )
         except Exception as error:
+            if (
+                not (set(kinds) & self._HARD_SECOND_LOOK_CONCERNS)
+                and not is_decision_cancelled_error(error)
+                and self._is_valid_non_self_harm_leg1(decision, game_state, chosen, data)
+            ):
+                trace["second_look"] = {
+                    "concerns": [text for _kind, text in concerns],
+                    "first": chosen,
+                    "final": chosen,
+                    "fallback": "preserved_leg1",
+                    "error": str(error)[:120],
+                }
+                logger.warning(
+                    "typed-decision: second look failed (%s); preserving valid Leg-1 choice %s",
+                    str(error)[:120],
+                    chosen,
+                )
+                return data, chosen
             trace["second_look"] = {
                 "concerns": [text for _kind, text in concerns],
                 "first": chosen,
@@ -6242,6 +6427,456 @@ class ActionPlanner(_ActionLegalityMixin):
             )
         return notes
 
+    _PROACTIVE_ARCHETYPE_RE = re.compile(
+        r"\b(?:aggro|burn|rdw|red\s+deck\s+wins|mono-?red|prowess|auras?|tokens?|weenie|"
+        r"beatdown|midrange|ramp|go-?wide|zoo|stompy|sligh|tempo\s+aggro|"
+        r"role:\s*(?:aggressor|beatdown|race))\b",
+        re.IGNORECASE,
+    )
+    _CONTROL_ARCHETYPE_RE = re.compile(
+        r"\b(?:draw-?go|hard\s+control|azorius\s+control|dimir\s+control|esper\s+control|"
+        r"jeskai\s+control|control\s+deck|role:\s*control)\b",
+        re.IGNORECASE,
+    )
+    _DECK_MANA_SINK_RE = re.compile(
+        r"\b(?:kicker|multikicker|offspring|spree|squad|overload|buyback|flashback|escape|"
+        r"harmonize|level\s+up|monstrosity|adapt|exhaust|plot|foretell|retrace|jump-?start)\b",
+        re.IGNORECASE,
+    )
+    _INSTANT_INTERACTION_RE = re.compile(
+        r"\b(?:counter\s+target|destroy\s+target|exile\s+target|deals?\s+\d+\s+damage|"
+        r"return\s+target|tap\s+target|hexproof|indestructible|protection\s+from|"
+        r"phase\s+out|fight\s+target|gets?\s+[+-]\d+/[+-]\d+)\b",
+        re.IGNORECASE,
+    )
+    _X_TOKEN_CREATE_RE = re.compile(
+        r"\bcreate\s+(?:x|twice\s+x|that\s+many)\b[^.\n]*\bcreature\s+tokens?\b",
+        re.IGNORECASE,
+    )
+    _ETB_TOKEN_PAYOFF_RE = re.compile(
+        r"\bwhenever\s+(?:a|an|another|one\s+or\s+more)\s+"
+        r"(?:non\w+\s+)?(?:creature|token)s?\s+(?:you\s+control\s+)?enters?\b",
+        re.IGNORECASE,
+    )
+    _ATTACK_GO_WIDE_PAYOFF_RE = re.compile(
+        r"\b(?:whenever\s+(?:you\s+attack|one\s+or\s+more\s+creatures?\s+you\s+control\s+attack|"
+        r"a\s+creature\s+you\s+control\s+attacks)|"
+        r"(?:other\s+)?creatures?\s+you\s+control\s+get\s+\+\d+/\+\d+)\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _life_totals(game_state: dict[str, Any]) -> tuple[int | None, int | None]:
+        our_life = opp_life = None
+        local = _local_seat(game_state)
+        for player in game_state.get("players") or []:
+            if not isinstance(player, dict) or player.get("life_total") is None:
+                continue
+            life = _as_int(player.get("life_total"))
+            if player.get("is_local") or (local is not None and player.get("seat_id") == local):
+                our_life = life
+            else:
+                opp_life = life
+        return our_life, opp_life
+
+    def _board_power_summary(self, game_state: dict[str, Any]) -> tuple[int, int, int, int, bool]:
+        """Return ``(our_creatures, our_power, opp_creatures, opp_power, opp_has_nonland)``."""
+        local = _local_seat(game_state)
+        if local is None:
+            return 0, 0, 0, 0, False
+        our_count = our_power = opp_count = opp_power = 0
+        opp_has_nonland = False
+        for card in game_state.get("battlefield") or []:
+            if not isinstance(card, dict):
+                continue
+            ctrl = card.get("controller_seat_id")
+            if ctrl is None:
+                ctrl = card.get("owner_seat_id")
+            types = card.get("card_types") or []
+            type_line = str(card.get("type_line") or "").lower()
+            is_land = "CardType_Land" in types or "land" in type_line
+            is_cre = "CardType_Creature" in types or "creature" in type_line
+            if ctrl == local:
+                if is_cre:
+                    our_count += 1
+                    try:
+                        our_power += max(0, int(float(card.get("power") or 0)))
+                    except (TypeError, ValueError):
+                        pass
+            else:
+                if not is_land:
+                    opp_has_nonland = True
+                if is_cre:
+                    opp_count += 1
+                    try:
+                        opp_power += max(0, int(float(card.get("power") or 0)))
+                    except (TypeError, ValueError):
+                        pass
+        return our_count, our_power, opp_count, opp_power, opp_has_nonland
+
+    def _behind_on_board_or_race(self, game_state: dict[str, Any]) -> bool:
+        """True when we are trailing on creature power, board presence, or life race."""
+        our_count, our_power, opp_count, opp_power, _opp_nonland = self._board_power_summary(game_state)
+        if opp_power > our_power or (opp_count > 0 and our_count == 0):
+            return True
+        our_life, opp_life = self._life_totals(game_state)
+        if our_life is not None and opp_power > 0 and our_life <= opp_power + 4:
+            return True
+        if our_life is not None and opp_life is not None:
+            if opp_power > 0 and our_life <= opp_life - 4:
+                return True
+            if our_life <= 10 and our_life < opp_life:
+                return True
+        return False
+
+    def _has_commander_tax_exposure(self, game_state: dict[str, Any], local: Any) -> bool:
+        """True in Brawl/Commander games where additional lands help pay commander tax."""
+        fmt = " ".join(
+            str(game_state.get(key) or "") for key in ("format_name", "event_id", "event_name")
+        ).lower()
+        if "brawl" in fmt or "commander" in fmt:
+            return True
+        for player in game_state.get("players") or []:
+            if not isinstance(player, dict):
+                continue
+            if player.get("is_local") or player.get("seat_id") == local:
+                if player.get("commander_grp_ids") or player.get("commander_instance_ids"):
+                    return True
+        zones = game_state.get("zones") if isinstance(game_state.get("zones"), dict) else {}
+        for cmd in (*(game_state.get("command") or ()), *(zones.get("command") or ())):
+            if not isinstance(cmd, dict):
+                continue
+            owner = cmd.get("owner_seat_id")
+            if owner is None:
+                owner = cmd.get("controller_seat_id")
+            if owner in (None, local):
+                return True
+        for zone_name in ("battlefield", "graveyard", "exile"):
+            for card in game_state.get(zone_name) or []:
+                if not isinstance(card, dict) or not card.get("is_commander"):
+                    continue
+                owner = card.get("owner_seat_id")
+                if owner is None:
+                    owner = card.get("controller_seat_id")
+                if owner in (None, local):
+                    return True
+        return False
+
+    def _deck_catalog_entries(self, game_state: dict[str, Any]) -> list[tuple[dict[str, Any], int]]:
+        """Best-effort list of ``(card_dict, copy_count)`` from state/playbook deck metadata."""
+        catalog = game_state.get("deck_catalog")
+        if not isinstance(catalog, dict) or not catalog:
+            try:
+                playbook = self._deck_playbook()
+                raw_cat = getattr(playbook, "catalog", None) if playbook is not None else None
+                if isinstance(raw_cat, dict) and raw_cat:
+                    catalog = raw_cat
+            except Exception:
+                catalog = None
+        if isinstance(catalog, dict) and catalog:
+            counts: dict[int, int] = {}
+            for entry in game_state.get("deck_cards") or ():
+                if isinstance(entry, int):
+                    counts[entry] = counts.get(entry, 0) + 1
+            result: list[tuple[dict[str, Any], int]] = []
+            for key, card in catalog.items():
+                if not isinstance(card, dict):
+                    continue
+                gid = _as_int(key)
+                copies = counts.get(gid, 1) if gid is not None and counts else 1
+                result.append((card, max(1, copies)))
+            return result
+        deck_cards = game_state.get("deck_cards") or ()
+        if deck_cards and all(isinstance(c, dict) for c in deck_cards):
+            return [(c, 1) for c in deck_cards]
+        return []
+
+    def _should_hold_bluff_land(self, option: Any, game_state: dict[str, Any]) -> bool:
+        """Narrow bluff-land hold: never hold in aggro/midrange, behind on board, Brawl, or with sinks."""
+        from arenamcp.landfall_order import superfluous_bluff_land
+        from arenamcp.mana import mana_cost_to_cmc
+
+        if not superfluous_bluff_land(option, game_state):
+            return False
+        local = _local_seat(game_state)
+        if local is None:
+            return False
+        if self._has_commander_tax_exposure(game_state, local):
+            return False
+
+        battlefield = [c for c in game_state.get("battlefield") or [] if isinstance(c, dict)]
+        n_lands = sum(
+            1
+            for c in battlefield
+            if (
+                c.get("controller_seat_id")
+                if c.get("controller_seat_id") is not None
+                else c.get("owner_seat_id")
+            )
+            == local
+            and (
+                "CardType_Land" in (c.get("card_types") or [])
+                or "land" in str(c.get("type_line") or "").lower()
+            )
+        )
+        if n_lands < 6:
+            return False
+
+        our_count, our_power, opp_count, opp_power, opp_has_nonland = self._board_power_summary(game_state)
+        if opp_power > our_power or (opp_count > 0 and our_count == 0):
+            return False
+        our_life, opp_life = self._life_totals(game_state)
+        if our_life is not None and opp_life is not None and our_life < opp_life and opp_has_nonland:
+            return False
+
+        # Never hold a land when visible owned zones contain an X-spell or high-MV card.
+        for zone_name in ("battlefield", "graveyard", "exile"):
+            for card in game_state.get(zone_name) or []:
+                if not isinstance(card, dict):
+                    continue
+                owner = card.get("controller_seat_id")
+                if owner is None:
+                    owner = card.get("owner_seat_id")
+                if owner != local:
+                    continue
+                cost = str(card.get("mana_cost") or "")
+                if "{x}" in cost.lower():
+                    return False
+                if cost and mana_cost_to_cmc(cost) > n_lands:
+                    return False
+
+        # Inspect deck catalog: disable bluff holds for X-spells, sinks, top-end > n_lands,
+        # proactive/creature-heavy decks (>40% creatures), or decks with zero instant interaction.
+        entries = self._deck_catalog_entries(game_state)
+        if entries:
+            nonland_copies = creature_copies = instant_interaction_copies = 0
+            for card, copies in entries:
+                type_line = str(card.get("type_line") or "").lower()
+                is_land_only = "land" in type_line and " // " not in str(card.get("name") or "")
+                if is_land_only:
+                    continue
+                cost = str(card.get("mana_cost") or "")
+                oracle = str(card.get("oracle_text") or "")
+                if "{x}" in cost.lower() or (cost and mana_cost_to_cmc(cost) > n_lands):
+                    return False
+                if self._DECK_MANA_SINK_RE.search(oracle):
+                    return False
+                nonland_copies += copies
+                if "creature" in type_line:
+                    creature_copies += copies
+                if (
+                    "instant" in type_line or "flash" in oracle.lower()
+                ) and self._INSTANT_INTERACTION_RE.search(oracle):
+                    instant_interaction_copies += copies
+            if nonland_copies >= 6 and (
+                creature_copies / nonland_copies > 0.40 or instant_interaction_copies == 0
+            ):
+                return False
+
+        # Check plan / deck strategy text for proactive/aggro/midrange archetype cues.
+        strategy_parts: list[str] = []
+        plan_text = self._plan_text_now(game_state)
+        if plan_text:
+            strategy_parts.append(plan_text)
+        provider = getattr(self, "_deck_strategy_fn", None)
+        if callable(provider):
+            try:
+                strat = provider()
+                if isinstance(strat, str) and strat:
+                    strategy_parts.append(strat)
+            except Exception:
+                pass
+        playbook = self._deck_playbook()
+        if playbook is not None and isinstance(getattr(playbook, "data", None), dict):
+            pb_plan = playbook.data.get("plan")
+            if isinstance(pb_plan, str) and pb_plan:
+                strategy_parts.append(pb_plan)
+        archetype_text = "\n".join(strategy_parts)
+        if (
+            archetype_text
+            and self._PROACTIVE_ARCHETYPE_RE.search(archetype_text)
+            and not self._CONTROL_ARCHETYPE_RE.search(archetype_text)
+        ):
+            return False
+
+        return True
+
+    def _held_spell_turns_map(self) -> dict[tuple[Any, str], set[int]]:
+        turns = getattr(self, "_held_spell_turns", None)
+        if not isinstance(turns, dict):
+            turns = {}
+            self._held_spell_turns = turns
+        return turns
+
+    def _note_spell_held_this_turn(self, game_state: dict[str, Any], card_name: str) -> None:
+        turn_num = _as_int((game_state.get("turn") or {}).get("turn_number"))
+        key_name = str(card_name or "").strip().casefold()
+        if turn_num is None or turn_num <= 0 or not key_name:
+            return
+        match_id = game_state.get("match_id")
+        store = self._held_spell_turns_map()
+        if match_id is not None and len(store) > 64:
+            for existing_key in [k for k in store if k[0] != match_id]:
+                store.pop(existing_key, None)
+        store.setdefault((match_id, key_name), set()).add(turn_num)
+
+    def _clear_spell_held_turns(self, game_state: dict[str, Any], card_name: str) -> None:
+        key_name = str(card_name or "").strip().casefold()
+        if not key_name:
+            return
+        self._held_spell_turns_map().pop((game_state.get("match_id"), key_name), None)
+
+    def _prior_held_turn_count(self, game_state: dict[str, Any], card_name: str) -> int:
+        turn_num = _as_int((game_state.get("turn") or {}).get("turn_number"))
+        key_name = str(card_name or "").strip().casefold()
+        if turn_num is None or turn_num <= 0 or not key_name:
+            return 0
+        recorded = self._held_spell_turns_map().get((game_state.get("match_id"), key_name))
+        if not recorded:
+            return 0
+        return sum(1 for prior_turn in recorded if prior_turn < turn_num)
+
+    def _record_spell_hold_outcome(
+        self, decision: Any, game_state: dict[str, Any], chosen: list[str]
+    ) -> None:
+        """Track consecutive turns a payable spell is passed over on our main phase."""
+        if getattr(
+            decision, "request_type", None
+        ) != "ActionsAvailable" or not _own_main_phase_with_empty_stack(game_state):
+            return
+        if chosen == ["pass"]:
+            for option in getattr(decision, "options", ()) or ():
+                meta = getattr(option, "meta", None) or {}
+                if (
+                    getattr(option, "payable", None) is not True
+                    or meta.get("actionType") != "ActionType_Cast"
+                ):
+                    continue
+                card = find_source(game_state, meta) or {}
+                name = str(card.get("name") or "")
+                if name:
+                    self._note_spell_held_this_turn(game_state, name)
+            return
+        for oid in chosen or ():
+            opt = decision.find(oid) if hasattr(decision, "find") else None
+            meta = getattr(opt, "meta", None) or {}
+            if meta.get("actionType") == "ActionType_Cast":
+                card = find_source(game_state, meta) or {}
+                name = str(card.get("name") or "")
+                if name:
+                    self._clear_spell_held_turns(game_state, name)
+
+    def _tempo_decay_notes(self, decision: Any, game_state: dict[str, Any]) -> list[str]:
+        """Warn against hoarding payable spells across 2+ consecutive turns (or 1+ when behind)."""
+        if getattr(
+            decision, "request_type", None
+        ) != "ActionsAvailable" or not _own_main_phase_with_empty_stack(game_state):
+            return []
+        behind = self._behind_on_board_or_race(game_state)
+        notes: list[str] = []
+        seen: set[str] = set()
+        for option in getattr(decision, "options", ()) or ():
+            meta = getattr(option, "meta", None) or {}
+            if getattr(option, "payable", None) is not True or meta.get("actionType") != "ActionType_Cast":
+                continue
+            card = find_source(game_state, meta) or {}
+            name = str(card.get("name") or "")
+            if not name or name.casefold() in seen:
+                continue
+            prior = self._prior_held_turn_count(game_state, name)
+            if prior >= 2 or (prior >= 1 and behind):
+                seen.add(name.casefold())
+                urgency = (
+                    "while you are behind on board or life" if behind else "while passing away mana and tempo"
+                )
+                notes.append(
+                    f"TEMPO DECAY: {name} ({option.option_id}) has been held across {prior} prior turn(s) "
+                    f"{urgency}. Do not hoard tricks, protection, removal, or X-spells indefinitely; "
+                    "cast it now for board impact, damage, or triggers unless casting it is clearly harmful."
+                )
+        return notes
+
+    def _proactive_x_token_notes(self, decision: Any, game_state: dict[str, Any]) -> list[str]:
+        """Prompt hint when a payable X>=1 token spell triggers active board/ETB/haste payoffs."""
+        if getattr(
+            decision, "request_type", None
+        ) != "ActionsAvailable" or not _own_main_phase_with_empty_stack(game_state):
+            return []
+        local = _local_seat(game_state)
+        if local is None:
+            return []
+        turn_num = _as_int((game_state.get("turn") or {}).get("turn_number"))
+        phase_norm = str((game_state.get("turn") or {}).get("phase") or "").lower().replace("_", "")
+        in_main1 = "main1" in phase_norm
+        our_perms = [
+            c
+            for c in game_state.get("battlefield") or []
+            if isinstance(c, dict)
+            and (
+                c.get("controller_seat_id")
+                if c.get("controller_seat_id") is not None
+                else c.get("owner_seat_id")
+            )
+            == local
+        ]
+        etb_payoffs: list[str] = []
+        attack_payoffs: list[str] = []
+        sick_attackers: list[str] = []
+        for perm in our_perms:
+            pname = str(perm.get("name") or "")
+            oracle = re.sub(r"\([^)]*\)", " ", str(perm.get("oracle_text") or ""))
+            if pname and self._ETB_TOKEN_PAYOFF_RE.search(oracle):
+                etb_payoffs.append(pname)
+            elif pname and self._ATTACK_GO_WIDE_PAYOFF_RE.search(oracle):
+                attack_payoffs.append(pname)
+            types = perm.get("card_types") or []
+            is_cre = "CardType_Creature" in types or "creature" in str(perm.get("type_line") or "").lower()
+            if (
+                in_main1
+                and is_cre
+                and not perm.get("is_tapped")
+                and turn_num is not None
+                and _as_int(perm.get("turn_entered_battlefield")) == turn_num
+                and "haste" not in oracle.lower()
+                and pname
+            ):
+                sick_attackers.append(pname)
+        notes: list[str] = []
+        for option in getattr(decision, "options", ()) or ():
+            meta = getattr(option, "meta", None) or {}
+            if getattr(option, "payable", None) is not True or meta.get("actionType") != "ActionType_Cast":
+                continue
+            card = find_source(game_state, meta) or {}
+            cost = str(card.get("mana_cost") or "")
+            if "{x}" not in cost.lower():
+                continue
+            oracle = re.sub(r"\([^)]*\)", " ", str(card.get("oracle_text") or ""))
+            if not self._X_TOKEN_CREATE_RE.search(oracle):
+                continue
+            max_x = self._payable_cast_max_x(game_state, card, option)
+            if max_x is None or max_x < 1:
+                continue
+            payoffs: list[str] = []
+            payoffs.extend(dict.fromkeys(etb_payoffs))
+            grants_haste = "creatures you control gain haste" in oracle.lower()
+            if in_main1 and grants_haste:
+                payoffs.extend(p for p in dict.fromkeys(attack_payoffs) if p not in payoffs)
+                if sick_attackers:
+                    payoffs.append(f"haste for {', '.join(list(dict.fromkeys(sick_attackers))[:2])}")
+            elif attack_payoffs and any(
+                "get +" in str(p.get("oracle_text") or "").lower() for p in our_perms
+            ):
+                payoffs.extend(p for p in dict.fromkeys(attack_payoffs) if p not in payoffs)
+            if not payoffs:
+                continue
+            name = str(card.get("name") or option.label or "this X spell")
+            notes.append(
+                f"PROACTIVE X-TOKEN PAYOFF: {name} ({option.option_id}) is payable now for X={max_x} (>= 1) "
+                f"and triggers/enables {', '.join(payoffs[:4])}. Prefer deploying it for immediate value "
+                "instead of passing away turns waiting for a bigger X."
+            )
+        return notes
+
     def _hold_main_phase_burn(self, decision: Any, game_state: dict[str, Any]) -> tuple[Any, list[str]]:
         """Our main phase: burn whose cast now gains nothing comes off the menu.
 
@@ -6286,7 +6921,6 @@ class ActionPlanner(_ActionLegalityMixin):
             )
             from arenamcp.combat_keywords import is_creature_now
             from arenamcp.decision_memory import burn_combo_for, burn_kills_nothing, burn_reach
-            from arenamcp.landfall_order import superfluous_bluff_land
             from arenamcp.mulligan_policy import hand_card
 
             if not stack_is_ours_or_benign(game_state):
@@ -6318,7 +6952,7 @@ class ActionPlanner(_ActionLegalityMixin):
             for option in decision.options:
                 meta = option.meta or {}
                 if meta.get("actionType") in LAND_PLAY_ACTION_TYPES:
-                    if superfluous_bluff_land(option, game_state):
+                    if self._should_hold_bluff_land(option, game_state):
                         card = find_source(game_state, meta) or {}
                         bluff_lands.append((option, card))
                     continue
@@ -6438,6 +7072,62 @@ class ActionPlanner(_ActionLegalityMixin):
                         why,
                     )
                     sweepers = []
+            # Phase 1 tempo-decay: stop hoarding held spells across 3+ consecutive turns
+            # (or 2+ turns while behind on board/life), and release a lifelink removal aura
+            # when critically behind on life with a live creature carrier.
+            behind = self._behind_on_board_or_race(game_state)
+            our_life, opp_life = self._life_totals(game_state)
+            our_count, _our_power, _opp_count, _opp_power, _opp_nonland = self._board_power_summary(
+                game_state
+            )
+
+            def _should_decay_release(card: dict, *, allow_lifelink_emergency: bool = False) -> bool:
+                name = str(card.get("name") or "")
+                prior = self._prior_held_turn_count(game_state, name)
+                if prior >= 2 or (prior >= 1 and behind):
+                    logger.info(
+                        "Tempo decay: releasing %s from hold (held across %d prior turn(s)%s)",
+                        name,
+                        prior,
+                        ", behind on board/life" if behind else "",
+                    )
+                    return True
+                if (
+                    allow_lifelink_emergency
+                    and our_count > 0
+                    and our_life is not None
+                    and opp_life is not None
+                    and our_life <= 10
+                    and our_life < opp_life
+                    and "lifelink" in str(card.get("oracle_text") or "").lower()
+                ):
+                    logger.info(
+                        "Tempo decay: releasing lifelink aura %s while behind on life (%d vs %d)",
+                        name,
+                        our_life,
+                        opp_life,
+                    )
+                    return True
+                return False
+
+            if instants:
+                instants = [(o, c) for o, c in instants if not _should_decay_release(c)]
+            if sweepers:
+                sweepers = [(o, c) for o, c in sweepers if not _should_decay_release(c)]
+            if wasted_removal_auras:
+                wasted_removal_auras = [
+                    (o, c)
+                    for o, c in wasted_removal_auras
+                    if not _should_decay_release(c, allow_lifelink_emergency=True)
+                ]
+            if disposable_token_removals:
+                disposable_token_removals = [
+                    (o, c, t) for o, c, t in disposable_token_removals if not _should_decay_release(c)
+                ]
+            for _o, _c in (*instants, *sweepers, *wasted_removal_auras):
+                self._note_spell_held_this_turn(game_state, str(_c.get("name") or ""))
+            for _o, _c, _t in disposable_token_removals:
+                self._note_spell_held_this_turn(game_state, str(_c.get("name") or ""))
         except Exception as error:  # the hold never blocks a decision
             logger.debug("instant-timing hold skipped: %s", error)
             return decision, []
@@ -10645,10 +11335,18 @@ class ActionPlanner(_ActionLegalityMixin):
         lines.extend(commander_sacrifice_context(game_state, decision))
         lines.extend(timing_notes(decision, game_state))
         from arenamcp.land_intent import land_payment_notes
-        from arenamcp.landfall_order import bluff_land_notes
+        from arenamcp.landfall_order import bluff_land_notes, superfluous_bluff_land
 
         lines.extend(land_payment_notes(decision, game_state))
-        lines.extend(bluff_land_notes(decision, game_state))
+        if any(self._should_hold_bluff_land(o, game_state) for o in decision.options):
+            lines.extend(bluff_land_notes(decision, game_state))
+        suppress_pass_bluff_tag = any(
+            o.payable is not False
+            and (o.meta or {}).get("actionType") == "ActionType_Play"
+            and superfluous_bluff_land(o, game_state)
+            and not self._should_hold_bluff_land(o, game_state)
+            for o in decision.options
+        )
         lines.extend(getattr(self, "_land_strand_notes", ()))
         from arenamcp.sequence_value import sequence_value_notes, sequence_values
 
@@ -10818,10 +11516,11 @@ class ActionPlanner(_ActionLegalityMixin):
                 if not shared_payment_note:
                     note += " (overrides estimates from visible lands or commander tax)"
             if line_source is not None and o.payable is not False:
-                tag = self._line_tag(line_source, o, tag_state, unmodelled)
-                if tag:
-                    note += f"  {tag}"
-                    line_tags[o.option_id] = tag
+                if not (suppress_pass_bluff_tag and o.option_id == "pass"):
+                    tag = self._line_tag(line_source, o, tag_state, unmodelled)
+                    if tag:
+                        note += f"  {tag}"
+                        line_tags[o.option_id] = tag
             if o.meta.get("actionType") == "ActionType_Cast" and o.meta.get("instanceId") in commander_ids:
                 note += "  [YOUR COMMANDER — command zone]"
             if "weight" in o.meta:
@@ -11016,6 +11715,10 @@ class ActionPlanner(_ActionLegalityMixin):
             lines.insert(lines.index("OPTIONS:"), activation_note)
         for pump_hint in self._unblocked_combat_pump_notes(decision, game_state):
             lines.insert(lines.index("OPTIONS:"), pump_hint)
+        for decay_note in self._tempo_decay_notes(decision, game_state):
+            lines.insert(lines.index("OPTIONS:"), decay_note)
+        for x_note in self._proactive_x_token_notes(decision, game_state):
+            lines.insert(lines.index("OPTIONS:"), x_note)
         if decision.request_type == "SelectTargets":
             # The cast step's reason and the line's target (2026-10-19 10:13:47, match 1e4ccb0c).
             intent_note = self._cast_intent_note(decision, game_state)
@@ -11636,17 +12339,53 @@ class ActionPlanner(_ActionLegalityMixin):
                         + " ".join(text for _kind, text in concerns)
                         + " Choose again: the same option only with a concrete reason that answers this."
                     )
-                data, chosen = parse(
+            except Exception:
+                rejected = set(self._last_decision_trace.get("outcome_rejected_ids") or [])
+                self._last_decision_trace["outcome_rejected_ids"] = sorted(rejected | set(preferred))
+                raise
+            try:
+                promoted_data, promoted_chosen = parse(
                     ask(
                         user_message + reconsider,
                         effort="high",
                         budget=max(0, decision_deadline - time.monotonic()),
                     )
                 )
-            except Exception:
-                rejected = set(self._last_decision_trace.get("outcome_rejected_ids") or [])
-                self._last_decision_trace["outcome_rejected_ids"] = sorted(rejected | set(preferred))
-                raise
+                if (
+                    not concerns
+                    and not decision.selection_is_valid(promoted_chosen)
+                    and self._is_valid_non_self_harm_leg1(decision, game_state, preferred, data)
+                ):
+                    self._last_decision_trace["pivotal_thinking"].update(
+                        promotion_fallback="preserved_leg1",
+                        promotion_error="invalid promoted selection",
+                    )
+                    logger.warning(
+                        "typed-decision: E4 promotion returned invalid selection %s; preserving valid Leg-1 %s",
+                        promoted_chosen,
+                        preferred,
+                    )
+                else:
+                    data, chosen = promoted_data, promoted_chosen
+            except Exception as error:
+                if (
+                    not concerns
+                    and not is_decision_cancelled_error(error)
+                    and self._is_valid_non_self_harm_leg1(decision, game_state, preferred, data)
+                ):
+                    self._last_decision_trace["pivotal_thinking"].update(
+                        promotion_fallback="preserved_leg1",
+                        promotion_error=str(error)[:160],
+                    )
+                    logger.warning(
+                        "typed-decision: E4 promotion call failed (%s); preserving valid Leg-1 choice %s",
+                        str(error)[:160],
+                        preferred,
+                    )
+                else:
+                    rejected = set(self._last_decision_trace.get("outcome_rejected_ids") or [])
+                    self._last_decision_trace["outcome_rejected_ids"] = sorted(rejected | set(preferred))
+                    raise
             answered_high = bool(e4_budget.high_calls)
         self._note_llm_cache_metrics()
         reversed_record = self._memory().reversal(game_state, decision, chosen)

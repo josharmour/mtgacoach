@@ -426,8 +426,10 @@ class AutopilotEngine(
             set_per_turn = getattr(mgr, "set_turn_decisions_source", None)
             if callable(per_turn) and callable(set_per_turn):
                 set_per_turn(per_turn)
-            # A decision call cancels an in-flight reform rather than sharing the server with it.
-            yield_fn = getattr(mgr, "yield_for_decision", None)
+            # A live decision preempts any in-flight reform rather than sharing the server with it.
+            yield_fn = getattr(mgr, "cancel_in_flight_for_decision", None) or getattr(
+                mgr, "yield_for_decision", None
+            )
             set_yield = getattr(self._planner, "set_background_yield", None)
             if callable(yield_fn) and callable(set_yield):
                 set_yield(yield_fn)
@@ -449,6 +451,16 @@ class AutopilotEngine(
             mgr.request_reform(game_state, on_updated=updated)
         except Exception as error:
             logger.debug("game-plan refresh skipped: %s", error)
+
+    def _preempt_background_plan_for_decision(self) -> None:
+        """Preempt any in-flight background game-plan reform before a live decision begins."""
+        mgr = getattr(self, "_game_plan_mgr", None)
+        cancel_fn = getattr(mgr, "cancel_in_flight_for_decision", None)
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception as error:
+                logger.debug("background plan preemption skipped: %s", error)
 
     def _announce_submitted_action(self, action: GameAction, game_state: dict[str, Any]) -> None:
         """Narrate the accepted submission, after live guards and any override."""
@@ -4208,6 +4220,7 @@ class AutopilotEngine(
             if callable(set_corr):
                 set_corr(corr_id)
             try:
+                self._preempt_background_plan_for_decision()
                 plan = self._plan_with_trace(game_state, trigger, legal_actions, decision_context)
             finally:
                 if callable(set_corr):
@@ -5871,6 +5884,7 @@ class AutopilotEngine(
                 # The witness belongs only to this call and its original poll.
                 if sole_pass is not None:
                     game_state["_native_sole_pass_request"] = sole_pass
+                self._preempt_background_plan_for_decision()
                 option_ids = self._planner.plan_decision_options(decision, game_state)
         finally:
             game_state.pop("_native_sole_pass_request", None)

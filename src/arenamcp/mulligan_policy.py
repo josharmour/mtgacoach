@@ -93,6 +93,9 @@ class HandCard:
     alt_costs: tuple[tuple[int, tuple[frozenset[str], ...]], ...] = ()
     fetches_basic: bool = False
     one_drop_needs_carrier: bool = False
+    # Non-creature, non-planeswalker removal permanent (e.g. Seam Rip / Portable Hole):
+    # reactive ETB exile/destroy rather than proactive board development.
+    is_reactive_permanent: bool = False
 
 
 # A spell that can kill or stop a creature: damage it can aim at one (or at
@@ -197,6 +200,25 @@ def _develops_mana(text: str) -> bool:
 def _is_permanent(card: HandCard) -> bool:
     """Stays on the battlefield: not an instant or sorcery."""
     return not re.search(r"\binstant\b|\bsorcery\b", card.type_line.lower())
+
+
+_REACTIVE_PERMANENT_REMOVAL_RE = re.compile(
+    r"\b(?:exile|destroy) target (?:[\w-]+ )*?"
+    r"(?:creature|nonland permanent|permanent|artifact|enchantment|planeswalker)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_reactive_permanent(types: str, text: str, *, makes_carrier: bool, develops_mana: bool) -> bool:
+    """True for non-creature/non-planeswalker ETB-removal permanents (e.g. Seam Rip, Portable Hole)."""
+    if makes_carrier or develops_mana:
+        return False
+    if any(t in types for t in ("instant", "sorcery", "creature", "planeswalker", "land", "battle")):
+        return False
+    if "enchantment" not in types and "artifact" not in types:
+        return False
+    stripped = re.sub(r"\([^()]*\)", " ", str(text or ""))
+    return bool(_REACTIVE_PERMANENT_REMOVAL_RE.search(stripped))
 
 
 _BASIC_FETCH_LAND = re.compile(
@@ -439,6 +461,8 @@ def hand_card(card: dict) -> HandCard:
             for face in adv_faces
         ):
             one_drop_needs_carrier = True
+    makes_carrier = resolves_to_creature(card)
+    develops_mana = False if is_land else _develops_mana(text)
     return HandCard(
         instance_id=int(card.get("instance_id") or 0),
         name=str(card.get("name") or "?"),
@@ -453,11 +477,16 @@ def hand_card(card: dict) -> HandCard:
         rarity=_rarity(card),
         role=0.0 if is_land else _role_value(text.lower(), types, instant_speed),
         needs_carrier=needs_carrier,
-        makes_carrier=resolves_to_creature(card),
-        makes_mana_or_finds_land=False if is_land else _develops_mana(text),
+        makes_carrier=makes_carrier,
+        makes_mana_or_finds_land=develops_mana,
         alt_costs=alt_costs,
         fetches_basic=fetches_basic,
         one_drop_needs_carrier=one_drop_needs_carrier,
+        is_reactive_permanent=(
+            False
+            if is_land
+            else _is_reactive_permanent(types, text, makes_carrier=makes_carrier, develops_mana=develops_mana)
+        ),
     )
 
 
@@ -818,24 +847,87 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
     if keep_size == 6 and lands in (0, 7):
         return "mulligan", f"{lands} lands in the 7 shown: unkeepable even at 6"
 
-    if (
-        keep_size in (7, 6, None)
-        and sum(card.needs_carrier for card in kept) >= 2
-        and not any(card.makes_carrier for card in early)
-    ):
+    has_early_carrier = any(card.makes_carrier for card in early)
+    if keep_size in (7, None) and any(card.needs_carrier for card in kept) and not has_early_carrier:
+        return None  # carrier-less auras/tricks on 7 need strategic LLM evaluation
+    if keep_size == 6 and sum(card.needs_carrier for card in kept) >= 2 and not has_early_carrier:
         return None  # dependent payoffs need strategic evaluation, not a mana-only auto-keep
     if keep_size in (7, None):
-        if 3 <= lands <= 4 and early and len(covered) >= 2:
-            return "keep", f"{lands} lands with early plays ({_names(early)}) on 7, {where}"
+        meaningful_early = [card for card in early if not card.is_reactive_permanent]
+        early_mv2 = [
+            card
+            for card in meaningful_early
+            if any(mv <= 2 and _cost_castable(mv, pips, kept_lands) for mv, pips in _card_cost_options(card))
+        ]
+        free_mulligan_available = keep_size == 7 and found.free_mulligans > max(0, found.mulligans or 0)
+        if free_mulligan_available:
+            # Brawl / free-mulligan opening 7: the first mulligan is free (new 7, bottom 0).
+            # Never blindly auto-keep mediocre hands; auto-keep only clearly strong hands
+            # with ramp or 2+ proactive early plays + strong color coverage, and defer
+            # borderline hands to the deck-aware pivotal LLM.
+            proactive_early = [
+                card
+                for card in meaningful_early
+                if card.makes_carrier
+                or (_is_permanent(card) and not card.needs_carrier and not card.is_reactive_permanent)
+            ]
+            ramp_early = [card for card in early if card.makes_mana_or_finds_land]
+            ramp_mv2 = [
+                card
+                for card in ramp_early
+                if any(
+                    mv <= 2 and _cost_castable(mv, pips, kept_lands) for mv, pips in _card_cost_options(card)
+                )
+            ]
+            spells_count = len(kept) - lands
+            strong_coverage = len(covered) >= min(3, spells_count)
+            if (
+                3 <= lands <= 4
+                and len(meaningful_early) >= 2
+                and bool(early_mv2)
+                and strong_coverage
+                and (bool(ramp_early) or len(proactive_early) >= 2)
+            ):
+                return (
+                    "keep",
+                    f"{lands} lands with strong early plays ({_names(meaningful_early)}) on free-mulligan 7, {where}",
+                )
+            if lands == 2 and bool(ramp_mv2) and len(meaningful_early) >= 2 and strong_coverage:
+                return (
+                    "keep",
+                    f"2 lands with ramp and early plays ({_names(meaningful_early)}) on free-mulligan 7, {where}",
+                )
+            return None
+
+        # Standard 7-card hand (no free mulligan):
+        # Stop auto-keeping 4-land flood hands (only 3 spells) and on-the-draw 3-landers
+        # lacking a castable MV<=2 play — defer both to the pivotal LLM.
+        if lands == 3 and meaningful_early and len(covered) >= 2:
+            if found.on_play is False and not early_mv2:
+                return None
+            return "keep", f"{lands} lands with early plays ({_names(meaningful_early)}) on 7, {where}"
         if lands == 2 and found.on_play is False and cheap:
             # Q1 2026-11-08/09 (matches b55e160b, a4ca1d46): reactive burn alone
             # stalls on two lands (logged keeps won 38% vs 60% for comparable
             # three-landers). Keep only hands that can develop: a spell that
-            # makes mana or finds a land, or two cheap castable permanents.
-            castable = [card for card in kept if not card.is_land and castable_with(card, kept_lands)]
+            # makes mana or finds a land, or two cheap castable non-reactive
+            # developing permanents/carriers (carrier-dependent auras excluded
+            # unless an early carrier is present).
+            castable = [
+                card
+                for card in kept
+                if not card.is_land
+                and (not card.needs_carrier or has_early_carrier)
+                and castable_with(card, kept_lands)
+            ]
             if (
                 any(card.makes_mana_or_finds_land for card in castable)
-                or sum(card.mana_value <= 2 and _is_permanent(card) for card in castable) >= 2
+                or sum(
+                    card.mana_value <= 2
+                    and (card.makes_carrier or (_is_permanent(card) and not card.is_reactive_permanent))
+                    for card in castable
+                )
+                >= 2
             ):
                 return "keep", f"2 lands on the draw with cheap plays ({_names(cheap)})"
         return None
