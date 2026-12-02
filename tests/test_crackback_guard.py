@@ -143,3 +143,108 @@ def test_a_real_lethal_or_a_safe_crackback_is_left_alone():
     planner._check_attack_crackback(plan, state, state["decision_context"])
     assert plan.actions[0].attacker_names == ["Cadet", "Geist of Saint Thalia", "Theorix Metamage"]
     assert "Board math: not lethal this turn" in plan.overall_strategy
+
+
+def test_crackback_guard_does_not_wipe_attack_when_holding_saves_zero_life_or_sneak_is_lethal(monkeypatch):
+    """Holding attackers back for zero life gain (-7 -> -7) or on a truncated-search Sneak lethal must not clear the attack."""
+    from tests import test_latency_286_sneak_guard as t286
+
+    from arenamcp import line_search
+
+    # 1. Reported CI case: truncated line_search on Leonardo T12 board keeps all 15 Sneak attackers.
+    orig_search = line_search.search_lines
+    monkeypatch.setattr(
+        line_search,
+        "search_lines",
+        lambda *a, **kw: orig_search(*a, **{**kw, "hard_ms": 1.0}),
+    )
+    _CACHE.clear()
+    state = t286.declare_state()
+    backend = t286.Backend({"high": lambda cancel: t286.slow(cancel), None: t286.LOW})
+    plan = ActionPlanner(backend, timeout=1.0, land_drop_first=False).plan_actions(
+        state, "decision_required", t286.MENU, t286.CONTEXT
+    )
+    assert len(plan.actions) == 1
+    assert sorted(plan.actions[0].attacker_instance_ids) == sorted(t286.T12_IDS)
+    assert plan.fallback_reason != "planner_crackback_guard"
+
+    # 2. Pure zero-gain hold (non-Sneak board where our ground creatures can't block flyers):
+    # attacking leaves us at -6 and holding everything back also leaves us at -6 -> keep attack.
+    _CACHE.clear()
+    ground_only = {
+        "match_id": "crackback-zero-gain",
+        "local_seat_id": 1,
+        "opponent_seat_id": 2,
+        "turn": {
+            "turn_number": 8,
+            "active_player": 1,
+            "priority_player": 1,
+            "phase": "Combat",
+            "step": "DeclareAttack",
+        },
+        "players": [
+            {"seat_id": 1, "life_total": 4, "is_local": True, "lands_played": 1, "mana_pool": {}},
+            {"seat_id": 2, "life_total": 12, "is_local": False, "lands_played": 1, "mana_pool": {}},
+        ],
+        "battlefield": [
+            creature(101, "Grizzly Bears", 1, 2, 2),
+            creature(201, "Shivan Dragon", 2, 5, 5, ("flying",)),
+            creature(202, "Serra Angel", 2, 5, 5, ("flying",)),
+        ],
+        "hand": [],
+        "graveyard": [],
+        "exile": [],
+        "stack": [],
+        "command": [],
+        "zones": {"opponent_hand_count": 0, "opponent_library_count": 20, "library_count": 20},
+        "legal_actions": ["Attack with: Grizzly Bears (2/2)"],
+        "decision_context": {"type": "declare_attackers", "legal_attacker_ids": [101]},
+    }
+    monkeypatch.setattr(
+        "arenamcp.board_assessment.assess",
+        lambda _s: type(
+            "F", (), {"all_in": False, "lethal_now": False, "posture": "", "lines": [], "opp_life": 12}
+        )(),
+    )
+    zero_gain_plan = ActionPlan(
+        actions=[
+            GameAction(
+                ActionType.DECLARE_ATTACKERS,
+                attacker_names=["Grizzly Bears"],
+                attacker_instance_ids=[101],
+                attacker_targets={"Grizzly Bears": "Opponent"},
+                reasoning="Attack with Bear.",
+            )
+        ]
+    )
+    ActionPlanner(backend=None)._check_attack_crackback(
+        zero_gain_plan, ground_only, ground_only["decision_context"]
+    )
+    assert zero_gain_plan.actions[0].attacker_instance_ids == [101]
+    assert zero_gain_plan.fallback_reason != "planner_crackback_guard"
+
+    # 3. Opposite control: when holding strictly improves life (ground attacker can block a ground threat),
+    # crackback guard still holds it back.
+    ground_threat = {
+        **ground_only,
+        "battlefield": [
+            creature(101, "Grizzly Bears", 1, 2, 2),
+            creature(201, "Hill Giant", 2, 5, 5),
+        ],
+    }
+    hold_helps_plan = ActionPlan(
+        actions=[
+            GameAction(
+                ActionType.DECLARE_ATTACKERS,
+                attacker_names=["Grizzly Bears"],
+                attacker_instance_ids=[101],
+                attacker_targets={"Grizzly Bears": "Opponent"},
+                reasoning="Attack with Bear.",
+            )
+        ]
+    )
+    ActionPlanner(backend=None)._check_attack_crackback(
+        hold_helps_plan, ground_threat, ground_threat["decision_context"]
+    )
+    assert hold_helps_plan.actions[0].attacker_names == []
+    assert hold_helps_plan.fallback_reason == "planner_crackback_guard"

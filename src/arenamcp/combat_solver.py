@@ -126,16 +126,25 @@ def _has_extended_keyword(card: dict, keyword: str) -> bool:
     """Combat keyword check including GRE ability IDs and Keyword_* aliases."""
     if _has(card, keyword):
         return True
-    wanted = keyword.lower()
     raw_kws = card.get("keywords")
+    ability_ids = card.get("ability_grp_ids")
+    granted = card.get("granted_abilities")
+    if not raw_kws and not ability_ids and not granted:
+        return False
+    wanted = keyword.lower()
     if raw_kws:
         for kw in raw_kws:
             if _normalize_keyword_token(kw) == wanted:
                 return True
-    removed = set(card.get("removed_abilities") or ())
-    for field_name in ("ability_grp_ids", "granted_abilities"):
-        for aid in card.get(field_name) or ():
-            if aid in removed:
+    if not ability_ids and not granted:
+        return False
+    removed = card.get("removed_abilities")
+    removed_set = set(removed) if removed else ()
+    for field_vals in (ability_ids, granted):
+        if not field_vals:
+            continue
+        for aid in field_vals:
+            if aid in removed_set:
                 continue
             if ABILITY_KEYWORDS.get(aid) == wanted:
                 return True

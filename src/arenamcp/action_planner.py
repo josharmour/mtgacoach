@@ -2392,6 +2392,14 @@ class ActionPlanner(_ActionLegalityMixin):
             return
         best = facts.lines[0] if getattr(facts, "lines", None) else None
         lethal = facts.lethal_now or facts.posture == "lethal" or (best is not None and best.win_at == 1)
+        if not lethal:
+            try:
+                from arenamcp.sneak import sneak_main_hold
+
+                if sneak_main_hold(state, declare_step=True, force_declaration=True) is not None:
+                    lethal = True
+            except Exception:
+                pass
         strategy = plan.overall_strategy or ""
         claims = [
             sentence
@@ -2480,10 +2488,11 @@ class ActionPlanner(_ActionLegalityMixin):
             return our_life + int(result.life_gained) - int(result.worst_case_crackback)
 
         try:
-            after = life_after(attacking)
+            initial_after = life_after(attacking)
         except Exception as error:
             logger.debug("crackback guard skipped: %s", error)
             return
+        after = initial_after
         if after > self._CRACKBACK_DANGER_LIFE:
             return
         held: list[dict] = []
@@ -2509,7 +2518,7 @@ class ActionPlanner(_ActionLegalityMixin):
             remaining = [c for c in remaining if c is not card]
             held.append(card)
             after = life_after(remaining) if remaining else life_after([])
-        if not held:
+        if not held or after <= initial_after:
             return
         held_names = [str(card.get("name") or "") for card in held]
         if after <= self._CRACKBACK_DANGER_LIFE and not remaining:
