@@ -151,6 +151,32 @@ class _AutopilotCaptureMixin:
 
         threading.Thread(target=screenshot, name="autopilot-stuck-screenshot", daemon=True).start()
 
+    def _record_completed_recovery_takeover(self, recorder: AutopilotBugCapture) -> None:
+        """Record a compact, non-PII takeover summary when local recovery capture completes."""
+        try:
+            summary = recorder.get_recovery_summary()
+            if not isinstance(summary, dict) or not summary.get("capture_id"):
+                return
+            from arenamcp.autopilot_telemetry import record_takeover_event
+
+            record_takeover_event(
+                timestamp=summary.get("timestamp"),
+                match_id=summary.get("match_id"),
+                turn=summary.get("turn"),
+                phase=summary.get("phase"),
+                decision_seq=summary.get("decision_seq"),
+                trigger_reason=summary.get("trigger_reason") or "",
+                autopilot_planned_action=summary.get("autopilot_planned_action"),
+                human_observed_action=summary.get("human_observed_action"),
+                state_snapshot_compact=summary.get("state_snapshot_compact"),
+                attribution=summary.get("attribution"),
+                automatic=summary.get("automatic"),
+                capture_id=summary.get("capture_id"),
+                recovery_action_diffs=summary.get("recovery_action_diffs"),
+            )
+        except Exception:
+            logger.debug("Could not record completed recovery takeover telemetry", exc_info=True)
+
     def _start_recovery_observer(self, recorder: AutopilotBugCapture, capture_id: str) -> None:
         """Recovery must remain observable while the coaching loop awaits an LLM."""
 
@@ -161,11 +187,13 @@ class _AutopilotCaptureMixin:
                         self._capture_observed_state(),
                         autopilot_active=bool(getattr(self, "_autopilot_enabled", False)),
                     ):
+                        self._record_completed_recovery_takeover(recorder)
                         self._emit_autopilot_capture_status()
                         return
                 except Exception as exc:
                     logger.exception("Autopilot recovery observation failed")
                     recorder.finish("observation_failed")
+                    self._record_completed_recovery_takeover(recorder)
                     self.ui.error(f"Recovery observation stopped: {exc}")
                     self._emit_autopilot_capture_status()
                     return
@@ -180,6 +208,7 @@ class _AutopilotCaptureMixin:
         try:
             recorder.observe(self._capture_observed_state())
             recorder.finish(reason)
+            self._record_completed_recovery_takeover(recorder)
             self._emit_autopilot_capture_status()
         except Exception:
             logger.exception("Could not finish autopilot recovery capture")
