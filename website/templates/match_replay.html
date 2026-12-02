@@ -19,8 +19,8 @@
     <meta name="twitter:title" content="{{ og_title }}">
     <meta name="twitter:description" content="{{ og_description }}">
     <link rel="stylesheet" href="/static/css/profile.css?v=8">
-    <link rel="stylesheet" href="/static/css/replay.css?v=3">
-    <script src="/static/js/replay.js?v=3" defer></script>
+    <link rel="stylesheet" href="/static/css/replay.css?v=5">
+    <script src="/static/js/replay.js?v=5" defer></script>
 {% endblock %}
 
 {% block nav %}
@@ -271,7 +271,8 @@
     <dialog id="card-inspector-dialog" class="inspector-dialog" closedby="any" aria-labelledby="inspector-card-name">
         <div class="inspector-body">
             <div class="inspector-art-col">
-                <img id="inspector-img" src="" alt="" width="300" height="418" loading="lazy">
+                <img id="inspector-img" alt="" width="300" height="418" loading="lazy">
+                <div id="inspector-art-fallback" class="art-fallback inspector-art-fallback" hidden></div>
             </div>
             <div class="inspector-info-col">
                 <h1 id="inspector-card-name" class="dialog-title">Card</h1>

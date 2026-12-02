@@ -102,6 +102,22 @@
         });
     }
 
+    function cleanTypeLine(raw) {
+        return String(raw || "")
+            .replace(/\b(?:CardType|SubType|SuperType)_([A-Za-z0-9_]+)/g, function (_, s) {
+                return s.replace(/_/g, " ");
+            })
+            .trim();
+    }
+
+    function fallbackArtLabel(c, gid) {
+        if (!c) return "Card";
+        var cleaned = cleanTypeLine(c.type);
+        if (cleaned) return cleaned;
+        if (c.is_token || c.token === true) return "Token";
+        return c.name || (gid ? "Card #" + gid : "Card");
+    }
+
     function cardMeta(gid) {
         if (!replayData || !replayData.cards) return { name: "Card", img: "", art: "" };
         var c = replayData.cards[String(gid)];
@@ -115,13 +131,31 @@
         return c.img || c.art || "";
     }
 
+    function showInspectorFallback(imgEl, fbEl, c, gid) {
+        if (imgEl) {
+            imgEl.onerror = null;
+            imgEl.removeAttribute("src");
+            imgEl.hidden = true;
+        }
+        if (fbEl) {
+            var label = fallbackArtLabel(c, gid);
+            if (c && c.name && label && label !== c.name) {
+                fbEl.textContent = c.name + "\n" + label;
+            } else {
+                fbEl.textContent = (c && c.name) || label;
+            }
+            fbEl.hidden = false;
+        }
+    }
+
     function openCardInspector(gid, perm) {
         if (!cardDialog) return;
         var c = cardMeta(gid);
         document.getElementById("inspector-card-name").textContent = c.name || ("Card #" + gid);
         var metaBits = [];
         if (c.cost) metaBits.push(c.cost);
-        if (c.type) metaBits.push(c.type);
+        var cleanType = cleanTypeLine(c.type);
+        if (cleanType) metaBits.push(cleanType);
         if (c.rarity) metaBits.push(c.rarity);
         document.getElementById("inspector-meta").textContent = metaBits.join(" · ");
 
@@ -149,8 +183,17 @@
 
         document.getElementById("inspector-oracle").textContent = c.text || "Oracle text unavailable.";
         var imgEl = document.getElementById("inspector-img");
-        imgEl.src = cardArtUrl(c, false);
-        imgEl.alt = c.name || "Card artwork";
+        var fbEl = document.getElementById("inspector-art-fallback");
+        var url = cardArtUrl(c, false);
+        if (url) {
+            if (fbEl) fbEl.hidden = true;
+            imgEl.hidden = false;
+            imgEl.onerror = function () { showInspectorFallback(imgEl, fbEl, c, gid); };
+            imgEl.src = url;
+            imgEl.alt = c.name || "Card artwork";
+        } else {
+            showInspectorFallback(imgEl, fbEl, c, gid);
+        }
         cardDialog.showModal();
     }
 
@@ -167,11 +210,12 @@
                 var btn = el("button", "zone-card-item");
                 btn.type = "button";
                 btn.title = c.name || "Card";
-                var img = document.createElement("img");
-                img.src = cardArtUrl(c, false);
-                img.alt = c.name || "Card";
-                img.loading = "lazy";
-                btn.appendChild(img);
+                var url = cardArtUrl(c, false);
+                if (url) {
+                    btn.appendChild(makeCardImg(url, c.name || "Card", true, c.name || "Card"));
+                } else {
+                    btn.appendChild(el("div", "art-fallback", c.name || "Card"));
+                }
                 btn.addEventListener("click", function () {
                     zoneDialog.close();
                     openCardInspector(item.gid, null);
@@ -191,14 +235,14 @@
         });
     }
 
-    function makeCardImg(url, altText, lazy) {
+    function makeCardImg(url, altText, lazy, fallbackText) {
         var img = document.createElement("img");
         img.src = url || "";
         img.alt = altText || "Card";
         if (lazy) img.loading = "lazy";
         img.addEventListener("error", function () {
             if (!img.parentNode) return;
-            var fb = el("div", "art-fallback", altText || "Card");
+            var fb = el("div", "art-fallback", fallbackText || altText || "Card");
             img.parentNode.replaceChild(fb, img);
         });
         return img;
@@ -214,14 +258,15 @@
 
         var btn = el("button", cls);
         btn.type = "button";
-        btn.title = c.name + (perm.tapped ? " (tapped)" : "");
+        btn.title = (c.name || "Card") + (count > 1 ? " ×" + count : "") + (perm.tapped ? " (tapped)" : "");
 
         var artWrap = el("div", "perm-art-wrap");
         var url = cardArtUrl(c, true);
+        var fbLabel = fallbackArtLabel(c, perm.gid);
         if (url) {
-            artWrap.appendChild(makeCardImg(url, c.name || "Card", true));
+            artWrap.appendChild(makeCardImg(url, c.name || "Card", true, fbLabel));
         } else {
-            artWrap.appendChild(el("div", "art-fallback", c.name || "Card"));
+            artWrap.appendChild(el("div", "art-fallback", fbLabel));
         }
 
         if (count && count > 1) {
@@ -250,30 +295,60 @@
         return btn;
     }
 
+    function permGroupKey(p) {
+        var ctrKey = "";
+        if (p.ctr) {
+            ctrKey = Object.keys(p.ctr).sort().map(function (k) { return k + ":" + p.ctr[k]; }).join(",");
+        }
+        if (p.land) {
+            return "L|" + String(p.gid) + "|" + (p.tapped ? "1" : "0") + "|" + ctrKey;
+        }
+        var blkKey = (p.blk && p.blk.length) ? p.blk.join(",") : "";
+        return [
+            "P",
+            String(p.gid),
+            p.tapped ? "1" : "0",
+            p.atk ? "1" : "0",
+            p.sick ? "1" : "0",
+            p.p !== undefined && p.p !== null ? String(p.p) : "",
+            p.t !== undefined && p.t !== null ? String(p.t) : "",
+            p.dmg ? String(p.dmg) : "",
+            blkKey,
+            ctrKey,
+        ].join("|");
+    }
+
     function renderBattlefield(perms, permsHost, landsHost) {
         clear(permsHost);
         clear(landsHost);
-        var nonlands = [];
+        var permGroups = {};
+        var permOrder = [];
         var landGroups = {};
         var landOrder = [];
 
         (perms || []).forEach(function (p) {
+            var key = permGroupKey(p);
             if (p.land) {
-                var key = String(p.gid) + "|" + (p.tapped ? "1" : "0");
                 if (!landGroups[key]) {
                     landGroups[key] = { perm: p, count: 0 };
                     landOrder.push(key);
                 }
                 landGroups[key].count += 1;
             } else {
-                nonlands.push(p);
+                if (!permGroups[key]) {
+                    permGroups[key] = { perm: p, count: 0 };
+                    permOrder.push(key);
+                }
+                permGroups[key].count += 1;
             }
         });
 
-        if (!nonlands.length) {
+        if (!permOrder.length) {
             permsHost.appendChild(el("span", "empty-zone-hint", "No nonland permanents"));
         } else {
-            nonlands.forEach(function (p) { permsHost.appendChild(renderPermanentTile(p, 1)); });
+            permOrder.forEach(function (k) {
+                permsHost.appendChild(renderPermanentTile(permGroups[k].perm, permGroups[k].count));
+            });
         }
 
         if (!landOrder.length) {
@@ -287,7 +362,11 @@
 
     function renderLifeSparkline(steps) {
         clear(elSparkline);
-        if (!steps || steps.length < 2) return;
+        if (!steps || steps.length < 2) {
+            if (elSparkline) elSparkline.hidden = true;
+            return;
+        }
+        if (elSparkline) elSparkline.hidden = false;
         var w = 600, h = 44, pad = 4;
         var maxLife = 20;
         steps.forEach(function (s) {
@@ -414,6 +493,8 @@
         var oppDeltaEl = document.getElementById("opp-life-delta");
         youLifeEl.textContent = String(st.you.life);
         oppLifeEl.textContent = String(st.opp.life);
+        if (youLifeEl.parentElement) youLifeEl.parentElement.classList.toggle("is-dead", Number(st.you.life) <= 0);
+        if (oppLifeEl.parentElement) oppLifeEl.parentElement.classList.toggle("is-dead", Number(st.opp.life) <= 0);
 
         var applyDelta = function (node, cur, old) {
             if (old === null || cur === old) {
@@ -474,10 +555,14 @@
                 var c = cardMeta(s.gid);
                 var chip = el("button", "stack-chip");
                 chip.type = "button";
-                var img = document.createElement("img");
-                img.src = cardArtUrl(c, true);
-                img.alt = "";
-                chip.appendChild(img);
+                var stackUrl = cardArtUrl(c, true);
+                if (stackUrl) {
+                    var img = document.createElement("img");
+                    img.onerror = function () { img.remove(); };
+                    img.src = stackUrl;
+                    img.alt = "";
+                    chip.appendChild(img);
+                }
                 chip.appendChild(document.createTextNode((s.ctrl === "you" ? "You: " : "Opp: ") + (c.name || "Spell")));
                 chip.addEventListener("click", function () { openCardInspector(s.gid, null); });
                 stackItems.appendChild(chip);

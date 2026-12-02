@@ -843,3 +843,567 @@ def test_replay_upload_rejects_gzip_bomb(site) -> None:
         content=gz_bomb,
     )
     assert res.status_code == 413
+
+
+def test_stale_one_step_client_replay_auto_upgrades_from_bundle(site) -> None:
+    """Stale 1-step client replays auto-upgrade from stored match_bundles while preserving share_id."""
+    client, db, _app = site
+
+    csrf = _sign_in_web(client, PATRON_KEY)
+    client.patch("/v1/profile/settings", headers={"X-CSRF-Token": csrf}, json={"replay_mode": "all"})
+
+    # 1. Upload full match bundle containing multi-turn GRE messages
+    gre_event = {
+        "greToClientEvent": {
+            "greToClientMessages": [
+                {
+                    "type": "GREMessageType_GameStateMessage",
+                    "systemSeatIds": [1],
+                    "gameStateMessage": {
+                        "type": "GameStateType_Full",
+                        "turnInfo": {
+                            "turnNumber": 1,
+                            "activePlayer": 1,
+                            "phase": "Phase_Main1",
+                            "step": "",
+                        },
+                        "players": [
+                            {"systemSeatNumber": 1, "lifeTotal": 20},
+                            {"systemSeatNumber": 2, "lifeTotal": 20},
+                        ],
+                        "zones": [{"zoneId": 28, "type": "ZoneType_Battlefield", "ownerSeatId": 1}],
+                        "gameObjects": [],
+                    },
+                },
+                {
+                    "type": "GREMessageType_GameStateMessage",
+                    "systemSeatIds": [1],
+                    "gameStateMessage": {
+                        "type": "GameStateType_Diff",
+                        "turnInfo": {
+                            "turnNumber": 2,
+                            "activePlayer": 2,
+                            "phase": "Phase_Combat",
+                            "step": "Step_DeclareAttack",
+                        },
+                        "players": [
+                            {"systemSeatNumber": 1, "lifeTotal": 17},
+                            {"systemSeatNumber": 2, "lifeTotal": 20},
+                        ],
+                    },
+                },
+            ]
+        }
+    }
+    bundle_payload = {
+        "schema": 1,
+        "install_id": "inst-upgrade-1",
+        "match_id": "m-stale-upgrade-1",
+        "result": "loss",
+        "started_at": time.time(),
+        "settings_subset": {"autopilot_enabled": True},
+        "final_state": {"match_id": "m-stale-upgrade-1", "local_seat_id": 1},
+        "player_log": {"events": [{"json": json.dumps(gre_event)}]},
+    }
+    raw_gz = gzip.compress(json.dumps(bundle_payload).encode("utf-8"))
+    up_bundle = client.post(
+        "/api/match-bundle",
+        headers={**_auth(PATRON_KEY), "X-MTGACoach-Install-ID": "inst-upgrade-1"},
+        content=raw_gz,
+    )
+    assert up_bundle.status_code == 200
+
+    # 2. Upload a 1-step stale client replay for the same match
+    one_step_payload = _sample_replay_payload("m-stale-upgrade-1", autopilot=True)
+    one_step_payload["steps"] = [one_step_payload["steps"][-1]]
+    up_replay = client.post("/v1/replays", headers=_auth(PATRON_KEY), json=one_step_payload)
+    assert up_replay.status_code == 200
+    share_id = up_replay.json()["share_id"]
+    assert up_replay.json()["step_count"] == 1
+
+    # 3. Fetching /v1/replays/{share_id} upgrades it from the bundle and keeps share_id
+    client.cookies.clear()
+    fetched = client.get(f"/v1/replays/{share_id}")
+    assert fetched.status_code == 200
+    rdata = fetched.json()
+    assert rdata["share_id"] == share_id
+    assert len(rdata["steps"]) == 2
+    assert [s["t"] for s in rdata["steps"]] == [1, 2]
+
+    with db.get_db() as conn:
+        row = conn.execute(
+            "SELECT source, step_count FROM match_replays WHERE share_id = ?", (share_id,)
+        ).fetchone()
+    assert row["source"] == "bundle"
+    assert row["step_count"] == 2
+
+
+def test_token_naming_type_cleanup_and_no_broken_scryfall_urls(site) -> None:
+    """Tokens get readable names/types and never emit broken /cards/arena/<gid> 404 image URLs."""
+    _client, _db, _app = site
+    import asyncio
+
+    import replays
+
+    # 1. Live client recorder (with realistic "Unknown (<gid>)" sentinel and 0/1 token P/T, plus "Unknown Shores" control)
+    rec = LiveReplayRecorder()
+    rec.record_snapshot(
+        {
+            "match_id": "m-token-live-1",
+            "local_seat_id": 1,
+            "turn": {"turn_number": 3, "active_player": 1, "phase": "Phase_Main1", "step": ""},
+            "players": [
+                {"seat_id": 1, "is_local": True, "life_total": 20},
+                {"seat_id": 2, "is_local": False, "life_total": 20},
+            ],
+            "zones": {
+                "battlefield": [
+                    {
+                        "instance_id": 774,
+                        "grp_id": 100661,
+                        "name": "Unknown (100661)",
+                        "owner_seat_id": 1,
+                        "controller_seat_id": 1,
+                        "object_kind": "TOKEN",
+                        "card_types": ["CardType_Artifact"],
+                        "subtypes": ["Mutagen"],
+                    },
+                    {
+                        "instance_id": 775,
+                        "grp_id": 100662,
+                        "name": "Unknown (100662)",
+                        "owner_seat_id": 1,
+                        "controller_seat_id": 1,
+                        "object_kind": "TOKEN",
+                        "card_types": ["CardType_Creature"],
+                        "subtypes": ["Plant"],
+                        "power": 0,
+                        "toughness": 1,
+                    },
+                    {
+                        "instance_id": 776,
+                        "grp_id": 55501,
+                        "name": "Unknown Shores",
+                        "owner_seat_id": 1,
+                        "controller_seat_id": 1,
+                        "object_kind": "CARD",
+                        "card_types": ["CardType_Land"],
+                    },
+                ],
+                "my_hand": [],
+            },
+        }
+    )
+    payload = rec.build_payload(match_id="m-token-live-1", result="win")
+    assert payload is not None
+    tok_live = payload["cards"]["100661"]
+    assert tok_live["name"] == "Mutagen Token"
+    assert tok_live["type"] == "Token Artifact — Mutagen"
+    assert tok_live.get("is_token") is True
+    plant_tok = payload["cards"]["100662"]
+    assert plant_tok["name"] == "0/1 Plant Token"
+    assert plant_tok["power"] == "0"
+    assert plant_tok["toughness"] == "1"
+    assert payload["cards"]["55501"]["name"] == "Unknown Shores"
+
+    # 2. Server bundle extraction + enrichment with "Unknown (<gid>)" in final_state
+    gre_token_event = {
+        "greToClientEvent": {
+            "greToClientMessages": [
+                {
+                    "type": "GREMessageType_GameStateMessage",
+                    "systemSeatIds": [1],
+                    "gameStateMessage": {
+                        "type": "GameStateType_Full",
+                        "turnInfo": {
+                            "turnNumber": 1,
+                            "activePlayer": 1,
+                            "phase": "Phase_Main1",
+                            "step": "",
+                        },
+                        "players": [
+                            {"systemSeatNumber": 1, "lifeTotal": 20},
+                            {"systemSeatNumber": 2, "lifeTotal": 20},
+                        ],
+                        "zones": [{"zoneId": 28, "type": "ZoneType_Battlefield", "ownerSeatId": 1}],
+                        "gameObjects": [
+                            {
+                                "instanceId": 774,
+                                "grpId": 100661,
+                                "zoneId": 28,
+                                "ownerSeatId": 1,
+                                "controllerSeatId": 1,
+                                "type": "GameObjectType_Token",
+                                "cardTypes": ["CardType_Artifact"],
+                                "subtypes": ["SubType_Mutagen"],
+                            }
+                        ],
+                    },
+                }
+            ]
+        }
+    }
+    bundle = {
+        "match_id": "m-token-bundle-1",
+        "result": "win",
+        "player_log": {"events": [{"json": json.dumps(gre_token_event)}]},
+        "final_state": {
+            "match_id": "m-token-bundle-1",
+            "local_seat_id": 1,
+            "zones": {
+                "battlefield": [
+                    {
+                        "instance_id": 774,
+                        "grp_id": 100661,
+                        "name": "Unknown (100661)",
+                        "object_kind": "TOKEN",
+                    }
+                ]
+            },
+        },
+    }
+    ext = replays.extract_replay_from_bundle(bundle)
+    enriched = asyncio.run(replays.enrich_cards_with_scryfall(ext["cards"]))
+    tok_ext = enriched["100661"]
+    assert tok_ext["name"] == "Mutagen Token"
+    assert tok_ext["type"] == "Token Artifact — Mutagen"
+    assert tok_ext.get("is_token") is True
+    assert tok_ext["img"] == ""
+    assert tok_ext["art"] == ""
+
+
+def test_token_copy_sharing_grp_id_with_real_card(site) -> None:
+    """Token copies sharing a grp_id with a printed card must not poison is_token on the card."""
+    _client, _db, _app = site
+    import replays
+
+    # Live recorder: token copy registered before real card (and real card before token copy)
+    rec = LiveReplayRecorder()
+    rec.record_snapshot(
+        {
+            "match_id": "m-tok-copy-1",
+            "local_seat_id": 1,
+            "turn": {"turn_number": 2, "active_player": 1, "phase": "Phase_Main1", "step": ""},
+            "players": [
+                {"seat_id": 1, "is_local": True, "life_total": 20},
+                {"seat_id": 2, "is_local": False, "life_total": 20},
+            ],
+            "zones": {
+                "battlefield": [
+                    {
+                        "instance_id": 101,
+                        "grp_id": 88001,
+                        "name": "Llanowar Elves",
+                        "owner_seat_id": 1,
+                        "controller_seat_id": 1,
+                        "object_kind": "TOKEN",
+                        "card_types": ["CardType_Creature"],
+                        "subtypes": ["Elf", "Druid"],
+                    },
+                    {
+                        "instance_id": 102,
+                        "grp_id": 88001,
+                        "name": "Llanowar Elves",
+                        "owner_seat_id": 1,
+                        "controller_seat_id": 1,
+                        "object_kind": "CARD",
+                        "card_types": ["CardType_Creature"],
+                        "subtypes": ["Elf", "Druid"],
+                    },
+                ],
+                "my_hand": [],
+            },
+        }
+    )
+    payload = rec.build_payload(match_id="m-tok-copy-1", result="win")
+    assert payload is not None
+    assert "is_token" not in payload["cards"]["88001"]
+    assert payload["cards"]["88001"]["name"] == "Llanowar Elves"
+
+    # Server extractor: real card and token copy share grpId 88001 (token emitted both before and after)
+    gre_copy = {
+        "greToClientEvent": {
+            "greToClientMessages": [
+                {
+                    "type": "GREMessageType_GameStateMessage",
+                    "systemSeatIds": [1],
+                    "gameStateMessage": {
+                        "type": "GameStateType_Full",
+                        "turnInfo": {"turnNumber": 1, "activePlayer": 1, "phase": "Phase_Main1", "step": ""},
+                        "players": [
+                            {"systemSeatNumber": 1, "lifeTotal": 20},
+                            {"systemSeatNumber": 2, "lifeTotal": 20},
+                        ],
+                        "zones": [{"zoneId": 28, "type": "ZoneType_Battlefield", "ownerSeatId": 1}],
+                        "gameObjects": [
+                            {
+                                "instanceId": 201,
+                                "grpId": 88001,
+                                "zoneId": 28,
+                                "ownerSeatId": 1,
+                                "controllerSeatId": 1,
+                                "type": "GameObjectType_Token",
+                                "cardTypes": ["CardType_Creature"],
+                                "subtypes": ["SubType_Elf"],
+                            },
+                            {
+                                "instanceId": 202,
+                                "grpId": 88001,
+                                "zoneId": 28,
+                                "ownerSeatId": 1,
+                                "controllerSeatId": 1,
+                                "type": "GameObjectType_Card",
+                                "cardTypes": ["CardType_Creature"],
+                                "subtypes": ["SubType_Elf"],
+                            },
+                        ],
+                    },
+                }
+            ]
+        }
+    }
+    ext = replays.extract_replay_from_bundle(
+        {
+            "match_id": "m-tok-copy-2",
+            "player_log": {"events": [{"json": json.dumps(gre_copy)}]},
+            "final_state": {
+                "match_id": "m-tok-copy-2",
+                "local_seat_id": 1,
+                "zones": {"battlefield": [{"grp_id": 88001, "name": "Llanowar Elves"}]},
+            },
+        }
+    )
+    assert "is_token" not in ext["cards"]["88001"]
+    assert ext["cards"]["88001"]["name"] == "Llanowar Elves"
+
+
+def _make_bundle_payload(match_id: str, turns: list[int]) -> bytes:
+    msgs = []
+    for idx, tnum in enumerate(turns):
+        gsm: dict = {
+            "type": "GameStateType_Full" if idx == 0 else "GameStateType_Diff",
+            "turnInfo": {
+                "turnNumber": tnum,
+                "activePlayer": 1 if idx % 2 == 0 else 2,
+                "phase": "Phase_Main1" if idx % 2 == 0 else "Phase_Combat",
+                "step": "" if idx % 2 == 0 else "Step_DeclareAttack",
+            },
+            "players": [
+                {"systemSeatNumber": 1, "lifeTotal": 20 - idx},
+                {"systemSeatNumber": 2, "lifeTotal": 20},
+            ],
+        }
+        if idx == 0:
+            gsm["zones"] = [{"zoneId": 28, "type": "ZoneType_Battlefield", "ownerSeatId": 1}]
+            gsm["gameObjects"] = []
+        msgs.append(
+            {"type": "GREMessageType_GameStateMessage", "systemSeatIds": [1], "gameStateMessage": gsm}
+        )
+    bundle = {
+        "schema": 1,
+        "install_id": "inst-ctrl-1",
+        "match_id": match_id,
+        "result": "win",
+        "started_at": time.time(),
+        "settings_subset": {"autopilot_enabled": True},
+        "final_state": {"match_id": match_id, "local_seat_id": 1},
+        "player_log": {"events": [{"json": json.dumps({"greToClientEvent": {"greToClientMessages": msgs}})}]},
+    }
+    return gzip.compress(json.dumps(bundle).encode("utf-8"))
+
+
+def test_auto_upgrade_controls_privacy_no_downgrade_and_html_path(site, monkeypatch) -> None:
+    """Verify multi-step control, 1-step client_checked idempotency, privacy, no-downgrade, and HTML upgrade."""
+    import match_bundles
+    import replays
+
+    monkeypatch.setattr(match_bundles, "MIN_UPLOAD_INTERVAL_S", 0.0)
+    client, db, _app = site
+    csrf = _sign_in_web(client, PATRON_KEY)
+    client.patch("/v1/profile/settings", headers={"X-CSRF-Token": csrf}, json={"replay_mode": "all"})
+
+    # A) Multi-step client replay must NOT auto-upgrade even when bundle has more turns
+    up_a = client.post(
+        "/api/match-bundle",
+        headers={**_auth(PATRON_KEY), "X-MTGACoach-Install-ID": "inst-ctrl-1"},
+        content=_make_bundle_payload("m-ctrl-multi", [1, 2, 3, 4]),
+    )
+    assert up_a.status_code == 200
+    multi = _sample_replay_payload("m-ctrl-multi", autopilot=True)
+    assert len(multi["steps"]) == 2
+    r_multi = client.post("/v1/replays", headers=_auth(PATRON_KEY), json=multi)
+    sid_multi = r_multi.json()["share_id"]
+
+    client.cookies.clear()
+    got_multi = client.get(f"/v1/replays/{sid_multi}")
+    assert got_multi.status_code == 200
+    assert len(got_multi.json()["steps"]) == 2
+    with db.get_db() as conn:
+        row_m = conn.execute(
+            "SELECT source, step_count FROM match_replays WHERE share_id = ?", (sid_multi,)
+        ).fetchone()
+    assert row_m["source"] == "client"
+    assert row_m["step_count"] == 2
+
+    # B) Genuinely 1-step bundle marks client -> client_checked and avoids re-parsing on second GET
+    up_b = client.post(
+        "/api/match-bundle",
+        headers={**_auth(PATRON_KEY), "X-MTGACoach-Install-ID": "inst-ctrl-1"},
+        content=_make_bundle_payload("m-ctrl-1step", [1]),
+    )
+    assert up_b.status_code == 200
+    one_step = _sample_replay_payload("m-ctrl-1step", autopilot=True)
+    one_step["steps"] = [one_step["steps"][-1]]
+    sid_1 = client.post("/v1/replays", headers=_auth(PATRON_KEY), json=one_step).json()["share_id"]
+
+    calls = 0
+    orig_extract = replays.extract_replay_from_bundle
+
+    def _counting_extract(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_extract(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(replays, "extract_replay_from_bundle", _counting_extract)
+        assert client.get(f"/v1/replays/{sid_1}").status_code == 200
+        assert calls == 1
+        assert client.get(f"/v1/replays/{sid_1}").status_code == 200
+        assert calls == 1  # Not re-parsed once marked client_checked
+    with db.get_db() as conn:
+        row_1 = conn.execute(
+            "SELECT source, step_count FROM match_replays WHERE share_id = ?", (sid_1,)
+        ).fetchone()
+    assert row_1["source"] == "client_checked"
+
+    # C) HTML GET /matches/{share_id} upgrades 1-step replay AND preserves client deck metadata + colors
+    up_c = client.post(
+        "/api/match-bundle",
+        headers={**_auth(PATRON_KEY), "X-MTGACoach-Install-ID": "inst-ctrl-1"},
+        content=_make_bundle_payload("m-html-up", [1, 2, 3]),
+    )
+    assert up_c.status_code == 200
+    html_one = _sample_replay_payload("m-html-up", autopilot=True)
+    html_one["meta"]["deck_name"] = "Azorius Tempo"
+    html_one["meta"]["deck_colors"] = "WU"
+    html_one["meta"]["opponent_colors"] = "BR"
+    html_one["steps"] = [html_one["steps"][-1]]
+    sid_html = client.post("/v1/replays", headers=_auth(PATRON_KEY), json=html_one).json()["share_id"]
+
+    page = client.get(f"/matches/{sid_html}")
+    assert page.status_code == 200
+    assert "replay.css?v=5" in page.text
+    assert "replay.js?v=5" in page.text
+    got_html_json = client.get(f"/v1/replays/{sid_html}").json()
+    assert len(got_html_json["steps"]) == 3
+    assert got_html_json["meta"]["deck_name"] == "Azorius Tempo"
+    assert got_html_json["meta"]["deck_colors"] == "WU"
+    assert got_html_json["meta"]["opponent_colors"] == "BR"
+
+    # D) Late 1-step client upload must NOT downgrade an existing multi-step bundle replay
+    downgrade = client.post("/v1/replays", headers=_auth(PATRON_KEY), json=html_one)
+    assert downgrade.status_code == 200
+    assert downgrade.json()["step_count"] == 3
+    with db.get_db() as conn:
+        row_h = conn.execute(
+            "SELECT source, step_count FROM match_replays WHERE share_id = ?", (sid_html,)
+        ).fetchone()
+    assert row_h["source"] == "bundle"
+    assert row_h["step_count"] == 3
+    assert len(client.get(f"/v1/replays/{sid_html}").json()["steps"]) == 3
+
+    # E) Private 1-step replay returns 404 to unauthenticated callers and remains un-upgraded
+    up_e = client.post(
+        "/api/match-bundle",
+        headers={**_auth(PATRON_KEY), "X-MTGACoach-Install-ID": "inst-ctrl-1"},
+        content=_make_bundle_payload("m-priv-1", [1, 2]),
+    )
+    assert up_e.status_code == 200
+    priv_one = _sample_replay_payload("m-priv-1", autopilot=True)
+    priv_one["steps"] = [priv_one["steps"][-1]]
+    sid_priv = client.post("/v1/replays", headers=_auth(PATRON_KEY), json=priv_one).json()["share_id"]
+    csrf = _sign_in_web(client, PATRON_KEY)
+    client.patch("/v1/profile/settings", headers={"X-CSRF-Token": csrf}, json={"replay_mode": "off"})
+
+    client.cookies.clear()
+    assert client.get(f"/v1/replays/{sid_priv}").status_code == 404
+    assert client.get(f"/matches/{sid_priv}").status_code == 404
+    with db.get_db() as conn:
+        row_p = conn.execute(
+            "SELECT source, step_count FROM match_replays WHERE share_id = ?", (sid_priv,)
+        ).fetchone()
+    assert row_p["source"] == "client"
+    assert row_p["step_count"] == 1
+
+
+def test_enrich_cards_with_scryfall_not_found_and_token_copy(site, monkeypatch) -> None:
+    """Mock Scryfall HTTP responses to verify 404 suppression, ability lookup, and token copies."""
+    import asyncio
+
+    import replays
+
+    _client, _db, app = site
+    monkeypatch.setenv("REPLAY_SCRYFALL_LOOKUP", "1")
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict | None = None) -> None:
+            self.status_code = status_code
+            self._body = body or {}
+
+        def json(self) -> dict:
+            return self._body
+
+    class _FakeHttpClient:
+        async def post(self, url: str, **kwargs) -> _FakeResp:
+            assert url == replays.SCRYFALL_COLLECTION_URL
+            return _FakeResp(
+                200,
+                {
+                    "data": [
+                        {
+                            "name": "Llanowar Elves",
+                            "mana_cost": "{G}",
+                            "type_line": "Creature — Elf Druid",
+                            "colors": ["G"],
+                            "rarity": "common",
+                            "oracle_text": "{T}: Add {G}.",
+                            "image_uris": {
+                                "normal": "https://cards.scryfall.io/normal/front/l/e/elves.jpg",
+                                "art_crop": "https://cards.scryfall.io/art_crop/front/l/e/elves.jpg",
+                            },
+                        }
+                    ],
+                    "not_found": [
+                        {"name": "Nonexistent Card"},
+                        {"name": "Fake Ability Source"},
+                    ],
+                },
+            )
+
+        async def get(self, url: str, **kwargs) -> _FakeResp:
+            if url.endswith("/999888"):
+                return _FakeResp(404)
+            return _FakeResp(404)
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(app.state, "http_client", _FakeHttpClient())
+    cards = {
+        # Numeric gid card whose name 404s in /cards/collection -> must NOT get /cards/arena/777111 URL
+        "777111": {"name": "Nonexistent Card", "img": "", "art": ""},
+        # Ability whose stripped name 404s -> must NOT get /cards/named URL
+        "777222": {"name": "Fake Ability Source ability", "img": "", "art": ""},
+        # Unnamed card returning 404 from /cards/arena/999888 -> no /cards/arena/999888 URL
+        "999888": {"name": "Unknown (999888)", "img": "", "art": ""},
+        # Synthesized token -> skipped completely
+        "100661": {"name": "Mutagen Token", "is_token": True, "img": "", "art": ""},
+        # Token copy with printed card name -> resolved from /cards/collection
+        "n:token_elves": {"name": "Llanowar Elves", "is_token": True, "img": "", "art": ""},
+    }
+    enriched = asyncio.run(replays.enrich_cards_with_scryfall(cards))
+    assert enriched["777111"]["img"] == ""
+    assert enriched["777222"]["img"] == ""
+    assert enriched["999888"]["img"] == ""
+    assert enriched["100661"]["img"] == ""
+    assert enriched["n:token_elves"]["img"] == "https://cards.scryfall.io/normal/front/l/e/elves.jpg"

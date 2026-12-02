@@ -14,6 +14,7 @@ Design goals:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import io
@@ -212,6 +213,85 @@ def _sanitize_img_url(url: Any) -> str:
     return ""
 
 
+_TYPE_TOKEN_RE = re.compile(r"\b(?:CardType|SubType|SuperType)_([A-Za-z0-9_]+)")
+
+
+def _clean_type_label(
+    types: Any = None,
+    subtypes: Any = None,
+    *,
+    is_token: bool = False,
+) -> str:
+    """Format Arena enum card types / subtypes into a human-readable type line."""
+    clean_types: list[str] = []
+    if isinstance(types, str):
+        cleaned = _TYPE_TOKEN_RE.sub(lambda m: m.group(1).replace("_", " "), types).strip()
+        if cleaned:
+            clean_types = [cleaned]
+    elif isinstance(types, list):
+        for ct in types:
+            raw = str(ct or "").strip()
+            if not raw:
+                continue
+            label = _CARD_TYPE_LABELS.get(raw) or _TYPE_TOKEN_RE.sub(
+                lambda m: m.group(1).replace("_", " "), raw
+            ).strip()
+            if label and label not in clean_types:
+                clean_types.append(label)
+    clean_subs: list[str] = []
+    if isinstance(subtypes, list):
+        for st in subtypes:
+            raw = str(st or "").strip()
+            if not raw:
+                continue
+            label = _TYPE_TOKEN_RE.sub(lambda m: m.group(1).replace("_", " "), raw).strip()
+            if label and label not in clean_subs:
+                clean_subs.append(label)
+    prefix = "Token " if (is_token and "Token" not in " ".join(clean_types)) else ""
+    base = (prefix + " ".join(clean_types)).strip()
+    if clean_subs and base:
+        return f"{base} — {' '.join(clean_subs)}"[:120]
+    if clean_subs:
+        return f"{prefix}{' '.join(clean_subs)}".strip()[:120]
+    return base[:120] if clean_types else ""
+
+
+def _fallback_token_name(
+    gid: int,
+    types: Any = None,
+    subtypes: Any = None,
+    *,
+    is_token: bool = False,
+    power: Any = None,
+    toughness: Any = None,
+) -> str:
+    """Synthesize a readable name for Arena tokens when no printed card name is known."""
+    if not is_token:
+        return f"Card #{gid}"
+    clean_subs: list[str] = []
+    sub_items = [subtypes] if isinstance(subtypes, str) else (subtypes if isinstance(subtypes, (list, tuple, set)) else ())
+    for st in sub_items:
+        raw = str(st or "").strip()
+        if raw:
+            label = _TYPE_TOKEN_RE.sub(lambda m: m.group(1).replace("_", " "), raw).strip()
+            if label and label not in clean_subs:
+                clean_subs.append(label)
+    clean_types: list[str] = []
+    type_items = [types] if isinstance(types, str) else (types if isinstance(types, (list, tuple, set)) else ())
+    for ct in type_items:
+        raw = str(ct or "").strip()
+        if raw:
+            label = _CARD_TYPE_LABELS.get(raw) or _TYPE_TOKEN_RE.sub(
+                lambda m: m.group(1).replace("_", " "), raw
+            ).strip()
+            if label and label not in clean_types:
+                clean_types.append(label)
+    noun = " ".join(clean_subs) if clean_subs else (" ".join(clean_types) if clean_types else f"#{gid}")
+    if power is not None and toughness is not None:
+        return f"{power}/{toughness} {noun} Token"[:120]
+    return f"{noun} Token"[:120]
+
+
 def _replay_security_headers(response: Any, *, is_html: bool = False, no_store: bool = False) -> Any:
     """Apply strict headers while permitting Scryfall card art images on replay pages."""
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -222,7 +302,7 @@ def _replay_security_headers(response: Any, *, is_html: bool = False, no_store: 
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self'; "
-            "img-src 'self' data: https://cards.scryfall.io https://api.scryfall.com; "
+            "img-src 'self' data: https://cards.scryfall.io https://api.scryfall.com https://c1.scryfall.com https://c2.scryfall.com; "
             "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
         )
     if no_store:
@@ -355,9 +435,33 @@ def _load_cached_cards(conn, grp_ids: set[int]) -> dict[int, dict[str, Any]]:
     return out
 
 
+_PLACEHOLDER_NAME_RE = re.compile(
+    r"^(?:Card #\d+|Unknown(?: Card)?(?:[_ ]#?\d+|#\d+|_?\s*\(\d+\))?)$",
+    re.IGNORECASE,
+)
+
+
 def _is_placeholder_name(name: Any) -> bool:
     s = str(name or "").strip()
-    return (not s) or s.startswith("Card #")
+    return (not s) or bool(_PLACEHOLDER_NAME_RE.fullmatch(s))
+
+
+def _scryfall_lookup_name(name: Any) -> str:
+    nm = str(name or "").strip()
+    if nm.lower().endswith(" ability"):
+        nm = nm[:-8].strip()
+    return nm
+
+
+def _is_token_entry(entry: dict[str, Any]) -> bool:
+    return entry.get("is_token") is True or entry.get("token") is True
+
+
+def _is_synthesized_token_entry(entry: dict[str, Any]) -> bool:
+    if not _is_token_entry(entry):
+        return False
+    nm = str(entry.get("name") or "").strip()
+    return _is_placeholder_name(nm) or nm.lower().endswith(" token")
 
 
 def _rewrite_placeholder_event_names(steps: list[dict[str, Any]], cards: dict[str, dict[str, Any]]) -> None:
@@ -451,22 +555,25 @@ async def enrich_cards_with_scryfall(cards: dict[str, dict[str, Any]]) -> dict[s
     missing_names: list[str] = []
     missing_arena_ids: list[int] = []
     seen_missing_names: set[str] = set()
+    not_found_arena_ids: set[int] = set()
+    not_found_names: set[str] = set()
     for k, entry in list(cards.items()):
         if not isinstance(entry, dict):
             continue
+        if _is_synthesized_token_entry(entry):
+            continue
+        is_tok = _is_token_entry(entry)
         needs_art = not entry.get("img") or "api.scryfall.com" in str(entry.get("img"))
         needs_name = _is_placeholder_name(entry.get("name"))
         if not needs_art and not needs_name:
             continue
         if not needs_name:
-            nm = str(entry["name"]).strip()
-            if nm.lower().endswith(" ability"):
-                nm = nm[:-8].strip()
+            nm = _scryfall_lookup_name(entry.get("name"))
             low = nm.lower()
             if low and low not in seen_missing_names:
                 seen_missing_names.add(low)
                 missing_names.append(nm)
-        else:
+        elif not is_tok:
             try:
                 gid = int(k)
                 if gid > 0:
@@ -494,6 +601,11 @@ async def enrich_cards_with_scryfall(cards: dict[str, dict[str, Any]]) -> dict[s
                 if resp.status_code != 200:
                     continue
                 data = resp.json()
+                for nf in data.get("not_found") or []:
+                    if isinstance(nf, dict) and nf.get("name"):
+                        nf_low = _scryfall_lookup_name(nf["name"]).lower()
+                        if nf_low:
+                            not_found_names.add(nf_low)
                 for sc in data.get("data") or []:
                     if not isinstance(sc, dict):
                         continue
@@ -522,6 +634,8 @@ async def enrich_cards_with_scryfall(cards: dict[str, dict[str, Any]]) -> dict[s
                         if str(gid) in cards:
                             _merge_card_entry(cards[str(gid)], parsed)
                             fetched_to_cache[str(gid)] = parsed
+                    elif aresp.status_code == 404:
+                        not_found_arena_ids.add(gid)
                 except Exception:
                     continue
         except Exception as exc:
@@ -535,21 +649,30 @@ async def enrich_cards_with_scryfall(cards: dict[str, dict[str, Any]]) -> dict[s
         with _get_db().get_db() as conn:
             _upsert_card_art_rows(conn, fetched_to_cache)
 
-    # Ensure every card has at least a Scryfall redirect fallback image URL
+    # Ensure non-token resolved cards have a Scryfall redirect fallback URL unless Scryfall returned 404
     for k, entry in cards.items():
         if not isinstance(entry, dict):
+            continue
+        if _is_token_entry(entry):
             continue
         if not entry.get("img"):
             try:
                 gid = int(k)
             except (TypeError, ValueError):
                 gid = 0
-            if gid > 0:
+            nm = str(entry.get("name") or "").strip()
+            lookup_low = _scryfall_lookup_name(nm).lower()
+            if (
+                gid > 0
+                and gid not in not_found_arena_ids
+                and not _is_placeholder_name(nm)
+                and lookup_low not in not_found_names
+            ):
                 entry["img"] = f"https://api.scryfall.com/cards/arena/{gid}?format=image&version=normal"
                 if not entry.get("art"):
                     entry["art"] = f"https://api.scryfall.com/cards/arena/{gid}?format=image&version=art_crop"
-            elif entry.get("name"):
-                q = quote(str(entry["name"]), safe="")
+            elif nm and not _is_placeholder_name(nm) and lookup_low not in not_found_names:
+                q = quote(nm, safe="")
                 entry["img"] = f"https://api.scryfall.com/cards/named?exact={q}&format=image&version=normal"
                 if not entry.get("art"):
                     entry["art"] = f"https://api.scryfall.com/cards/named?exact={q}&format=image&version=art_crop"
@@ -855,30 +978,73 @@ def extract_replay_from_bundle(
     first_player: Optional[str] = None
 
     cards_dict: dict[str, dict[str, Any]] = {}
+    non_token_keys: set[str] = set()
 
-    def _register_card(gid: int, fallback_name: str = "", card_types: Optional[list[str]] = None) -> None:
+    def _register_card(
+        gid: int,
+        fallback_name: str = "",
+        card_types: Optional[list[str]] = None,
+        *,
+        subtypes: Optional[list[str]] = None,
+        is_token: bool = False,
+        power: Any = None,
+        toughness: Any = None,
+    ) -> None:
         if gid <= 0:
             return
         key = str(gid)
-        resolved_name = fallback_name or bundle_names.get(gid, "")
-        if key in cards_dict:
-            if resolved_name and _is_placeholder_name(cards_dict[key].get("name")):
-                cards_dict[key]["name"] = resolved_name
-            return
+        raw_fallback = " ".join(str(fallback_name or "").split())[:120]
+        clean_fallback = "" if _is_placeholder_name(raw_fallback) else raw_fallback
+        resolved_name = clean_fallback or bundle_names.get(gid, "")
+        if not resolved_name and is_token:
+            resolved_name = _fallback_token_name(
+                gid, card_types, subtypes, is_token=True, power=power, toughness=toughness
+            )
+        if not is_token:
+            non_token_keys.add(key)
         hit = cached_cards.get(gid) or {}
-        type_str = hit.get("type") or " ".join(_CARD_TYPE_LABELS.get(ct, "") for ct in (card_types or []) if ct in _CARD_TYPE_LABELS).strip()
-        cards_dict[key] = {
+        hit_type = hit.get("type")
+        if key in cards_dict:
+            existing = cards_dict[key]
+            existing_name = str(existing.get("name") or "")
+            if not is_token:
+                existing.pop("is_token", None)
+                if resolved_name and (
+                    _is_placeholder_name(existing_name) or existing_name.endswith(" Token")
+                ):
+                    existing["name"] = resolved_name
+                if str(existing.get("type") or "").startswith("Token "):
+                    updated_type = (
+                        _clean_type_label(hit_type, is_token=False)
+                        if hit_type
+                        else _clean_type_label(card_types, subtypes, is_token=False)
+                    )
+                    if updated_type:
+                        existing["type"] = updated_type
+            elif resolved_name and _is_placeholder_name(existing_name):
+                existing["name"] = resolved_name
+            return
+        eff_is_token = bool(is_token and key not in non_token_keys)
+        type_str = (
+            _clean_type_label(hit_type, is_token=eff_is_token)
+            if hit_type
+            else _clean_type_label(card_types, subtypes, is_token=eff_is_token)
+        )
+        entry: dict[str, Any] = {
             "name": hit.get("name") or resolved_name or f"Card #{gid}",
             "cost": hit.get("cost") or "",
             "type": type_str,
-            "power": hit.get("power") or "",
-            "toughness": hit.get("toughness") or "",
+            "power": hit.get("power") or (str(power) if power is not None else ""),
+            "toughness": hit.get("toughness") or (str(toughness) if toughness is not None else ""),
             "colors": hit.get("colors") or "",
             "rarity": hit.get("rarity") or "",
             "text": hit.get("text") or "",
             "img": hit.get("img") or "",
             "art": hit.get("art") or "",
         }
+        if eff_is_token:
+            entry["is_token"] = True
+        cards_dict[key] = entry
 
     def _zone_ids_by_type(ztype: str, owner_seat: Optional[int] = None) -> list[int]:
         out: list[int] = []
@@ -906,12 +1072,28 @@ def extract_replay_from_bundle(
             o = objects.get(iid)
             if not o or o.get("gid", 0) <= 0:
                 return None
-            _register_card(o["gid"], o.get("name", ""), o.get("types"))
+            _register_card(
+                o["gid"],
+                o.get("name", ""),
+                o.get("types"),
+                subtypes=o.get("subtypes"),
+                is_token=bool(o.get("tok")),
+                power=o.get("p"),
+                toughness=o.get("t"),
+            )
             return {"iid": iid, "gid": o["gid"]}
 
         def _compact_perm(o: dict[str, Any]) -> dict[str, Any]:
             gid = o.get("gid", 0)
-            _register_card(gid, o.get("name", ""), o.get("types"))
+            _register_card(
+                gid,
+                o.get("name", ""),
+                o.get("types"),
+                subtypes=o.get("subtypes"),
+                is_token=bool(o.get("tok")),
+                power=o.get("p"),
+                toughness=o.get("t"),
+            )
             is_land = "CardType_Land" in (o.get("types") or []) and "CardType_Creature" not in (o.get("types") or [])
             perm: dict[str, Any] = {
                 "iid": o["iid"],
@@ -995,7 +1177,7 @@ def extract_replay_from_bundle(
             o = objects.get(iid)
             if not o or o.get("gid", 0) <= 0:
                 continue
-            _register_card(o["gid"], o.get("name", ""), o.get("types"))
+            _register_card(o["gid"], o.get("name", ""), o.get("types"), subtypes=o.get("subtypes"))
             stack.append(
                 {
                     "iid": iid,
@@ -1176,6 +1358,7 @@ def extract_replay_from_bundle(
                 "owner": int(o.get("ownerSeatId") or prev_o.get("owner") or 0),
                 "ctrl": int(o.get("controllerSeatId") or prev_o.get("ctrl") or 0),
                 "types": list(o.get("cardTypes")) if "cardTypes" in o else list(prev_o.get("types") or []),
+                "subtypes": list(o.get("subtypes")) if "subtypes" in o else list(prev_o.get("subtypes") or []),
                 "kind": str(o.get("type") or prev_o.get("kind") or ""),
                 "tapped": bool(o.get("isTapped")) if "isTapped" in o else bool(prev_o.get("tapped")),
                 "sick": bool(o.get("hasSummoningSickness")) if "hasSummoningSickness" in o else bool(prev_o.get("sick")),
@@ -1293,26 +1476,67 @@ def _fallback_steps_from_packet_and_final(
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Synthesize replay steps from packet decision snapshots or final_state when GRE log is absent."""
     cards: dict[str, dict[str, Any]] = {}
+    non_token_keys: set[str] = set()
     steps: list[dict[str, Any]] = []
 
     def _reg_obj(obj: dict[str, Any]) -> Optional[dict[str, Any]]:
         gid = int(obj.get("grp_id") or obj.get("grpId") or 0)
-        name = str(obj.get("name") or "")
+        raw_name = " ".join(str(obj.get("name") or "").split())[:120]
+        name = "" if _is_placeholder_name(raw_name) else raw_name
+        is_token = str(obj.get("object_kind") or "").upper() == "TOKEN"
         if gid <= 0 and not name:
             return None
+        if not name and is_token:
+            name = _fallback_token_name(
+                gid,
+                obj.get("card_types"),
+                obj.get("subtypes"),
+                is_token=True,
+                power=obj.get("power"),
+                toughness=obj.get("toughness"),
+            )
         key = str(gid) if gid > 0 else f"n:{name.lower()}"
-        if key not in cards:
-            hit = cached_cards.get(gid) if gid > 0 else {}
-            cards[key] = {
+        if not is_token:
+            non_token_keys.add(key)
+        hit = cached_cards.get(gid) if gid > 0 else {}
+        raw_type = (hit or {}).get("type") or obj.get("type_line")
+        if key in cards:
+            existing = cards[key]
+            existing_name = str(existing.get("name") or "")
+            if not is_token:
+                existing.pop("is_token", None)
+                if name and (_is_placeholder_name(existing_name) or existing_name.endswith(" Token")):
+                    existing["name"] = name
+                if str(existing.get("type") or "").startswith("Token "):
+                    updated_type = (
+                        _clean_type_label(raw_type, is_token=False)
+                        if raw_type
+                        else _clean_type_label(obj.get("card_types"), obj.get("subtypes"), is_token=False)
+                    )
+                    if updated_type:
+                        existing["type"] = updated_type
+            elif name and _is_placeholder_name(existing_name):
+                existing["name"] = name
+        else:
+            eff_is_token = bool(is_token and key not in non_token_keys)
+            clean_type = (
+                _clean_type_label(raw_type, is_token=eff_is_token)
+                if raw_type
+                else _clean_type_label(obj.get("card_types"), obj.get("subtypes"), is_token=eff_is_token)
+            )
+            entry: dict[str, Any] = {
                 "name": name or (hit or {}).get("name") or f"Card #{gid}",
                 "cost": (hit or {}).get("cost") or str(obj.get("mana_cost") or ""),
-                "type": (hit or {}).get("type") or str(obj.get("type_line") or ""),
+                "type": clean_type,
                 "colors": (hit or {}).get("colors") or "",
                 "rarity": (hit or {}).get("rarity") or "",
                 "text": (hit or {}).get("text") or str(obj.get("oracle_text") or ""),
                 "img": (hit or {}).get("img") or "",
                 "art": (hit or {}).get("art") or "",
             }
+            if eff_is_token:
+                entry["is_token"] = True
+            cards[key] = entry
         return {"iid": int(obj.get("instance_id") or len(cards)), "gid": gid if gid > 0 else key}
 
     def _from_state_dict(st: dict[str, Any], idx: int, coach: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -1471,9 +1695,13 @@ def _write_gz_json(root: Path, rel: str, payload: dict[str, Any]) -> int:
     target = match_bundles._safe_target(root, rel)
     target.parent.mkdir(parents=True, exist_ok=True)
     raw = gzip.compress(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8"))
-    tmp = target.with_suffix(".part")
-    tmp.write_bytes(raw)
-    os.replace(tmp, target)
+    tmp = target.with_name(f"{target.name}.{secrets.token_hex(6)}.part")
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return len(raw)
 
 
@@ -1506,10 +1734,11 @@ def _sanitize_replay_payload(payload: dict[str, Any], match_id: str) -> dict[str
         ckey = str(k).strip()[:64]
         if not ckey:
             continue
-        cards_clean[ckey] = {
+        is_tok = c.get("is_token") is True or c.get("token") is True
+        card_entry = {
             "name": " ".join(str(c.get("name") or "").split())[:120],
             "cost": str(c.get("cost") or "")[:60],
-            "type": str(c.get("type") or "")[:120],
+            "type": _clean_type_label(str(c.get("type") or ""), is_token=is_tok)[:120],
             "power": str(c.get("power") or "")[:12],
             "toughness": str(c.get("toughness") or "")[:12],
             "colors": "".join(ch for ch in str(c.get("colors") or "").upper() if ch in "WUBRG")[:5],
@@ -1518,6 +1747,9 @@ def _sanitize_replay_payload(payload: dict[str, Any], match_id: str) -> dict[str
             "img": _sanitize_img_url(c.get("img")),
             "art": _sanitize_img_url(c.get("art")),
         }
+        if is_tok:
+            card_entry["is_token"] = True
+        cards_clean[ckey] = card_entry
 
     steps_clean: list[dict[str, Any]] = []
     for idx, st in enumerate(steps_in[:MAX_STEPS]):
@@ -1642,6 +1874,10 @@ async def store_replay(
             existing_bug_id = str(existing["bug_id"] or "")
             existing_thread = str(existing["bug_thread_url"] or "")
             existing_diag = str(existing["diag_rel_path"] or "")
+            existing_steps = int(existing["step_count"] or 0)
+            existing_source = str(existing["source"] or "")
+            existing_rel = str(existing["replay_rel_path"] or "")
+            existing_size = int(existing["size_bytes"] or 0)
         else:
             share_id = _new_share_id()
             for _ in range(8):
@@ -1653,10 +1889,28 @@ async def store_replay(
             existing_bug_id = ""
             existing_thread = ""
             existing_diag = ""
+            existing_steps = 0
+            existing_source = ""
+            existing_rel = ""
+            existing_size = 0
 
+    new_steps = len(clean["steps"])
+    should_replace_payload = (
+        existing is None
+        or not existing_rel
+        or new_steps > existing_steps
+        or (
+            new_steps == existing_steps
+            and (existing_source in ("client", "client_checked") or source in ("bundle", "bug_report"))
+        )
+    )
     clean["share_id"] = share_id
-    rel = _relative_replay_path(owner, share_id, is_diag=False)
-    size_bytes = _write_gz_json(root, rel, clean)
+    if should_replace_payload:
+        rel = _relative_replay_path(owner, share_id, is_diag=False)
+        size_bytes = _write_gz_json(root, rel, clean)
+    else:
+        rel = existing_rel
+        size_bytes = existing_size
 
     diag_rel = existing_diag
     final_tier = "bug_report" if (tier == "bug_report" or existing_tier == "bug_report") else "light"
@@ -1667,9 +1921,14 @@ async def store_replay(
         _write_gz_json(root, diag_rel, diag_payload)
         final_tier = "bug_report"
 
+    upgrade_sql = (
+        "(excluded.step_count > match_replays.step_count "
+        "OR (excluded.step_count = match_replays.step_count "
+        "AND (match_replays.source IN ('client', 'client_checked') OR excluded.source IN ('bundle', 'bug_report'))))"
+    )
     with _get_db().get_db() as conn:
         conn.execute(
-            """
+            f"""
             INSERT INTO match_replays (
                 share_id, owner, match_id, played_at, result, format_name, format_bucket,
                 deck_name, deck_colors, opponent_colors, turns, step_count, autopilot,
@@ -1684,17 +1943,18 @@ async def store_replay(
                 deck_name = CASE WHEN excluded.deck_name != '' THEN excluded.deck_name ELSE match_replays.deck_name END,
                 deck_colors = CASE WHEN excluded.deck_colors != '' THEN excluded.deck_colors ELSE match_replays.deck_colors END,
                 opponent_colors = CASE WHEN excluded.opponent_colors != '' THEN excluded.opponent_colors ELSE match_replays.opponent_colors END,
-                turns = CASE WHEN excluded.turns > 0 THEN excluded.turns ELSE match_replays.turns END,
-                step_count = excluded.step_count,
+                turns = CASE WHEN {upgrade_sql} AND excluded.turns > 0 THEN excluded.turns WHEN match_replays.turns > 0 THEN match_replays.turns ELSE excluded.turns END,
+                step_count = CASE WHEN {upgrade_sql} THEN excluded.step_count ELSE match_replays.step_count END,
                 autopilot = COALESCE(excluded.autopilot, match_replays.autopilot),
                 tier = CASE WHEN excluded.tier = 'bug_report' THEN 'bug_report' ELSE match_replays.tier END,
+                source = CASE WHEN {upgrade_sql} THEN excluded.source ELSE match_replays.source END,
                 bug_id = CASE WHEN excluded.bug_id != '' THEN excluded.bug_id ELSE match_replays.bug_id END,
                 bug_thread_url = CASE WHEN excluded.bug_thread_url != '' THEN excluded.bug_thread_url ELSE match_replays.bug_thread_url END,
-                replay_rel_path = excluded.replay_rel_path,
+                replay_rel_path = CASE WHEN {upgrade_sql} THEN excluded.replay_rel_path ELSE match_replays.replay_rel_path END,
                 diag_rel_path = CASE WHEN excluded.diag_rel_path != '' THEN excluded.diag_rel_path ELSE match_replays.diag_rel_path END,
-                size_bytes = excluded.size_bytes,
-                featured_card_name = CASE WHEN excluded.featured_card_name != '' THEN excluded.featured_card_name ELSE match_replays.featured_card_name END,
-                featured_card_art = CASE WHEN excluded.featured_card_art != '' THEN excluded.featured_card_art ELSE match_replays.featured_card_art END,
+                size_bytes = CASE WHEN {upgrade_sql} THEN excluded.size_bytes ELSE match_replays.size_bytes END,
+                featured_card_name = CASE WHEN {upgrade_sql} AND excluded.featured_card_name != '' THEN excluded.featured_card_name ELSE match_replays.featured_card_name END,
+                featured_card_art = CASE WHEN {upgrade_sql} AND excluded.featured_card_art != '' THEN excluded.featured_card_art ELSE match_replays.featured_card_art END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -1709,7 +1969,7 @@ async def store_replay(
                 meta["deck_colors"],
                 meta["opponent_colors"],
                 int(meta["turns"]),
-                len(clean["steps"]),
+                new_steps,
                 ap_val,
                 final_tier,
                 source,
@@ -1724,12 +1984,16 @@ async def store_replay(
                 now,
             ),
         )
+        stored_row = conn.execute(
+            "SELECT step_count, size_bytes, tier FROM match_replays WHERE owner = ? AND match_id = ?",
+            (owner, match_id),
+        ).fetchone()
     return {
         "share_id": share_id,
         "url": f"/matches/{share_id}",
-        "tier": final_tier,
-        "step_count": len(clean["steps"]),
-        "size_bytes": size_bytes,
+        "tier": str(stored_row["tier"]) if stored_row else final_tier,
+        "step_count": int(stored_row["step_count"]) if stored_row else new_steps,
+        "size_bytes": int(stored_row["size_bytes"]) if stored_row else size_bytes,
     }
 
 
@@ -2095,6 +2359,98 @@ def _resolve_replay_context(conn, share_id: str) -> Optional[dict[str, Any]]:
     return d
 
 
+_UPGRADE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_upgrade_lock(share_id: str) -> asyncio.Lock:
+    if len(_UPGRADE_LOCKS) > 512:
+        for k in [k for k, lk in _UPGRADE_LOCKS.items() if not lk.locked()]:
+            _UPGRADE_LOCKS.pop(k, None)
+    lock = _UPGRADE_LOCKS.get(share_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _UPGRADE_LOCKS[share_id] = lock
+    return lock
+
+
+def _seed_match_row_from_ctx(mr: Any, fresh: dict[str, Any]) -> dict[str, Any]:
+    seeded: dict[str, Any] = dict(mr) if mr else {}
+    for col in ("match_id", "format_name", "deck_name", "deck_colors", "opponent_colors"):
+        if not seeded.get(col) and fresh.get(col):
+            seeded[col] = fresh[col]
+    if str(seeded.get("result") or "").strip().lower() in ("", "unknown") and fresh.get("result"):
+        seeded["result"] = fresh["result"]
+    for num_col in ("played_at", "turns"):
+        if not seeded.get(num_col) and fresh.get(num_col):
+            seeded[num_col] = fresh[num_col]
+    if seeded.get("autopilot") is None and fresh.get("autopilot") is not None:
+        seeded["autopilot"] = fresh["autopilot"]
+    return seeded
+
+
+async def _maybe_upgrade_stale_replay_from_bundle(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade a 1-step client replay from its stored match_bundle while keeping share_id."""
+    if ctx.get("source") != "client" or int(ctx.get("step_count") or 0) > 1:
+        return ctx
+    share_id = str(ctx.get("share_id") or "")
+    if not share_id:
+        return ctx
+    try:
+        async with _get_upgrade_lock(share_id):
+            with _get_db().get_db() as conn:
+                fresh = _resolve_replay_context(conn, share_id)
+                if not fresh or fresh.get("source") != "client" or int(fresh.get("step_count") or 0) > 1:
+                    return fresh or ctx
+                owner = str(fresh.get("owner") or "")
+                mid = str(fresh.get("match_id") or "")
+                if not owner or not mid:
+                    return fresh
+                br = conn.execute(
+                    "SELECT path FROM match_bundles WHERE owner = ? AND match_id = ? ORDER BY received_at DESC LIMIT 1",
+                    (owner, mid),
+                ).fetchone()
+                if not br or not br["path"]:
+                    return fresh
+                mr = conn.execute(
+                    "SELECT * FROM player_matches WHERE owner = ? AND match_id = ?",
+                    (owner, mid),
+                ).fetchone()
+                bundle_path = str(br["path"])
+                match_row = _seed_match_row_from_ctx(mr, fresh)
+
+            def _extract() -> Optional[dict[str, Any]]:
+                bundle_dict = _read_gz_json(match_bundles.bundle_root(), bundle_path)
+                if not bundle_dict:
+                    return None
+                return extract_replay_from_bundle(bundle_dict, match_row=match_row, cached_cards={})
+
+            extracted = await asyncio.to_thread(_extract)
+            if not extracted or len(extracted.get("steps") or []) <= int(fresh.get("step_count") or 0):
+                with _get_db().get_db() as conn:
+                    conn.execute(
+                        "UPDATE match_replays SET source = 'client_checked' WHERE share_id = ? AND source = 'client'",
+                        (share_id,),
+                    )
+                fresh["source"] = "client_checked"
+                return fresh
+
+            await store_replay(
+                owner=owner,
+                match_id=mid,
+                replay_payload=extracted,
+                source="bundle",
+                tier=str(fresh.get("tier") or "light"),
+                bug_id=str(fresh.get("bug_id") or ""),
+                bug_thread_url=str(fresh.get("bug_thread_url") or ""),
+            )
+            with _get_db().get_db() as conn:
+                refreshed = _resolve_replay_context(conn, share_id)
+            return refreshed or fresh
+    except Exception as exc:
+        logger.debug("Stale replay upgrade skipped for %s: %s", share_id, exc)
+        return ctx
+
+
 @router.get("/matches/{share_id}", response_class=HTMLResponse)
 async def match_replay_page(share_id: str, request: Request):
     """Public shareable turn-by-turn match replay page with Discord OpenGraph metadata."""
@@ -2114,6 +2470,7 @@ async def match_replay_page(share_id: str, request: Request):
     )
     if not ctx.get("is_public") and not (is_owner or is_admin):
         raise HTTPException(404, "Match replay not found")
+    ctx = await _maybe_upgrade_stale_replay_from_bundle(ctx)
     can_view_diagnostics = bool((is_owner or is_admin) and ctx.get("diag_rel_path"))
 
     res_upper = (ctx.get("result") or "MATCH").upper()
@@ -2169,6 +2526,7 @@ async def api_get_replay(share_id: str, request: Request):
     )
     if not ctx.get("is_public") and not (is_owner or is_admin):
         raise HTTPException(404, "Match replay not found")
+    ctx = await _maybe_upgrade_stale_replay_from_bundle(ctx)
 
     data = _read_gz_json(replays_root(), str(ctx.get("replay_rel_path") or ""))
     if not data:

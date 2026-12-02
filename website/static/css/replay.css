@@ -91,9 +91,27 @@
     align-items: start;
 }
 
+.playmat-column,
+.rail-column,
+.playmat,
+.bf-half,
+.timeline-card {
+    min-width: 0;
+}
+
+@media (min-width: 981px) {
+    body {
+        overflow-x: clip;
+    }
+    .rail-column {
+        position: sticky;
+        top: 18px;
+    }
+}
+
 @media (max-width: 980px) {
     .replay-layout {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 }
 
@@ -219,6 +237,7 @@
     border-color: rgba(127, 176, 105, 0.55);
     color: var(--good);
 }
+.life-badge.you-life.is-dead,
 .life-badge.opp-life {
     border-color: rgba(224, 118, 104, 0.55);
     color: #e07668;
@@ -263,16 +282,17 @@
 .bf-half {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 14px;
     min-block-size: 132px;
-    padding: 6px 4px;
+    padding: 8px 4px;
 }
 
 .bf-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 14px 12px;
+    padding: 4px 2px;
     min-block-size: 48px;
 }
 
@@ -315,7 +335,7 @@
         transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
     }
     .perm-card.is-tapped {
-        transform: rotate(9deg);
+        transform: rotate(7deg);
     }
     @media (hover: hover) {
         .perm-card:hover {
@@ -898,6 +918,15 @@ dialog.zone-dialog::backdrop {
     border-radius: 12px;
     border: 1px solid var(--rule);
 }
+.inspector-art-fallback {
+    width: 100%;
+    aspect-ratio: 488 / 680;
+    border-radius: 12px;
+    border: 1px solid var(--rule);
+    padding: 18px;
+    font-size: 1rem;
+    white-space: pre-line;
+}
 .inspector-status {
     font-family: var(--sans);
     font-size: 0.82rem;
@@ -932,7 +961,8 @@ dialog.zone-dialog::backdrop {
     padding: 0;
     cursor: pointer;
 }
-.zone-card-item img {
+.zone-card-item img,
+.zone-card-item .art-fallback {
     width: 100%;
     aspect-ratio: 488 / 680;
     object-fit: cover;

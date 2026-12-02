@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import time
 from typing import Any
 
+from arenamcp.card_db import is_unknown_card_name
 from arenamcp.match_bundle import redact
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,61 @@ def _extract_scryfall_art(scryfall_cache: Any, gid: int, name: str) -> dict[str,
     }
 
 
+_TYPE_TOKEN_RE = re.compile(r"\b(?:CardType|SubType|SuperType)_([A-Za-z0-9_]+)")
+_CARD_PLACEHOLDER_RE = re.compile(r"Card #\d+")
+
+
+def _is_placeholder_name(name: Any) -> bool:
+    s = str(name or "").strip()
+    return is_unknown_card_name(s) or bool(_CARD_PLACEHOLDER_RE.fullmatch(s))
+
+
+def _clean_enum_tokens(items: Any) -> list[str]:
+    if isinstance(items, str):
+        iterable: Any = [items]
+    elif isinstance(items, (list, tuple, set)):
+        iterable = items
+    else:
+        return []
+    out: list[str] = []
+    for raw in iterable:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        cleaned = _TYPE_TOKEN_RE.sub(lambda m: m.group(1).replace("_", " "), text).strip()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _clean_obj_type_line(obj: dict[str, Any], *, is_token: bool) -> str:
+    raw_tl = str(obj.get("type_line") or "").strip()
+    if raw_tl:
+        cleaned = _TYPE_TOKEN_RE.sub(lambda m: m.group(1).replace("_", " "), raw_tl).strip()
+        if is_token and "Token" not in cleaned:
+            return f"Token {cleaned}"[:120]
+        return cleaned[:120]
+    ctypes = _clean_enum_tokens(obj.get("card_types"))
+    subs = _clean_enum_tokens(obj.get("subtypes"))
+    prefix = "Token " if (is_token and "Token" not in " ".join(ctypes)) else ""
+    base = f"{prefix}{' '.join(ctypes)}".strip()
+    if subs and base:
+        return f"{base} — {' '.join(subs)}"[:120]
+    if subs:
+        return f"{prefix}{' '.join(subs)}".strip()[:120]
+    return base[:120]
+
+
+def _synthesize_token_name(gid: int, obj: dict[str, Any]) -> str:
+    subs = _clean_enum_tokens(obj.get("subtypes"))
+    ctypes = _clean_enum_tokens(obj.get("card_types"))
+    noun = " ".join(subs) if subs else (" ".join(ctypes) if ctypes else f"#{gid}")
+    p, t = obj.get("power"), obj.get("toughness")
+    if p is not None and t is not None:
+        return f"{p}/{t} {noun} Token"[:120]
+    return f"{noun} Token"[:120]
+
+
 class LiveReplayRecorder:
     """In-memory lightweight recorder for a single match's board transitions."""
 
@@ -114,6 +171,7 @@ class LiveReplayRecorder:
         self.match_id: str = ""
         self._steps: list[dict[str, Any]] = []
         self._cards: dict[str, dict[str, Any]] = {}
+        self._non_token_keys: set[str] = set()
         self._last_sig: tuple[Any, ...] | None = None
         self._starting_life: int = 20
         self._first_player: str = ""
@@ -124,25 +182,47 @@ class LiveReplayRecorder:
 
     def _register_obj_card(self, obj: dict[str, Any]) -> tuple[str, int | str] | None:
         gid = int(obj.get("grp_id") or obj.get("grpId") or 0)
-        name = " ".join(str(obj.get("name") or "").split())[:120]
+        raw_name = " ".join(str(obj.get("name") or "").split())[:120]
+        name = "" if _is_placeholder_name(raw_name) else raw_name
+        is_token = str(obj.get("object_kind") or "").upper() == "TOKEN" or "Token" in str(
+            obj.get("type_line") or ""
+        )
         if gid <= 0 and not name:
             return None
+        if not name and is_token:
+            name = _synthesize_token_name(gid, obj)
         key = str(gid) if gid > 0 else f"n:{name.lower()}"
+        if not is_token:
+            self._non_token_keys.add(key)
         if key not in self._cards:
-            self._cards[key] = {
+            entry: dict[str, Any] = {
                 "name": name or f"Card #{gid}",
                 "cost": str(obj.get("mana_cost") or "")[:60],
-                "type": str(obj.get("type_line") or " ".join(obj.get("card_types") or []))[:120],
-                "power": str(obj.get("power") or "") if obj.get("power") is not None else "",
-                "toughness": str(obj.get("toughness") or "") if obj.get("toughness") is not None else "",
+                "type": _clean_obj_type_line(obj, is_token=is_token),
+                "power": str(obj["power"]) if obj.get("power") is not None else "",
+                "toughness": str(obj["toughness"]) if obj.get("toughness") is not None else "",
                 "colors": "".join(c for c in (obj.get("colors") or []) if c in "WUBRG")[:5],
                 "rarity": str(obj.get("rarity") or "").lower()[:16],
                 "text": str(obj.get("oracle_text") or "")[:1200],
                 "img": "",
                 "art": "",
             }
-        elif name and (not self._cards[key]["name"] or self._cards[key]["name"].startswith("Card #")):
-            self._cards[key]["name"] = name
+            if is_token and key not in self._non_token_keys:
+                entry["is_token"] = True
+            self._cards[key] = entry
+        else:
+            existing = self._cards[key]
+            existing_name = str(existing.get("name") or "")
+            if not is_token:
+                existing.pop("is_token", None)
+                if name and (_is_placeholder_name(existing_name) or existing_name.endswith(" Token")):
+                    existing["name"] = name
+                if str(existing.get("type") or "").startswith("Token "):
+                    clean_type = _clean_obj_type_line(obj, is_token=False)
+                    if clean_type:
+                        existing["type"] = clean_type
+            elif name and _is_placeholder_name(existing_name):
+                existing["name"] = name
         return key, (gid if gid > 0 else key)
 
     def record_snapshot(self, state: dict[str, Any] | None) -> bool:
