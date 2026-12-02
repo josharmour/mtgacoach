@@ -362,7 +362,7 @@ def _resolve_active_trace_field(key: str) -> Any:
         return None
 
 
-def record_takeover_event(
+def _record_takeover_event_internal(
     *,
     timestamp: float | None = None,
     match_id: str | None = None,
@@ -378,8 +378,8 @@ def record_takeover_event(
     automatic: bool | None = None,
     capture_id: str | None = None,
     recovery_action_diffs: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Record a structured, redacted-safe takeover event for *match_id*."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Internal helper returning ``(live_stored_record, public_copy)``."""
     gs = game_state if isinstance(game_state, dict) else {}
     turn_info = gs.get("turn") or gs.get("turn_info") or {}
     if not isinstance(turn_info, dict):
@@ -458,7 +458,44 @@ def record_takeover_event(
         while len(_TAKEOVER_EVENTS_BY_MATCH) > MAX_TRACKED_MATCHES:
             _TAKEOVER_EVENTS_BY_MATCH.popitem(last=False)
 
-    return _public_takeover_record(record)
+    return record, _public_takeover_record(record)
+
+
+def record_takeover_event(
+    *,
+    timestamp: float | None = None,
+    match_id: str | None = None,
+    turn: int | None = None,
+    phase: str | None = None,
+    decision_seq: int | None = None,
+    trigger_reason: str = "",
+    autopilot_planned_action: Any = None,
+    human_observed_action: Any = None,
+    state_snapshot_compact: dict[str, Any] | None = None,
+    game_state: dict[str, Any] | None = None,
+    attribution: str | None = None,
+    automatic: bool | None = None,
+    capture_id: str | None = None,
+    recovery_action_diffs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Record a structured, redacted-safe takeover event for *match_id*."""
+    _, public = _record_takeover_event_internal(
+        timestamp=timestamp,
+        match_id=match_id,
+        turn=turn,
+        phase=phase,
+        decision_seq=decision_seq,
+        trigger_reason=trigger_reason,
+        autopilot_planned_action=autopilot_planned_action,
+        human_observed_action=human_observed_action,
+        state_snapshot_compact=state_snapshot_compact,
+        game_state=game_state,
+        attribution=attribution,
+        automatic=automatic,
+        capture_id=capture_id,
+        recovery_action_diffs=recovery_action_diffs,
+    )
+    return public
 
 
 def _public_takeover_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -831,8 +868,7 @@ class _AutopilotTelemetryMixin:
         now = time.time()
 
         # Store structured takeover event for match-bundle telemetry (regardless of bug_report_fn).
-        stored_ref: dict[str, Any] | None = None
-        record_takeover_event(
+        stored_ref, _ = _record_takeover_event_internal(
             timestamp=now,
             decision_seq=decision_seq,
             trigger_reason=reason,
@@ -841,12 +877,6 @@ class _AutopilotTelemetryMixin:
             game_state=gs,
             attribution=attribution,
         )
-        resolved_match_id = str(gs.get("match_id") or _resolve_active_trace_field("match_id") or "").strip()
-        bucket_key = resolved_match_id or "__unknown__"
-        with _TAKEOVER_LOCK:
-            bucket = _TAKEOVER_EVENTS_BY_MATCH.get(bucket_key)
-            if bucket:
-                stored_ref = bucket[-1]
 
         if self._bug_report_fn is None:
             self._recent_takeovers.append(

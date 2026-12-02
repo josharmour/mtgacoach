@@ -10,10 +10,10 @@
 #      use access_groups=["owner-eval"] so ZERO customers can hit an unproven adapter while
 #      you run B3, B3-v2, and 100-player concurrency load tests.
 #   3. Strict tenant isolation:
-#        - `coding-admission` gets its own access group, RPM/concurrency ceiling, and can be
-#          pinned to GPU 1 (or lower priority) so coding bursts NEVER starve live MTGA decisions.
-#        - `sc-generator` (sobriety-copilot) is isolated into its own access group and rate
-#          budget (or routed to plex R9700 / GPU 1 low-priority lane) so it cannot contend with
+#        - `aux-coding-tenant` gets its own access group, RPM/concurrency ceiling, and can be
+#          pinned to GPU 1 (or lower priority) so long-context bursts NEVER starve live MTGA decisions.
+#        - `aux-service-tenant` is isolated into its own access group and rate
+#          budget (or routed to an auxiliary GPU host / GPU 1 low-priority lane) so it cannot contend with
 #          customer tactical latency.
 #   4. Instant rollback: keep `glm-5.3-flash-rollback` registered (or flip `current` weights
 #      back to 100% champion / GLM) with zero client app updates required.
@@ -120,11 +120,11 @@ model_list:
       access_groups: ["owner-eval"]
 
   # ==========================================================================
-  # 3. STRICT TENANT ISOLATION: CODING-ADMISSION & SOBRIETY-COPILOT
+  # 3. STRICT TENANT ISOLATION: AUXILIARY NON-MTGA WORKLOADS
   # ==========================================================================
-  # Coding workloads NEVER share `current` grants and are pinned to GPU 1 with strict RPM caps
-  # so heavy long-context coding sessions cannot degrade MTGA customer TTFT on GPU 0.
-  - model_name: coding-admission
+  # Auxiliary long-context workloads NEVER share `current` grants and are pinned to GPU 1 with strict
+  # RPM caps so heavy sessions cannot degrade MTGA customer TTFT on GPU 0.
+  - model_name: aux-coding-tenant
     litellm_params:
       model: openai/gemma-4-26b-a4b-local
       api_base: http://vllm-gemma4-gpu1:8000/v1
@@ -137,13 +137,13 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
     model_info:
-      id: isolated-coding-admission-gpu1
-      access_groups: ["coding-internal"]
-      tags: ["tenant:coding-admission", "isolated:true"]
+      id: isolated-aux-coding-gpu1
+      access_groups: ["aux-coding"]
+      tags: ["tenant:aux-coding", "isolated:true"]
 
-  # Sobriety Copilot (`sc-generator`): isolated to dedicated low-priority lane / optional plex R9700
+  # Auxiliary service tenant: isolated to dedicated low-priority lane / optional secondary GPU host.
   # Never offered to MTGA customers; strict RPM/TPM cap protects live match latency.
-  - model_name: sc-generator
+  - model_name: aux-service-tenant
     litellm_params:
       model: openai/gemma-4-26b-a4b-local
       api_base: http://vllm-gemma4-gpu1:8000/v1
@@ -156,9 +156,9 @@ model_list:
       input_cost_per_token: 0
       output_cost_per_token: 0
     model_info:
-      id: isolated-sobriety-copilot-gpu1
-      access_groups: ["sobriety-copilot"]
-      tags: ["tenant:sobriety-copilot", "isolated:true"]
+      id: isolated-aux-service-gpu1
+      access_groups: ["aux-service"]
+      tags: ["tenant:aux-service", "isolated:true"]
 
   # ==========================================================================
   # 4. ROLLBACK / TEACHER REFERENCE ALIAS (Optional during migration)

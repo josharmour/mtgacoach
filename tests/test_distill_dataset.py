@@ -712,7 +712,7 @@ def test_pii_redaction_and_fail_closed_secret_scanner():
         {"messages": [{"role": "user", "content": "Contact me at player@domain.com"}]},
         {"messages": [{"role": "user", "content": "Key is sk-or-v1-1234567890abcdef1234567890"}]},
         {"messages": [{"role": "user", "content": "Playing against SpikePro#48291"}]},
-        {"messages": [{"role": "user", "content": "Log file /Users/joshu/private/log.txt"}]},
+        {"messages": [{"role": "user", "content": "Log file /Users/alice/private/log.txt"}]},
         {"meta": {"account_id": "abc123456"}},
     ]
     for leaky in leaks:
@@ -875,10 +875,10 @@ def test_dp2_docker_compose_and_litellm_canary_configs_are_valid():
     assert champ_weight == 90
     assert canary_weight == 10
 
-    # Strict isolation: coding-admission & sc-generator never grant mtga-customer access.
+    # Strict isolation: auxiliary tenants never grant mtga-customer access.
     by_name = {m["model_name"]: m for m in models if m["model_name"] != "current"}
-    assert "mtga-customer" not in by_name["coding-admission"]["model_info"]["access_groups"]
-    assert "mtga-customer" not in by_name["sc-generator"]["model_info"]["access_groups"]
+    assert "mtga-customer" not in by_name["aux-coding-tenant"]["model_info"]["access_groups"]
+    assert "mtga-customer" not in by_name["aux-service-tenant"]["model_info"]["access_groups"]
 
 
 def test_concurrency_benchmark_dry_run_and_production_safety_guard():
@@ -926,3 +926,20 @@ def test_concurrency_benchmark_dry_run_and_production_safety_guard():
                 allow_production=False,
             )
         )
+
+
+def test_harvester_schema_aliases_accepted_end_to_end():
+    """P1-2: Harvester output keys (match_group, pending_decision, state_snapshot, format_name) work directly."""
+    base_case = _make_case(case_id="harv-e2e-1", match_id="grp-match-42")
+    harvester_case = {
+        "case_id": base_case["case_id"],
+        "match_group": base_case["match_id"],
+        "pending_decision": base_case["decision"],
+        "state_snapshot": base_case["snapshot"],
+        "format_name": base_case["format"],
+        "source": base_case["source"],
+        "candidates": base_case["candidates"],
+    }
+    res = distill.build_distillation_datasets([harvester_case])
+    assert sum(res.report["sft_counts"].values()) == 1
+    assert not res.report["rejected_reasons"]

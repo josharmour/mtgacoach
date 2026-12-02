@@ -1091,6 +1091,22 @@ def _classify_library_card(info: dict[str, Any]) -> tuple[str, bool, bool]:
     return "other", is_sweeper, is_wincon
 
 
+def _format_library_outs_fact_line(state: dict[str, Any]) -> str:
+    outs_fact = state.get("_library_outs_fact")
+    if not (isinstance(outs_fact, dict) and outs_fact.get("threat")):
+        return ""
+    rem_total = outs_fact.get("remaining")
+    direct = outs_fact.get("direct_removal_total")
+    answers = outs_fact.get("answers") or {}
+    threat_name = str(outs_fact["threat"])
+    if isinstance(direct, int) and isinstance(rem_total, int) and rem_total > 0:
+        pct = round(100 * direct / rem_total)
+        names = ", ".join(f"{cnt}x {nm}" for nm, cnt in list(answers.items())[:3])
+        suffix = f" ({names})" if names else ""
+        return f"Direct outs vs {threat_name}: {direct}/{rem_total} ({pct}%){suffix}."
+    return ""
+
+
 def compact_library_outs_summary(
     state: dict[str, Any] | None,
     *,
@@ -1108,7 +1124,11 @@ def compact_library_outs_summary(
         return ""
     precomputed = state.get("library_outs_compact")
     if isinstance(precomputed, str) and precomputed.strip() and remaining is None:
-        return precomputed.strip()
+        base = precomputed.strip()
+        fact_line = _format_library_outs_fact_line(state)
+        if fact_line and fact_line not in base:
+            return f"{base}\n{fact_line}"
+        return base
 
     if remaining is None or catalog is None:
         deck = Counter(_ids(state.get("deck_cards")))
@@ -1226,15 +1246,7 @@ def compact_library_outs_summary(
         lines = [f"Library outs ({total} left): {', '.join(parts)}."]
 
     # Optional verified direct-removal outs line from private library_outs_summary fact.
-    outs_fact = state.get("_library_outs_fact")
-    if isinstance(outs_fact, dict) and outs_fact.get("threat"):
-        rem_total = outs_fact.get("remaining")
-        direct = outs_fact.get("direct_removal_total")
-        answers = outs_fact.get("answers") or {}
-        threat_name = str(outs_fact["threat"])
-        if isinstance(direct, int) and isinstance(rem_total, int) and rem_total > 0:
-            pct = round(100 * direct / rem_total)
-            names = ", ".join(f"{cnt}x {nm}" for nm, cnt in list(answers.items())[:3])
-            suffix = f" ({names})" if names else ""
-            lines.append(f"Direct outs vs {threat_name}: {direct}/{rem_total} ({pct}%){suffix}.")
+    fact_line = _format_library_outs_fact_line(state)
+    if fact_line:
+        lines.append(fact_line)
     return "\n".join(lines)

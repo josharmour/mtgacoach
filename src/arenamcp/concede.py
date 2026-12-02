@@ -109,7 +109,19 @@ _MAYBE = 0.85
 _PROJECTED_ATTACK_CAP = _MAYBE
 _LIKELY_OUT = 0.6
 
-# Confirmed lethal stack spell patterns (opponent's spell currently on the stack).
+# Confirmed lethal stack spell patterns (opponent's instant/sorcery spell currently on the stack).
+_STACK_PERMANENT_TYPES = (
+    "creature",
+    "planeswalker",
+    "artifact",
+    "enchantment",
+    "land",
+    "battle",
+    "room",
+    "saga",
+    "class",
+    "case",
+)
 _STACK_TARGET_DMG = re.compile(
     r"\bdeals? (\d+|x) damage to (?:any target|target player(?: or planeswalker)?|target opponent|defending player)\b"
 )
@@ -117,7 +129,10 @@ _STACK_EACH_DMG = re.compile(r"\bdeals? (\d+|x) damage to (?:each opponent|each 
 _STACK_TARGET_LOSS = re.compile(r"\btarget (?:player|opponent) loses (\d+|x) life\b")
 _STACK_EACH_LOSS = re.compile(r"\beach (?:opponent|player) loses (\d+|x) life\b")
 _STACK_TARGET_LOSE_GAME = re.compile(r"\btarget (?:player|opponent) loses the game\b")
-_STACK_CONDITIONAL_GUARD = re.compile(r"\b(?:unless|prevent|flip a coin|choose one|if you do)\b")
+_STACK_CONDITIONAL_GUARD = re.compile(
+    r":|\b(?:if|unless|instead|prevent|flip a coin|choose|may|when|whenever|"
+    r"at the beginning|kicker|spree|bargain|escalate|entwine|for each)\b"
+)
 
 # Steps after which a combat's damage has been dealt.
 _COMBAT_DONE_STEPS = ("Step_EndCombat",)
@@ -1011,6 +1026,14 @@ def _find_lethal_stack_spell(
     for item in stack:
         if not isinstance(item, dict) or _controller(item) != opponent:
             continue
+        kind = f"{item.get('object_kind') or ''} {item.get('object_type') or ''}".lower()
+        if "ability" in kind or "trigger" in kind:
+            continue
+        types = _types(item)
+        if not ("instant" in types or "sorcery" in types):
+            continue
+        if any(pt in types for pt in _STACK_PERMANENT_TYPES):
+            continue
         text = _text(item)
         if not text.strip() or _STACK_CONDITIONAL_GUARD.search(text):
             continue
@@ -1264,7 +1287,7 @@ def _estimate(state: Any, *, require_confirmed_lethal: bool = False) -> LossEsti
             caps.append((0.5, "our turn (untap and draw) comes before their next attack"))
         if step == "Step_FirstStrikeDamage":
             caps.append((0.5, "first-strike damage was just dealt; the rest of this combat is unclear"))
-        elif step == "Step_CombatDamage" and not confirmed_attack:
+        elif step == "Step_CombatDamage":
             caps.append((0.5, "combat damage is being dealt; the rest of this combat is unclear"))
         when = "this attack"
         life_after = assessment.our_life_now_attack

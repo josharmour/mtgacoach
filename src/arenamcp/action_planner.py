@@ -5,6 +5,7 @@ via a separate LLM call with a constrained schema prompt.
 """
 
 import concurrent.futures
+import contextvars
 import json
 import logging
 import os
@@ -908,6 +909,36 @@ class ActionPlanner(_ActionLegalityMixin):
             return budget_s
         return min(max(budget_s, self._SIZED_BUDGET_CAP_S), budget_s + later)
 
+    def _trace_context_kwargs(self, game_state: Any) -> dict[str, Any]:
+        """Return sanitized match_id, monotonic int decision_seq, and deck_hash for trace_context."""
+        if not isinstance(game_state, dict):
+            return {}
+        match_id = game_state.get("match_id")
+        raw_seq = game_state.get("decision_seq")
+        if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
+            seq = raw_seq
+        else:
+            key = str(match_id or "")
+            counters = getattr(self, "_trace_decision_seq_by_match", None)
+            if not isinstance(counters, dict):
+                counters = {}
+                self._trace_decision_seq_by_match = counters
+            seq = counters.get(key, 0) + 1
+            counters[key] = seq
+        deck_hash = game_state.get("deck_hash")
+        if not deck_hash:
+            try:
+                from arenamcp.deck_strategy import deck_identity
+
+                deck_hash = deck_identity(game_state) or None
+            except Exception:
+                deck_hash = None
+        return {
+            "match_id": match_id,
+            "decision_seq": seq,
+            "deck_hash": deck_hash,
+        }
+
     def _call_llm(
         self,
         system_prompt: str,
@@ -922,6 +953,10 @@ class ActionPlanner(_ActionLegalityMixin):
         yield_background: bool = True,
         selective_thinking: bool = False,
         thinking_token_budget: int | None = None,
+        stack_active: bool = False,
+        pivotal: bool = False,
+        combat_active: bool = False,
+        remaining_clock_s: float | None = None,
     ) -> str:
         """One planner model call: deterministic, raising on backend errors, labelled.
 
@@ -949,9 +984,25 @@ class ActionPlanner(_ActionLegalityMixin):
             extras["selective_thinking"] = True
         if thinking_token_budget is not None and thinking_token_budget > 0:
             extras["thinking_token_budget"] = thinking_token_budget
+        # Forward bounded-thinking hints only when complete() explicitly declares them
+        # (so **kwargs wrapper backends forwarding to older signatures never hit TypeError).
+        try:
+            import inspect as _inspect
+
+            _explicit_params = _inspect.signature(complete).parameters
+        except (TypeError, ValueError):
+            _explicit_params = {}
+        if stack_active and "stack_active" in _explicit_params:
+            extras["stack_active"] = True
+        if pivotal and "pivotal" in _explicit_params:
+            extras["pivotal"] = True
+        if combat_active and "combat_active" in _explicit_params:
+            extras["combat_active"] = True
+        if remaining_clock_s is not None and "remaining_clock_s" in _explicit_params:
+            extras["remaining_clock_s"] = remaining_clock_s
         if self._separate_strategy_active() and call_class.startswith("decision."):
             reasoning_effort = "low"
-        if call_class in {"decision.typed", "decision.mulligan"}:
+        if call_class in {"decision.typed", "decision.mulligan", "decision.stack"}:
             # bug_20261028_192726: a fast answer chose pass but left its
             # reasoning unquoted. Request JSON generation, not just prose
             # instructions; option IDs still pass the normal legality checks.
@@ -1036,7 +1087,8 @@ class ActionPlanner(_ActionLegalityMixin):
         deadline = time.monotonic() + budget
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="planner-llm")
         try:
-            return self._wait_for_model(pool.submit(call), deadline)
+            ctx = contextvars.copy_context()
+            return self._wait_for_model(pool.submit(ctx.run, call), deadline)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -1063,9 +1115,11 @@ class ActionPlanner(_ActionLegalityMixin):
         cancels = [threading.Event(), threading.Event()]
         winner_leg: str | None = None
         try:
+            ctx_high = contextvars.copy_context()
+            ctx_low = contextvars.copy_context()
             pending = {
-                "high": pool.submit(complete, "decision.plan", "high", cancel_event=cancels[0]),
-                "low": pool.submit(complete, "decision.plan", None, cancel_event=cancels[1]),
+                "high": pool.submit(ctx_high.run, complete, "decision.plan", "high", cancel_event=cancels[0]),
+                "low": pool.submit(ctx_low.run, complete, "decision.plan", None, cancel_event=cancels[1]),
             }
             answers: dict[str, str] = {}
             errors: dict[str, Exception] = {}
@@ -1195,6 +1249,7 @@ class ActionPlanner(_ActionLegalityMixin):
             )
             plan.voice_advice = plan.spoken_actions()
             return plan
+        _plan_turn = game_state.get("turn") if isinstance(game_state.get("turn"), dict) else {}
         if not effective_legal_actions and dec_type == "discard":
             option_cards = dec_ctx.get("option_cards") or []
             if not option_cards:
@@ -1204,7 +1259,7 @@ class ActionPlanner(_ActionLegalityMixin):
 
         # Clear turn memo on turn change, and record what was executed in the
         # previous window so the next prompt sees it.
-        current_turn = game_state.get("turn", {}).get("turn_number", 0)
+        current_turn = _plan_turn.get("turn_number", 0)
         if current_turn != self._turn_memo_turn:
             if self._turn_memo:
                 logger.debug(
@@ -1412,6 +1467,9 @@ class ActionPlanner(_ActionLegalityMixin):
             model_deadline = min(model_deadline, arena_deadline)
 
         declaration_admission = None
+        blocking_window = any(entry.lower().startswith("block with:") for entry in effective_legal_actions)
+        attacking_window = any(entry.lower().startswith("attack with:") for entry in effective_legal_actions)
+        combat_active = blocking_window or attacking_window
 
         def _complete(
             call_class: str = "decision.plan",
@@ -1447,6 +1505,11 @@ class ActionPlanner(_ActionLegalityMixin):
                 reasoning_effort=effort,
                 cancel_event=cancel_event,
                 thinking_token_budget=call_token_budget,
+                combat_active=combat_active,
+                pivotal=bool(
+                    effort == "high" or (declaration_admission is not None and declaration_admission.reasons)
+                ),
+                remaining_clock_s=remaining,
             )
             if declaration_admission is not None:
                 metrics = getattr(self._backend, "last_request_metrics", None)
@@ -1537,19 +1600,10 @@ class ActionPlanner(_ActionLegalityMixin):
         from arenamcp.backends.proxy import trace_context
         from arenamcp.game_plan import live_decision_call
 
-        _comb_turn = (game_state.get("turn") or {}).get("turn_number")
-        _comb_seq = (
-            f"combat:{_comb_turn}:{game_state.get('_bridge_request_type') or ''}"
-            if _comb_turn is not None
-            else None
-        )
+        _trace_kwargs = self._trace_context_kwargs(game_state)
         with (
             live_decision_call(),
-            trace_context(
-                match_id=game_state.get("match_id"),
-                decision_seq=_comb_seq,
-                deck_hash=game_state.get("deck_identity") or game_state.get("deck_hash"),
-            ),
+            trace_context(**_trace_kwargs),
         ):
             try:
                 response = (
@@ -1620,10 +1674,9 @@ class ActionPlanner(_ActionLegalityMixin):
             game_state=game_state,
         )
         plan.trigger = trigger
-        plan.turn_number = game_state.get("turn", {}).get("turn_number", 0)
+        _turn_dict = game_state.get("turn") if isinstance(game_state.get("turn"), dict) else {}
+        plan.turn_number = _turn_dict.get("turn_number", 0)
 
-        blocking_window = any(entry.lower().startswith("block with:") for entry in effective_legal_actions)
-        attacking_window = any(entry.lower().startswith("attack with:") for entry in effective_legal_actions)
         repair_unavailable = False
         if not plan.actions and (blocking_window or attacking_window) and not llm_circuit_open(self._backend):
             repair_kind = "block" if blocking_window else "attack"
@@ -1646,7 +1699,7 @@ class ActionPlanner(_ActionLegalityMixin):
                 )
             user_message += repair_instruction
             try:
-                with live_decision_call():
+                with live_decision_call(), trace_context(**_trace_kwargs):
                     repair_response = _bounded_complete(f"decision.{repair_kind}_repair")
                 plan = self._parse_response(
                     repair_response,
@@ -3096,7 +3149,8 @@ class ActionPlanner(_ActionLegalityMixin):
                 if player.get("is_local"):
                     local_seat = player.get("seat_id")
                     break
-        active_player = (game_state.get("turn") or {}).get("active_player")
+        turn_dict = game_state.get("turn") if isinstance(game_state.get("turn"), dict) else {}
+        active_player = turn_dict.get("active_player")
         if local_seat is None or active_player != local_seat:
             return
         self._turn_intent = strategy
@@ -3143,7 +3197,8 @@ class ActionPlanner(_ActionLegalityMixin):
                     break
         if local_seat is None:
             return False
-        active_player = (game_state.get("turn") or {}).get("active_player")
+        turn_dict = game_state.get("turn") if isinstance(game_state.get("turn"), dict) else {}
+        active_player = turn_dict.get("active_player")
         return active_player == local_seat
 
     def _parse_turn_plan_response(
@@ -4061,7 +4116,7 @@ class ActionPlanner(_ActionLegalityMixin):
         parts = []
 
         # Turn info
-        turn = game_state.get("turn", {})
+        turn = game_state.get("turn") if isinstance(game_state.get("turn"), dict) else {}
         parts.append(
             f"Turn {turn.get('turn_number', '?')} | "
             f"Phase: {turn.get('phase', '?')} | "
@@ -4467,19 +4522,10 @@ class ActionPlanner(_ActionLegalityMixin):
         from arenamcp.game_plan import live_decision_call
 
         self._land_strand_excluded = set()
-        _req_id = getattr(decision, "request_id", None)
-        _dec_seq = (
-            f"{_req_id[0]}:{_req_id[1]}"
-            if isinstance(_req_id, (list, tuple)) and len(_req_id) >= 2
-            else (str(_req_id) if _req_id is not None else None)
-        )
+        _trace_kwargs = self._trace_context_kwargs(game_state)
         with (
             live_decision_call(),
-            trace_context(
-                match_id=game_state.get("match_id"),
-                decision_seq=_dec_seq,
-                deck_hash=game_state.get("deck_identity") or game_state.get("deck_hash"),
-            ),
+            trace_context(**_trace_kwargs),
         ):
             chosen = self._plan_decision_options(decision, game_state)
         if self._land_strand_excluded:
@@ -5751,7 +5797,8 @@ class ActionPlanner(_ActionLegalityMixin):
                 opt = decision.find(oid)
                 meta = (opt.meta if opt is not None else None) or {}
                 action_type = str(meta.get("actionType") or "")
-                if action_type in ("ActionType_Cast", "ActionType_Activate", "ActionType_CastOmen"):
+                action_kind = action_type.removeprefix("ActionType_")
+                if action_kind in SPELL_CAST_TYPES or action_type == "ActionType_Activate":
                     card = find_source(game_state, meta)
                     if card and unsafe_play_reason(game_state, card, action_type, meta):
                         return False
@@ -5830,10 +5877,7 @@ class ActionPlanner(_ActionLegalityMixin):
                 continue
             if unsafe_play_reason(game_state, card, "ActionType_Cast", meta):
                 continue
-            if (
-                "flash" in re.sub(r"\([^()]*\)", "", str(card.get("oracle_text") or "")).lower()
-                and unpayable_graveyard_flashback(game_state, card, meta) is not None
-            ):
+            if unpayable_graveyard_flashback(game_state, card, meta) is not None:
                 continue
             try:
                 role = option_role(option, game_state)
@@ -12014,6 +12058,11 @@ class ActionPlanner(_ActionLegalityMixin):
         # 512 on reasoning (finish_reason=length, 7x on 2026-10-04) and the
         # autopilot passed its turn 12 with Tooth and Nail castable. The
         # time budget above, not the token cap, bounds latency.
+        _local = _local_seat(game_state)
+        stack_active = any(
+            isinstance(entry, dict) and _controller_seat(entry) not in (None, _local)
+            for entry in (game_state.get("stack") or ())
+        )
         call_class = (
             "decision.mulligan"
             if decision.request_type == "Mulligan" or "LondonMulligan" in str(decision.source_label or "")
@@ -12085,6 +12134,9 @@ class ActionPlanner(_ActionLegalityMixin):
                             yield_background=False,
                             selective_thinking=thinking_leg,
                             thinking_token_budget=call_token_budget,
+                            stack_active=stack_active,
+                            pivotal=bool(effort == "high" or (e4_budget is not None and e4_budget.reasons)),
+                            remaining_clock_s=remaining,
                         ),
                         timeout_s=remaining,
                     )
@@ -12371,6 +12423,7 @@ class ActionPlanner(_ActionLegalityMixin):
                 rejected = set(self._last_decision_trace.get("outcome_rejected_ids") or [])
                 self._last_decision_trace["outcome_rejected_ids"] = sorted(rejected | set(preferred))
                 raise
+            preserved_leg1 = False
             try:
                 promoted_data, promoted_chosen = parse(
                     ask(
@@ -12384,6 +12437,7 @@ class ActionPlanner(_ActionLegalityMixin):
                     and not decision.selection_is_valid(promoted_chosen)
                     and self._is_valid_non_self_harm_leg1(decision, game_state, preferred, data)
                 ):
+                    preserved_leg1 = True
                     self._last_decision_trace["pivotal_thinking"].update(
                         promotion_fallback="preserved_leg1",
                         promotion_error="invalid promoted selection",
@@ -12401,6 +12455,7 @@ class ActionPlanner(_ActionLegalityMixin):
                     and not is_decision_cancelled_error(error)
                     and self._is_valid_non_self_harm_leg1(decision, game_state, preferred, data)
                 ):
+                    preserved_leg1 = True
                     self._last_decision_trace["pivotal_thinking"].update(
                         promotion_fallback="preserved_leg1",
                         promotion_error=str(error)[:160],
@@ -12414,7 +12469,7 @@ class ActionPlanner(_ActionLegalityMixin):
                     rejected = set(self._last_decision_trace.get("outcome_rejected_ids") or [])
                     self._last_decision_trace["outcome_rejected_ids"] = sorted(rejected | set(preferred))
                     raise
-            answered_high = bool(e4_budget.high_calls)
+            answered_high = bool(e4_budget.high_calls) and not preserved_leg1
         self._note_llm_cache_metrics()
         reversed_record = self._memory().reversal(game_state, decision, chosen)
         followed = self._memory().stated_plan_followed(reversed_record, game_state, decision, chosen)

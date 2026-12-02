@@ -1117,18 +1117,22 @@ _OWN_TRICK_SILENCE_RE = re.compile(
     r"|\bplayers can't cast spells during combat\b"
 )
 _OWN_TRICK_TEAM_PT_RE = re.compile(
-    r"\b(?:attacking |blocking )?creatures you control get \+(\d+)/([+-]\d+)(?!\s+for each)"
+    r"\b(?P<scope>attacking |blocking )?creatures you control get \+(\d+)/([+-]\d+)(?!\s+for each)"
 )
 _OWN_TRICK_TARGET_PT_RE = re.compile(
-    r"\b(?:target (?:other )?(?:attacking |blocking |tapped |untapped )?"
-    r"(?:creature|permanent)(?: you control)?|enchanted creature|equipped creature)"
+    r"\btarget (?:other )?(?P<scope>attacking |blocking |tapped |untapped )?"
+    r"(?:creature|permanent)(?: you control)?"
     r"\s+gets \+(\d+)/([+-]\d+)(?!\s+for each)"
+)
+_OWN_TRICK_ATTACHED_PT_RE = re.compile(
+    r"\b(?:enchanted|equipped) creature\s+gets \+(\d+)/([+-]\d+)(?!\s+for each)"
 )
 _OWN_TRICK_COUNTER_RE = re.compile(
     r"\bput (a|an|one|two|three|four|\d+) \+1/\+1 counters? on "
     r"(?P<who>target (?:other )?(?:attacking |blocking )?creature(?: you control)?"
     r"|each creature you control|this creature|~|cardname)\b"
 )
+_OWN_TRICK_FLASH_WORD_RE = re.compile(r"\bflash\b")
 _OWN_TRICK_HAND_CARD_COST = 2.5
 _OWN_TRICK_BOARD_TIEBREAK = 0.1
 _OWN_TRICK_MAX_REPEATS = 6
@@ -1146,6 +1150,9 @@ class OwnCombatTrick:
     affects_all: bool = False
     self_only: bool = False
     source_instance_id: int | None = None
+    bound_target_id: int | None = None
+    only_attacking: bool = False
+    only_blocking: bool = False
     mana_cost: str = ""
     uses_tap: bool = False
     max_activations: int = 1
@@ -1212,12 +1219,15 @@ def _repeatable_activations(cost: str, sources: list, cap: int = _OWN_TRICK_MAX_
 
 def _extract_trick_keywords(
     text: str, *, allow_self: bool, card_name_lower: str
-) -> tuple[tuple[str, ...], bool, bool]:
-    """Return (keywords, affects_all, self_only) granted to friendly creature(s) in ``text``."""
+) -> tuple[tuple[str, ...], bool, bool, bool, bool, bool]:
+    """Return (keywords, affects_all, self_only, attached_only, only_attacking, only_blocking)."""
     found: list[str] = []
     affects_all = False
     has_targeted = False
     has_self = False
+    has_attached = False
+    only_attacking = False
+    only_blocking = False
     names = ["this creature", "this permanent", "~", "cardname"]
     if card_name_lower:
         names.append(card_name_lower)
@@ -1234,18 +1244,33 @@ def _extract_trick_keywords(
         matched_kws = [kw for kw in _OWN_TRICK_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", s)]
         if not matched_kws:
             continue
-        if re.search(r"\b(?:attacking |blocking )?creatures you control\b", s):
+        if m_team := re.search(r"\b(?P<scope>attacking |blocking )?creatures you control\b", s):
             affects_all = True
+            scope = (m_team.group("scope") or "").strip()
+            if scope == "attacking":
+                only_attacking = True
+            elif scope == "blocking":
+                only_blocking = True
             for kw in matched_kws:
                 if kw not in found:
                     found.append(kw)
-        elif re.search(
-            r"\b(?:target (?:other )?(?:attacking |blocking |tapped |untapped )?"
-            r"(?:creature|permanent)(?: you control)?|enchanted creature|equipped creature|"
+        elif re.search(r"\b(?:enchanted|equipped) creature\b", s):
+            has_attached = True
+            for kw in matched_kws:
+                if kw not in found:
+                    found.append(kw)
+        elif m_tgt := re.search(
+            r"\b(?:target (?:other )?(?P<scope>attacking |blocking |tapped |untapped )?"
+            r"(?:creature|permanent)(?: you control)?|"
             r"it gains?|that creature gains?)\b",
             s,
         ):
             has_targeted = True
+            scope = (m_tgt.group("scope") or "").strip()
+            if scope == "attacking":
+                only_attacking = True
+            elif scope == "blocking":
+                only_blocking = True
             for kw in matched_kws:
                 if kw not in found:
                     found.append(kw)
@@ -1254,14 +1279,15 @@ def _extract_trick_keywords(
             for kw in matched_kws:
                 if kw not in found:
                     found.append(kw)
-    self_only = has_self and not has_targeted and not affects_all
-    return tuple(found), affects_all, self_only
+    self_only = has_self and not has_targeted and not affects_all and not has_attached
+    attached_only = has_attached and not has_targeted and not affects_all
+    return tuple(found), affects_all, self_only, attached_only, only_attacking, only_blocking
 
 
 def _parse_trick_effect(
     text: str, *, card_name: str, allow_self: bool
-) -> tuple[int, int, tuple[str, ...], bool, bool] | None:
-    """Parse (power_bonus, toughness_bonus, keywords, affects_all, self_only) from rules text."""
+) -> tuple[int, int, tuple[str, ...], bool, bool, bool, bool, bool] | None:
+    """Parse (power, toughness, keywords, affects_all, self_only, attached_only, only_attacking, only_blocking)."""
     clean = _without_reminders(text.lower()).replace("’", "'").replace("−", "-").replace("–", "-")
     if "activate only as a sorcery" in clean:
         return None
@@ -1271,17 +1297,35 @@ def _parse_trick_effect(
     affects_all = False
     targeted = False
     self_matched = False
+    attached_matched = False
+    only_attacking = False
+    only_blocking = False
 
     if team_match := _OWN_TRICK_TEAM_PT_RE.search(clean):
-        power_bonus += int(team_match.group(1))
-        toughness_bonus += int(team_match.group(2))
+        power_bonus += int(team_match.group(2))
+        toughness_bonus += int(team_match.group(3))
         affects_all = True
+        scope = (team_match.group("scope") or "").strip()
+        if scope == "attacking":
+            only_attacking = True
+        elif scope == "blocking":
+            only_blocking = True
     if tgt_match := _OWN_TRICK_TARGET_PT_RE.search(clean):
         if "opponent controls" not in clean[max(0, tgt_match.start() - 25) : tgt_match.end() + 20]:
-            power_bonus += int(tgt_match.group(1))
-            toughness_bonus += int(tgt_match.group(2))
+            power_bonus += int(tgt_match.group(2))
+            toughness_bonus += int(tgt_match.group(3))
             targeted = True
-    if allow_self and not targeted and not affects_all:
+            scope = (tgt_match.group("scope") or "").strip()
+            if scope == "attacking":
+                only_attacking = True
+            elif scope == "blocking":
+                only_blocking = True
+    if not targeted and not affects_all:
+        if att_match := _OWN_TRICK_ATTACHED_PT_RE.search(clean):
+            power_bonus += int(att_match.group(1))
+            toughness_bonus += int(att_match.group(2))
+            attached_matched = True
+    if allow_self and not targeted and not affects_all and not attached_matched:
         names = ["this creature", "this permanent", "~", "cardname"]
         if card_name_lower:
             names.append(card_name_lower)
@@ -1307,17 +1351,33 @@ def _parse_trick_effect(
                 affects_all = True
             elif who.startswith("target"):
                 targeted = True
+                if "attacking " in who:
+                    only_attacking = True
+                elif "blocking " in who:
+                    only_blocking = True
             elif allow_self:
                 self_matched = True
 
-    kws, kw_all, kw_self_only = _extract_trick_keywords(
+    kws, kw_all, kw_self_only, kw_attached, kw_atk, kw_blk = _extract_trick_keywords(
         clean, allow_self=allow_self, card_name_lower=card_name_lower
     )
     affects_all = affects_all or kw_all
-    self_only = (self_matched or kw_self_only) and not targeted and not affects_all
+    only_attacking = only_attacking or kw_atk
+    only_blocking = only_blocking or kw_blk
+    attached_only = (attached_matched or kw_attached) and not targeted and not affects_all
+    self_only = (self_matched or kw_self_only) and not targeted and not affects_all and not attached_only
     if power_bonus <= 0 and toughness_bonus <= 0 and not kws:
         return None
-    return power_bonus, toughness_bonus, kws, affects_all, self_only
+    return (
+        power_bonus,
+        toughness_bonus,
+        kws,
+        affects_all,
+        self_only,
+        attached_only,
+        only_attacking,
+        only_blocking,
+    )
 
 
 def _opponent_forbids_our_spells(state: dict, local_seat: Any) -> bool:
@@ -1392,7 +1452,9 @@ def own_combat_tricks(
             if "land" in types:
                 continue
             is_instant = "instant" in types
-            is_flash_aura = "aura" in types and (_has(card, "flash") or "flash" in _text(card))
+            is_flash_aura = "aura" in types and (
+                _has(card, "flash") or bool(_OWN_TRICK_FLASH_WORD_RE.search(_text(card)))
+            )
             if not (is_instant or is_flash_aura):
                 continue
             raw_cost = str(card.get("mana_cost") or "").split("//")[0].strip()
@@ -1405,7 +1467,7 @@ def own_combat_tricks(
             parsed = _parse_trick_effect(oracle, card_name=name, allow_self=False)
             if parsed is None:
                 continue
-            p_bonus, t_bonus, kws, affects_all, _ = parsed
+            p_bonus, t_bonus, kws, affects_all, _, _, only_atk, only_blk = parsed
             trick = OwnCombatTrick(
                 name=name,
                 source_kind="hand",
@@ -1415,6 +1477,8 @@ def own_combat_tricks(
                 affects_all=affects_all,
                 self_only=False,
                 source_instance_id=card.get("instance_id"),
+                only_attacking=only_atk,
+                only_blocking=only_blk,
                 mana_cost=_normalize_mana_cost(raw_cost),
             )
             dedup_key = (
@@ -1423,12 +1487,16 @@ def own_combat_tricks(
                 trick.power_bonus,
                 trick.toughness_bonus,
                 trick.keywords,
+                trick.only_attacking,
+                trick.only_blocking,
             )
             if dedup_key not in seen_keys:
                 seen_keys.add(dedup_key)
                 tricks.append(trick)
 
     # 2) On-board instant-speed pump / protection activated abilities
+    turn_info = state.get("turn") if isinstance(state.get("turn"), dict) else {}
+    current_turn = turn_info.get("turn_number")
     for card in battlefield:
         if source_controller(card) != local or card.get("is_phased_out"):
             continue
@@ -1438,6 +1506,19 @@ def own_combat_tricks(
         iid = card.get("instance_id")
         name = str(card.get("name") or "Activated Pump")
         tapped = bool(card.get("is_tapped"))
+        card_types = (
+            f"{card.get('type_line') or ''} {' '.join(str(t) for t in card.get('card_types') or ())}".lower()
+        )
+        entered_turn = card.get("turn_entered_battlefield")
+        summoning_sick = (
+            "creature" in card_types
+            and not _has(card, "haste")
+            and (
+                bool(card.get("summoning_sickness"))
+                or bool(card.get("has_summoning_sickness"))
+                or (current_turn is not None and entered_turn is not None and entered_turn == current_turn)
+            )
+        )
         clean_oracle = _without_reminders(oracle.lower()).replace("’", "'")
         for line in clean_oracle.splitlines():
             match = _OWN_TRICK_ABILITY_RE.match(line.strip())
@@ -1449,25 +1530,39 @@ def own_combat_tricks(
             if _OWN_TRICK_SELF_SAC_RE.search(cost) or effect.startswith("add "):
                 continue
             uses_tap = bool(_OWN_TRICK_TAP_RE.search(cost))
-            if uses_tap and (tapped or iid in unavailable_tap_ids):
+            if uses_tap and (tapped or summoning_sick or iid in unavailable_tap_ids):
                 continue
             # Skip non-mana additional costs we can't verify (discard, exile, sacrifice)
             cost_no_mana = _OWN_TRICK_MANA_PIP_RE.sub("", cost).strip(" ,")
             if cost_no_mana and not re.fullmatch(r"(?:pay \d+ life)?", cost_no_mana):
                 continue
-            if not _mana_cost_affordable(cost, all_sources):
+            ability_sources = (
+                [s for s in all_sources if getattr(s, "instance_id", None) != iid]
+                if uses_tap and iid is not None
+                else all_sources
+            )
+            if not _mana_cost_affordable(cost, ability_sources):
                 continue
             parsed = _parse_trick_effect(effect, card_name=name, allow_self=True)
             if parsed is None:
                 continue
-            p_bonus, t_bonus, kws, affects_all, self_only = parsed
+            p_bonus, t_bonus, kws, affects_all, self_only, attached_only, only_atk, only_blk = parsed
+            bound_target_id: int | None = None
+            if attached_only:
+                raw_attached = card.get("attached_to_id")
+                if raw_attached is None:
+                    continue
+                try:
+                    bound_target_id = int(raw_attached)
+                except (TypeError, ValueError):
+                    continue
             repeatable = (
                 not uses_tap
                 and "only once each turn" not in effect
                 and (p_bonus > 0 or t_bonus > 0)
                 and bool(_OWN_TRICK_MANA_PIP_RE.search(cost))
             )
-            max_act = _repeatable_activations(cost, all_sources) if repeatable else 1
+            max_act = _repeatable_activations(cost, ability_sources) if repeatable else 1
             trick = OwnCombatTrick(
                 name=name,
                 source_kind="board",
@@ -1477,6 +1572,9 @@ def own_combat_tricks(
                 affects_all=affects_all,
                 self_only=self_only,
                 source_instance_id=iid,
+                bound_target_id=bound_target_id,
+                only_attacking=only_atk,
+                only_blocking=only_blk,
                 mana_cost=_normalize_mana_cost(cost),
                 uses_tap=uses_tap,
                 max_activations=max_act,
@@ -1485,9 +1583,12 @@ def own_combat_tricks(
                 trick.name,
                 trick.source_kind,
                 trick.source_instance_id,
+                trick.bound_target_id,
                 trick.power_bonus,
                 trick.toughness_bonus,
                 trick.keywords,
+                trick.only_attacking,
+                trick.only_blocking,
                 trick.max_activations,
             )
             if dedup_key not in seen_keys:
@@ -1514,10 +1615,20 @@ def apply_own_trick(creature: dict, trick: OwnCombatTrick) -> dict:
 
 
 def _trick_applies_to_creature(
-    trick: OwnCombatTrick, creature: dict, *, attacking_ids: set[int] | None = None
+    trick: OwnCombatTrick,
+    creature: dict,
+    *,
+    attacking_ids: set[int] | None = None,
+    role: str = "",
 ) -> bool:
+    if role == "attacking" and trick.only_blocking:
+        return False
+    if role == "blocking" and trick.only_attacking:
+        return False
     if trick.uses_tap and attacking_ids and trick.source_instance_id in attacking_ids:
         return False
+    if trick.bound_target_id is not None:
+        return creature.get("instance_id") == trick.bound_target_id
     if trick.self_only:
         return (
             trick.source_instance_id is not None and creature.get("instance_id") == trick.source_instance_id
@@ -1635,12 +1746,14 @@ def _improve_blocks_with_tricks(
     best = base
     best_eff_score = base.score
     for trick in tricks[:3]:
+        if trick.only_attacking:
+            continue
         candidate_boards: list[list[dict]] = []
         if trick.affects_all:
             candidate_boards.append([apply_own_trick(b, trick) for b in blockers])
-        elif trick.self_only:
+        elif trick.self_only or trick.bound_target_id is not None:
             for idx, blk in enumerate(blockers):
-                if _trick_applies_to_creature(trick, blk):
+                if _trick_applies_to_creature(trick, blk, role="blocking"):
                     updated = list(blockers)
                     updated[idx] = apply_own_trick(blk, trick)
                     candidate_boards.append(updated)
@@ -1649,7 +1762,7 @@ def _improve_blocks_with_tricks(
             # Try pumping up to 4 most impactful blockers (highest power+toughness first).
             ranked = sorted(range(len(blockers)), key=lambda i: sum(_pt(blockers[i])), reverse=True)[:4]
             for idx in ranked:
-                if _trick_applies_to_creature(trick, blockers[idx]):
+                if _trick_applies_to_creature(trick, blockers[idx], role="blocking"):
                     updated = list(blockers)
                     updated[idx] = apply_own_trick(blockers[idx], trick)
                     candidate_boards.append(updated)
@@ -3366,6 +3479,8 @@ def evaluate_attack(
 
     best = base_plan
     for trick in tricks[:3]:
+        if trick.only_blocking:
+            continue
         candidates: list[tuple[list[dict], set[int]]] = []
         if trick.affects_all:
             if not (trick.uses_tap and trick.source_instance_id in non_vigilant_ids):
@@ -3375,9 +3490,9 @@ def evaluate_attack(
                         {int(a.get("instance_id") or 0) for a in eff_attacking},
                     )
                 )
-        elif trick.self_only:
+        elif trick.self_only or trick.bound_target_id is not None:
             for idx, atk in enumerate(eff_attacking):
-                if _trick_applies_to_creature(trick, atk, attacking_ids=non_vigilant_ids):
+                if _trick_applies_to_creature(trick, atk, attacking_ids=non_vigilant_ids, role="attacking"):
                     pumped = list(eff_attacking)
                     pumped[idx] = apply_own_trick(atk, trick)
                     candidates.append((pumped, {int(atk.get("instance_id") or 0)}))
@@ -3396,7 +3511,7 @@ def evaluate_attack(
             )[:4]
             for idx in ranked:
                 atk = eff_attacking[idx]
-                if _trick_applies_to_creature(trick, atk, attacking_ids=non_vigilant_ids):
+                if _trick_applies_to_creature(trick, atk, attacking_ids=non_vigilant_ids, role="attacking"):
                     pumped = list(eff_attacking)
                     pumped[idx] = apply_own_trick(atk, trick)
                     candidates.append((pumped, {int(atk.get("instance_id") or 0)}))

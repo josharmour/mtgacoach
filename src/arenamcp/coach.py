@@ -3172,7 +3172,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         # maximizes expected damage through while surviving worst-case
         # crackback. Surface its pick so the LLM can follow it.
         try:
-            from arenamcp.combat_solver import display_deadline, optimal_attacks, own_combat_tricks
+            from arenamcp.combat_solver import display_deadline, optimal_attacks
             from arenamcp.combat_strategy import combat_choice
 
             recipient_plan = combat_choice(game_state) if game_state else None
@@ -3184,9 +3184,10 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             your_remaining_blockers = [
                 c for c in your_creatures if c not in valid_attackers and not c.get("is_tapped")
             ]
-            tricks = own_combat_tricks(game_state) if game_state else ()
             # A main-phase prompt only shows the pick (no attack request pending): big boards
             # get the short deadline instead of 2 s on the decision path (#162/#182).
+            # Pass state=game_state (not pre-baked own_tricks) so each attacker subset
+            # recomputes available mana without double-counting non-vigilant mana dorks.
             solver_plan = optimal_attacks(
                 valid_attackers,
                 opp_blockers,
@@ -3197,7 +3198,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 deadline_s=display_deadline(len(valid_attackers)),
                 caller="coach prompt",
                 attack_budget=tax_budget,
-                own_tricks=tricks or None,
+                state=game_state,
             )
             if solver_plan is not None:
                 lines.append(f"Computed optimal attack: {solver_plan.explanation}")

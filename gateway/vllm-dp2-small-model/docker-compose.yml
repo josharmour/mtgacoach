@@ -16,7 +16,7 @@
 #         Stage 3B hindsight teacher, or CardFacts compilation while GPU 0 serves
 #         live customers at 128 concurrent sequences with ZERO latency impact!
 #
-# Usage (on blackwell 10.0.0.10, ONLY after passing B3/B3-v2/concurrency gates):
+# Usage (on the dual-GPU serving host, ONLY after passing B3/B3-v2/concurrency gates):
 #   Full 2-GPU DP=2 serving (256 concurrent seqs):
 #     docker compose --profile dp2 up -d
 #   Split Mode (GPU 0 live serving = 128 seqs, GPU 1 overnight LoRA / teacher):
@@ -40,8 +40,8 @@ x-vllm-common: &vllm-common
     NCCL_P2P_DISABLE: "1"
     TORCH_CUDA_ARCH_LIST: "12.0"
   volumes:
-    - ${HF_CACHE_DIR:-/home/joshu/.cache/huggingface}:/root/.cache/huggingface
-    - ${LORA_ADAPTERS_DIR:-/home/joshu/mtgacoach-loras}:/loras:ro
+    - ${HF_CACHE_DIR:-/var/lib/mtgacoach/hf-cache}:/root/.cache/huggingface
+    - ${LORA_ADAPTERS_DIR:-/var/lib/mtgacoach/loras}:/loras:ro
   healthcheck:
     test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
     interval: 15s
@@ -49,7 +49,7 @@ x-vllm-common: &vllm-common
     retries: 10
     start_period: 180s
   networks:
-    - blackwell-ai
+    - mtgacoach-ai
 
 x-vllm-command: &vllm-command
   - "--model"
@@ -148,9 +148,9 @@ services:
       HF_HOME: /root/.cache/huggingface
       HUGGING_FACE_HUB_TOKEN: ${HF_TOKEN:-}
     volumes:
-      - ${HF_CACHE_DIR:-/home/joshu/.cache/huggingface}:/root/.cache/huggingface
-      - ${LORA_ADAPTERS_DIR:-/home/joshu/mtgacoach-loras}:/loras
-      - ${FLYWHEEL_DATA_DIR:-/home/joshu/mtgacoach-flywheel}:/workspace/flywheel
+      - ${HF_CACHE_DIR:-/var/lib/mtgacoach/hf-cache}:/root/.cache/huggingface
+      - ${LORA_ADAPTERS_DIR:-/var/lib/mtgacoach/loras}:/loras
+      - ${FLYWHEEL_DATA_DIR:-/var/lib/mtgacoach/flywheel}:/workspace/flywheel
     deploy:
       resources:
         reservations:
@@ -161,9 +161,9 @@ services:
     working_dir: /workspace/flywheel
     command: ["sleep", "infinity"]
     networks:
-      - blackwell-ai
+      - mtgacoach-ai
 
 networks:
-  blackwell-ai:
-    name: ${BLACKWELL_DOCKER_NETWORK:-blackwell-ai}
+  mtgacoach-ai:
+    name: ${MTGACOACH_DOCKER_NETWORK:-mtgacoach-ai}
     external: true

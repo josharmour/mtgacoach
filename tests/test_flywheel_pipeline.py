@@ -193,7 +193,7 @@ def _build_realistic_bundle(
             },
             "chosen_options": ["attack:101:player:2"],
             "trace": dict(decision_trace or {}),
-            "explanation": "Alice (alice@example.com) attacking SecretOpp99 at /Users/joshu/replay.json"
+            "explanation": "Alice (alice@example.com) attacking SecretOpp99 at /Users/alice/replay.json"
             if include_pii
             else "Attack into open mana",
             "state_snapshot": {
@@ -311,7 +311,7 @@ def _build_realistic_bundle(
             "result": result,
             "deck_strategy": deck_strategy,
             "opponent_name": "SecretOpp99" if include_pii else "opponent",
-            "replay_path": "/Users/joshu/.arenamcp/replays/secret.json" if include_pii else "",
+            "replay_path": "/Users/alice/.arenamcp/replays/secret.json" if include_pii else "",
             "decisions": decs,
         },
         "coach_log": {"lines": list(coach_lines or [])},
@@ -376,7 +376,7 @@ def test_harvester_all_six_triggers_hindsight_and_pii_redaction(tmp_path: Path) 
         "alice@example.com",
         "inst-secret-99999",
         "sk-supersecretapikey123456",
-        "/Users/joshu",
+        "/Users/alice",
         "replay_path",
         "license_key",
     ):
@@ -396,6 +396,44 @@ def test_harvester_clean_win_control_emits_zero_candidates() -> None:
     )
     candidates = harvester.harvest_bundle(clean_win)
     assert candidates == []
+
+
+def test_harvester_reads_ws3_takeover_schema_and_skips_unknown_expirations() -> None:
+    """P1-1: Harvester maps WS-3 decision_seq, trigger_reason, and attribution cleanly."""
+    # Clean win so ONLY takeover_events could trigger harvesting.
+    ws3_events = [
+        {
+            "timestamp": 1020.0,
+            "turn": 2,
+            "decision_seq": 0,
+            "trigger_reason": "plan_expired_idle",
+            "attribution": "unknown",
+            "human_observed_action": None,
+        },
+        {
+            "timestamp": 1040.0,
+            "turn": 4,
+            "decision_seq": 1,
+            "trigger_reason": "user_clicked_different_spell",
+            "attribution": "human_override",
+            "human_observed_action": {"action_type": "cast_spell", "card_name": "Lightning Bolt"},
+        },
+    ]
+    bundle = _build_realistic_bundle(
+        "match-ws3-takeover",
+        result="win",
+        final_turn=6,
+        final_hero_life=18,
+        final_opp_life=0,
+        takeover_events=ws3_events,
+    )
+    candidates = harvester.harvest_bundle(bundle)
+    # Only decision_seq=1 (human_override) should be harvested; benign unknown expiration at seq=0 skipped.
+    assert len(candidates) == 1
+    cand = candidates[0]
+    assert cand["decision_index"] == 1
+    assert "human_takeover" in cand["trigger_tags"]
+    assert any("user_clicked_different_spell" in r for r in cand["trigger_evidence"])
 
 
 @pytest.mark.parametrize("wm_name", ["watermark.sqlite", "watermark.json"])

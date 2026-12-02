@@ -95,7 +95,7 @@ PYTHONPATH=src:. "$PY" -m tools.flywheel.pipeline run-cycle \
 
 ---
 
-## Production Scheduling on `blackwell`
+## Production Scheduling on the GPU Host
 
 ### Option A: `systemd` Services & Timers
 

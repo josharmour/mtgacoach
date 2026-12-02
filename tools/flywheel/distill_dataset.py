@@ -1399,7 +1399,7 @@ def build_distillation_datasets(
             raise SimulatorDataRejectedError(
                 f"simulator source {src!r} is forbidden in Stage 3B real-MTGA distillation"
             )
-        mid = str(case.get("match_id") or "")
+        mid = str(case.get("match_id") or case.get("match_group") or "")
         match_totals[mid] += 1
         is_fb = bool(case.get("fallback") is True or case.get("fallback_reason"))
         if is_fb:
@@ -1407,7 +1407,11 @@ def build_distillation_datasets(
             match_fallbacks[mid] += 1
 
         # Detect MageZero/Forge hardcoded always_all_in attack reflex across the batch.
-        dec = case.get("decision") or {}
+        dec = (
+            case.get("decision")
+            if isinstance(case.get("decision"), dict)
+            else (case.get("pending_decision") or {})
+        )
         if str(dec.get("request_type") or "") in {"DeclareAttackers", "declare_attackers"}:
             combat_attack_rows += 1
             cands = case.get("candidates") or []
@@ -1454,7 +1458,7 @@ def build_distillation_datasets(
 
     for case in cases:
         case_id = str(case.get("case_id") or "")
-        match_id = str(case.get("match_id") or "")
+        match_id = str(case.get("match_id") or case.get("match_group") or "")
         if not case_id or not match_id:
             stats["rejected_reasons"]["missing_case_or_match_id"] += 1
             continue
@@ -1471,8 +1475,12 @@ def build_distillation_datasets(
             stats["rejected_reasons"]["decision_is_fallback"] += 1
             continue
 
-        decision = case.get("decision")
-        snapshot = case.get("snapshot")
+        decision = (
+            case.get("decision") if isinstance(case.get("decision"), dict) else case.get("pending_decision")
+        )
+        snapshot = (
+            case.get("snapshot") if isinstance(case.get("snapshot"), dict) else case.get("state_snapshot")
+        )
         if not isinstance(decision, dict) or not isinstance(snapshot, dict):
             stats["rejected_reasons"]["missing_decision_or_snapshot"] += 1
             continue
@@ -1484,7 +1492,7 @@ def build_distillation_datasets(
         state = _restore_game_state(clean_snapshot)
 
         # Format gate (prevent off-distribution Commander/Marvel/Forge formats).
-        fmt = str(case.get("format") or state.get("format_name") or "").strip()
+        fmt = str(case.get("format") or case.get("format_name") or state.get("format_name") or "").strip()
         if cfg.enforce_mtga_formats and fmt and fmt.lower() not in ALLOWED_MTGA_FORMATS:
             stats["rejected_reasons"][f"disallowed_format:{fmt}"] += 1
             continue

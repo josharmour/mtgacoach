@@ -596,6 +596,28 @@ def _strip_takeover_forbidden(obj: Any, *, depth: int = 0) -> Any:
     return obj
 
 
+def _safe_timestamp_float(value: Any) -> float:
+    """Parse an epoch number or ISO-8601 timestamp string into float seconds, else 0.0."""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return 0.0
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            return datetime.fromisoformat(iso).timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def _sanitize_takeover_event(event: Any) -> dict[str, Any] | None:
     if not isinstance(event, dict):
         return None
@@ -689,7 +711,7 @@ def _collect_takeover_events_and_names(
                 by_capture_id[cid] = cleaned
         else:
             dedupe_key = (
-                round(float(cleaned.get("timestamp") or 0.0), 3),
+                round(_safe_timestamp_float(cleaned.get("timestamp")), 3),
                 cleaned.get("trigger_reason"),
                 cleaned.get("decision_seq"),
                 cleaned.get("attribution"),
@@ -702,7 +724,7 @@ def _collect_takeover_events_and_names(
             others.append(cleaned)
 
     merged = [*others, *by_capture_id.values()]
-    merged.sort(key=lambda item: float(item.get("timestamp") or 0.0))
+    merged.sort(key=lambda item: _safe_timestamp_float(item.get("timestamp")))
     merged = merged[-MAX_TAKEOVER_EVENTS:]
 
     # Enforce raw JSON byte cap (drop oldest entries first).

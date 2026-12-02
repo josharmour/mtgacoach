@@ -430,7 +430,7 @@ def build_eval_hooks(
     b3_v2_cases_path: str = "~/.arenamcp/evidence/b3-v2/blinded.local.json",
     b3_v2_labels_path: str = "~/.arenamcp/evidence/b3-v2/official_labels_20261119.local.json",
     card_facts_dir: str = "~/.arenamcp/card_facts",
-    vllm_base_url: str = "http://10.0.0.10:8010/v1",
+    vllm_base_url: str = "http://127.0.0.1:8010/v1",
 ) -> dict[str, Any]:
     """Build exact verification hooks and hard promotion gates for a LoRA candidate."""
     return {

@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import time
+import types
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -1683,6 +1684,10 @@ class ProxyBackend:
         idle_playbook: bool = False,
         completion_usage: CompletionUsage | None = None,
         correlation_id: str | None = None,
+        stack_active: bool = False,
+        pivotal: bool = False,
+        combat_active: bool = False,
+        remaining_clock_s: float | None = None,
     ) -> str:
         """Get completion from the API endpoint.
 
@@ -1814,14 +1819,23 @@ class ProxyBackend:
                 and selective_enabled(served_name_for_backend(self))
                 and call.call_class == "decision.typed"
             )
+            routed_model = self._route_model_for_call_class(call.call_class)
+            settings_target: Any = (
+                self
+                if routed_model == self.model
+                else types.SimpleNamespace(model=routed_model, last_served_model=None, last_served_alias=None)
+            )
             requested_effort = reasoning_effort
             reasoning_effort = effort_for_backend(
-                self,
+                settings_target,
                 call.call_class,
                 reasoning_effort,
                 idle_playbook=idle_playbook
                 and call.call_class == "background.deck_playbook"
                 and enable_thinking is True,
+                stack_active=stack_active,
+                pivotal=pivotal,
+                combat_active=combat_active,
             )
             if bounded_thinking:
                 thinking_enabled = True
@@ -1829,11 +1843,15 @@ class ProxyBackend:
                 token_budget: int | None = 256
             else:
                 token_budget = decision_thinking_budget(
-                    self,
+                    settings_target,
                     call.call_class,
                     requested_effort=requested_effort,
                     effective_effort=reasoning_effort,
                     explicit_budget=thinking_token_budget,
+                    stack_active=stack_active,
+                    pivotal=pivotal,
+                    combat_active=combat_active,
+                    remaining_clock_s=remaining_clock_s,
                 )
             params = self._build_params(
                 system_prompt,
@@ -1842,17 +1860,19 @@ class ProxyBackend:
                 temperature=temperature,
                 response_format=response_format,
                 thinking_enabled=thinking_enabled,
-                reasoning_effort=_normalize_reasoning_effort(self.model, reasoning_effort),
+                reasoning_effort=_normalize_reasoning_effort(routed_model, reasoning_effort),
                 call_class=call.call_class,
                 correlation_id=call.correlation_id,
                 trace_id=call.trace_id,
                 active_trace=active_trace,
+                model_override=routed_model,
             )
             call.priority = self._resolve_priority(priority, is_background)
             # Provenance binds to the alias actually in the request params,
             # captured here before any await/thread can observe a switch.
             call.request_alias = str(params.get("model") or "")
-            if token_budget is not None and thinking_budget_enabled(self._base_url, self.model):
+            call.is_tactical_override = routed_model != self.model
+            if token_budget is not None and thinking_budget_enabled(self._base_url, routed_model):
                 params.setdefault("extra_body", {})["thinking_token_budget"] = token_budget
             if call.priority is not None:
                 params.setdefault("extra_body", {})["priority"] = call.priority
@@ -2117,6 +2137,20 @@ class ProxyBackend:
             headers["X-MTGACoach-Decision-Seq"] = str(call.decision_seq)
         return headers
 
+    def _route_model_for_call_class(self, call_class: str | None) -> str:
+        """Dual-model routing: send tactical ``decision.*`` calls to an optional fast
+        tactical model (``self.tactical_model`` or ``ARENAMCP_TACTICAL_MODEL``), while
+        keeping strategic/background/vision calls on ``self.model``.
+        """
+        cc = str(call_class or "")
+        if cc.startswith("decision."):
+            tactical = (
+                getattr(self, "tactical_model", None) or os.environ.get("ARENAMCP_TACTICAL_MODEL", "").strip()
+            )
+            if tactical:
+                return str(tactical).strip()
+        return self.model
+
     def _build_params(
         self,
         system_prompt: str,
@@ -2131,10 +2165,12 @@ class ProxyBackend:
         correlation_id: str | None = None,
         trace_id: str | None = None,
         active_trace: dict[str, Any] | None = None,
+        model_override: str | None = None,
     ) -> dict:
         """Chat-completion params for this model; transport options are added per attempt."""
+        target_model = str(model_override or self.model)
         params = {
-            "model": self.model,
+            "model": target_model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message},
@@ -2147,26 +2183,42 @@ class ProxyBackend:
 
         from arenamcp.gateway_models import is_test_model
 
-        if is_test_model(self.model):
+        if is_test_model(target_model):
             # Served through OpenRouter, which takes its own "reasoning" field
             # and ignores the local server's chat-template options.
             if reasoning_effort == "none" or (not thinking_enabled and not reasoning_effort):
                 # OpenRouter's hosted GLM refuses a request with reasoning off
                 # (HTTP 400 "Reasoning is mandatory for this endpoint", seen
                 # 2026-11-09), so it gets the lowest effort instead.
-                reasoning = {"effort": "low"} if "glm" in self.model.lower() else {"enabled": False}
+                reasoning = {"effort": "low"} if "glm" in target_model.lower() else {"enabled": False}
             else:
                 effort = reasoning_effort if reasoning_effort in ("low", "medium", "high") else None
                 reasoning = {"effort": effort or ("high" if reasoning_effort == "max" else "low")}
             params["extra_body"] = {"reasoning": reasoning}
         else:
-            # GLM's separated-reasoning workaround is model-specific. The stable
-            # current alias must honor thinking=False when its engine changes.
-            if "glm" in self.model.lower():
+            # Emit native chat_template_kwargs per served model family:
+            # - Nemotron 3.5: enable_thinking (+ medium_effort for low/medium)
+            # - Local Gemma 4 / coach-* LoRA: enable_thinking
+            # - GLM / legacy current: thinking + reasoning_effort
+            served_lower = (
+                str(served_name_for_backend(self) or "").lower() if target_model == self.model else ""
+            )
+            target_lower = served_lower or target_model.lower()
+            is_off = reasoning_effort == "none" or (not thinking_enabled and not reasoning_effort)
+            if "nemotron" in target_lower:
+                if is_off:
+                    ctk = {"enable_thinking": False}
+                elif reasoning_effort in ("low", "medium"):
+                    ctk = {"enable_thinking": True, "medium_effort": True}
+                else:
+                    ctk = {"enable_thinking": True}
+            elif "gemma-4" in target_lower or target_lower.startswith("coach-"):
+                ctk = {"enable_thinking": not is_off}
+            elif "glm" in target_model.lower():
                 ctk = {"thinking": True}
                 if reasoning_effort or not thinking_enabled:
                     ctk["reasoning_effort"] = reasoning_effort or "low"
-            elif reasoning_effort == "none" or (not thinking_enabled and not reasoning_effort):
+            elif is_off:
                 ctk = {"thinking": False, "reasoning_effort": "none"}
             else:
                 ctk = {"thinking": True}
@@ -2667,7 +2719,8 @@ class ProxyBackend:
                 if handle is not None and first_token_at is not None and not handle.token_seen:
                     handle.token_seen = True
 
-            self._note_served_model(served_model, alias=call.request_alias if call is not None else None)
+            if not getattr(call, "is_tactical_override", False):
+                self._note_served_model(served_model, alias=call.request_alias if call is not None else None)
             content = "".join(chunks)
             if (
                 call is not None
@@ -2798,7 +2851,8 @@ class ProxyBackend:
             else:
                 logger.warning("[PROXY] Empty content with no clean final answer — using caller fallback")
         served_model = getattr(response, "model", None)
-        self._note_served_model(served_model, alias=call.request_alias if call is not None else None)
+        if not getattr(call, "is_tactical_override", False):
+            self._note_served_model(served_model, alias=call.request_alias if call is not None else None)
         self._record_request_metrics(
             params,
             request_started=request_started,
@@ -2899,13 +2953,19 @@ class ProxyBackend:
             if json_mode:
                 params["response_format"] = {"type": "json_object"}
 
-            params["extra_body"] = {
-                "chat_template_kwargs": (
-                    {"thinking": True, "reasoning_effort": "low"}
-                    if "glm" in self.model.lower()
-                    else {"thinking": False, "reasoning_effort": "none"}
-                )
-            }
+            served_lower = str(served_name_for_backend(self) or "").lower()
+            vision_target = served_lower or self.model.lower()
+            if (
+                "nemotron" in vision_target
+                or "gemma-4" in vision_target
+                or vision_target.startswith("coach-")
+            ):
+                vision_ctk = {"enable_thinking": False}
+            elif "glm" in self.model.lower():
+                vision_ctk = {"thinking": True, "reasoning_effort": "low"}
+            else:
+                vision_ctk = {"thinking": False, "reasoning_effort": "none"}
+            params["extra_body"] = {"chat_template_kwargs": vision_ctk}
             metadata = self._build_trace_metadata(
                 call_class=call.call_class,
                 correlation_id=call.correlation_id,
@@ -2919,7 +2979,19 @@ class ProxyBackend:
                     params["extra_headers"] = trace_headers
 
             request_start = time.perf_counter()
-            response = client.chat.completions.create(**params)
+            metadata_dropped = False
+            while True:
+                try:
+                    response = client.chat.completions.create(**params)
+                    break
+                except Exception as e:
+                    if not metadata_dropped and _sent_metadata(params) is not None and _rejects_metadata(e):
+                        metadata_dropped = True
+                        _disable_metadata(e, base_url=self._base_url, model=self.model)
+                        params["extra_body"].pop("metadata", None)
+                        params.pop("extra_headers", None)
+                        continue
+                    raise
             request_time = (time.perf_counter() - request_start) * 1000
 
             content = response.choices[0].message.content

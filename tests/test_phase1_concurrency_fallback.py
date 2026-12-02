@@ -538,3 +538,50 @@ def test_proactive_fallback_controls_preserve_pass_on_opp_turn_stack_reactive_an
     p._last_decision_trace = {}
     p.last_llm_failure = "set_aside"
     assert p._board_math_fallback(_menu_for(101, "Ash Zealot"), own_state) == ["pass"]
+
+
+def test_e4_leg1_preservation_keeps_answered_high_false(monkeypatch):
+    """P1-4: Preserving Leg-1 on failed E4 promotion must pass answered_high=False to _second_look."""
+    monkeypatch.setenv("ARENAMCP_PIVOTAL_THINKING", "1")
+    bear = _creature(
+        101,
+        "Runic Vanguard",
+        cost="{1}{R}",
+        power=2,
+        toughness=2,
+        oracle="Whenever Runic Vanguard attacks, scry 1.",
+    )
+    state = _main1_state(hand=[bear], battlefield=[_land(1), _land(2)], lands_played=1)
+    dec = PendingDecision(
+        (1, 3),
+        "ActionsAvailable",
+        (
+            DecisionOption(
+                "cast",
+                "Cast Runic Vanguard",
+                payable=True,
+                meta={"actionType": "ActionType_Cast", "instanceId": 101},
+            ),
+            DecisionOption("pass", "Pass"),
+        ),
+    )
+    backend = Mock()
+    backend.degraded = lambda: False
+    backend.complete.side_effect = [
+        json.dumps({"option_ids": ["cast"], "reasoning": "Deploy Runic Vanguard."}),
+        TimeoutError("promotion timed out"),
+    ]
+    planner = ActionPlanner(backend, separate_strategy_planning=False, land_drop_first=False)
+    monkeypatch.setattr(planner, "_line_prompt_context", lambda *a: (None, "", {"cast": "scry unmodelled"}))
+
+    seen_answered_high: list[bool] = []
+    orig_second_look = planner._second_look
+
+    def spy_second_look(*args, **kwargs):
+        seen_answered_high.append(bool(kwargs.get("answered_high")))
+        return orig_second_look(*args, **kwargs)
+
+    monkeypatch.setattr(planner, "_second_look", spy_second_look)
+    chosen = planner.plan_decision_options(dec, state)
+    assert chosen == ["cast"]
+    assert seen_answered_high == [False]

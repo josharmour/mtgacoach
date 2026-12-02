@@ -57,9 +57,40 @@ OPENROUTER_TEST_ROW = {
     "probe": "none",
 }
 
+# Nemotron 3.5 (e.g., nemotron-3.5-super-vl on single Blackwell GPU):
+# Same bounded-low tactical profile as GLM (routine decisions unthinking,
+# stack/combat/mulligan/pivotal bounded low/medium, game_plan capped at low,
+# playbook/announcer/probe unthinking).
+NEMOTRON_ROW = {
+    "decision": "cap_low",
+    "plan": "cap_low",
+    "playbook": "none",
+    "announcer": "none",
+    "probe": "none",
+}
+# Local Gemma 4 (e.g., gemma-4-26b-a4b-local / coach-champion / coach-canary on GPU 0):
+# Base untuned Gemma 4 keeps thinking off unless fine-tuned coach-* LoRA is active.
+GEMMA_LOCAL_ROW = {
+    "decision": "none",
+    "plan": "none",
+    "playbook": "none",
+    "announcer": "none",
+    "probe": "none",
+}
+COACH_LORA_ROW = {
+    "decision": "cap_low",
+    "plan": "cap_low",
+    "playbook": "none",
+    "announcer": "none",
+    "probe": "none",
+}
+
 MODEL_ROWS = {
     "glm": GLM_ROW,
     "deepseek": DEEPSEEK_ROW,
+    "nemotron": NEMOTRON_ROW,
+    "gemma": GEMMA_LOCAL_ROW,
+    "coach-lora": COACH_LORA_ROW,
     "openrouter-test": OPENROUTER_TEST_ROW,
 }
 
@@ -71,7 +102,7 @@ MODEL_ROWS = {
 UNKNOWN_FAMILY_ROW: dict = {}
 
 # Families that get the hosted playbook settings (no thinking, bounded brief).
-HOSTED_FAMILIES = frozenset({"glm", "deepseek", "openrouter-test"})
+HOSTED_FAMILIES = frozenset({"glm", "deepseek", "nemotron", "gemma", "coach-lora", "openrouter-test"})
 
 # Families the default-off selective-thinking experiment may run on.
 SELECTIVE_FAMILIES = frozenset({"glm", "deepseek"})
@@ -85,10 +116,18 @@ PIVOTAL_AMPLE_CLOCK_BUDGET = 384
 AMPLE_CLOCK_THRESHOLD_S = 10.0
 
 
-def _bounded_thinking_window(call_class: str, *, stack_active: bool = False, pivotal: bool = False) -> bool:
+def _bounded_thinking_window(
+    call_class: str,
+    *,
+    stack_active: bool = False,
+    pivotal: bool = False,
+    combat_active: bool = False,
+) -> bool:
     """True when this decision call class warrants bounded low thinking under cap_low."""
     cc = str(call_class or "")
     if cc in BOUNDED_THINKING_CALL_CLASSES:
+        return True
+    if cc == "decision.plan" and bool(combat_active or pivotal):
         return True
     return cc == "decision.typed" and bool(stack_active or pivotal)
 
@@ -131,6 +170,12 @@ def family_from_served(name) -> str:
         return "glm"
     if "deepseek" in n or "dsv4" in n:
         return "deepseek"
+    if "nemotron" in n:
+        return "nemotron"
+    if n.startswith("coach-"):
+        return "coach-lora"
+    if "gemma-4" in n:
+        return "gemma"
     return ""
 
 
@@ -145,8 +190,16 @@ def family_from_alias(name) -> str:
     n = str(name or "").lower()
     if n.startswith("or-"):
         return "openrouter-test"
-    if n == "current" or any(s in n for s in ("deepseek", "dsv4")):
-        return "glm" if n == "current" else "deepseek"
+    if n == "current":
+        return "glm"
+    if any(s in n for s in ("deepseek", "dsv4")):
+        return "deepseek"
+    if "nemotron" in n:
+        return "nemotron"
+    if n.startswith("coach-"):
+        return "coach-lora"
+    if "gemma-4" in n:
+        return "gemma"
     return ""
 
 
@@ -336,9 +389,12 @@ def effort_for_backend(
     idle_playbook: bool = False,
     stack_active: bool = False,
     pivotal: bool = False,
+    combat_active: bool = False,
 ):
     """Effort for a call on ``backend``, decided from the model actually served."""
-    promote = _bounded_thinking_window(call_class, stack_active=stack_active, pivotal=pivotal)
+    promote = _bounded_thinking_window(
+        call_class, stack_active=stack_active, pivotal=pivotal, combat_active=combat_active
+    )
     family, name = _resolve_family(backend)
     if not family:
         seen = getattr(backend, "_call_settings_unknown_logged", None)
@@ -377,6 +433,7 @@ def decision_thinking_budget(
     explicit_budget: int | None = None,
     stack_active: bool = False,
     pivotal: bool = False,
+    combat_active: bool = False,
     remaining_clock_s: float | None = None,
 ) -> int | None:
     """Explicit thinking-token cap for bounded live decisions on GLM/DeepSeek, else None.
@@ -394,7 +451,7 @@ def decision_thinking_budget(
         return None
     if effective_effort in (None, "none"):
         return None
-    if family_for_backend(backend) not in {"glm", "deepseek"}:
+    if family_for_backend(backend) not in {"glm", "deepseek", "nemotron", "coach-lora"}:
         return None
     raw_env = os.environ.get("ARENAMCP_DECISION_THINKING_BUDGET")
     if raw_env is not None and raw_env.strip() != "":
@@ -429,7 +486,7 @@ def decision_thinking_budget(
             return max(capped, PIVOTAL_AMPLE_CLOCK_BUDGET)
         return capped
     if effective_effort == "low" and _bounded_thinking_window(
-        call_class, stack_active=stack_active, pivotal=False
+        call_class, stack_active=stack_active, pivotal=False, combat_active=combat_active
     ):
         return _bounded_low_thinking_budget()
     return None

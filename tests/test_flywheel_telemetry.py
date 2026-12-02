@@ -157,7 +157,7 @@ def test_zero_pii_enforcement_blocks_emails_keys_names_and_paths(monkeypatch, ca
             policy_version="Alice#12345",  # MTGA tag rejected (#)
             deck_hash="user@example.com",  # email rejected (@)
             correlation_id="sk-secret-token-12345",  # secret prefix rejected
-            trace_id="/Users/joshu/private",  # home path rejected
+            trace_id="/Users/alice/private",  # home path rejected
             email="secret@example.com",  # non-allowlisted key dropped
             license_key="sk-live-secret-license-9999",
             player_name="JoshArmour#12345",
@@ -184,7 +184,7 @@ def test_zero_pii_enforcement_blocks_emails_keys_names_and_paths(monkeypatch, ca
         "JoshArmour",
         "Alice#12345",
         "T3MARZNUZRD4RDKHEA6GNFXM3M",
-        "/Users/joshu",
+        "/Users/alice",
     ):
         assert forbidden not in serialized
 
@@ -503,7 +503,7 @@ def test_standalone_recovery_capture_records_diffs_and_override_vs_recovery(tmp_
     )
     rt.capture_autopilot_bug("override-cap-1", "clicked")
     rt.attach_autopilot_bug_screenshots(
-        "override-cap-1", {"mtga": "/Users/joshu/bug_reports/override-cap-1_mtga.png"}
+        "override-cap-1", {"mtga": "/Users/alice/bug_reports/override-cap-1_mtga.png"}
     )
     rt.state.update(
         pending_decision=None,
@@ -524,7 +524,7 @@ def test_standalone_recovery_capture_records_diffs_and_override_vs_recovery(tmp_
     assert ev["recovery_action_diffs"][0]["new_actions"][0]["card_name"] == "Wrath of God"
     assert "screenshots" not in json.dumps(ev)
     assert "SecretFoe#4321" not in json.dumps(ev)
-    assert "/Users/joshu" not in json.dumps(ev)
+    assert "/Users/alice" not in json.dumps(ev)
 
 
 def test_match_bundle_embeds_redacted_takeovers_and_recovery_diffs(tmp_path):
@@ -562,7 +562,7 @@ def test_match_bundle_embeds_redacted_takeovers_and_recovery_diffs(tmp_path):
             "turn": {"turn_number": 6, "phase": "Phase_Main1"},
             "pending_decision": None,
             "action_history": [
-                {"action_type": "select_x", "numeric_value": 2, "detail": f"key {secret} /Users/joshu/x"}
+                {"action_type": "select_x", "numeric_value": 2, "detail": f"key {secret} /Users/alice/x"}
             ],
         }
     )
@@ -583,7 +583,7 @@ def test_match_bundle_embeds_redacted_takeovers_and_recovery_diffs(tmp_path):
         turn=3,
         phase="Phase_Combat",
         decision_seq=4,
-        trigger_reason=f"override vs {opp_name} {email} {secret} /Users/joshu/path",
+        trigger_reason=f"override vs {opp_name} {email} {secret} /Users/alice/path",
         autopilot_planned_action={"action_type": "declare_attackers", "card_name": "Grizzly Bears"},
         human_observed_action={"action_type": "cast_spell", "card_name": "Giant Growth"},
         attribution="human_override",
@@ -605,7 +605,7 @@ def test_match_bundle_embeds_redacted_takeovers_and_recovery_diffs(tmp_path):
                 "match_id": match_id,
                 "trigger_reason": "manual_check",
                 "attribution": "unknown",
-                "screenshots": {"mtga": "/Users/joshu/leaked.png"},
+                "screenshots": {"mtga": "/Users/alice/leaked.png"},
                 "speech_transcript": "LEAKED SPEECH",
                 "license_key": secret,
             }
@@ -629,7 +629,7 @@ def test_match_bundle_embeds_redacted_takeovers_and_recovery_diffs(tmp_path):
         email,
         opp_name,
         "LocalHero#1111",
-        "/Users/joshu",
+        "/Users/alice",
         "VERBATIM PRIVATE AUDIO",
         "LEAKED SPEECH",
         "stuck-cap-1_mtga.png",
@@ -727,3 +727,165 @@ def test_opposite_control_share_match_logs_false_blocks_takeovers_and_upload(tmp
     assert len(uploads) == 1
     uploaded_bundle = json.loads(gzip.decompress(uploads[0][1]))
     assert len(uploaded_bundle["takeover_events"]) == 2
+
+
+def test_p0_3_action_planner_emits_int_decision_seq_and_deck_hash_including_repair(monkeypatch):
+    """P0-3: ActionPlanner emits int decision_seq + deck_hash to ProxyBackend metadata (incl. repair & bad turn)."""
+    from types import SimpleNamespace
+
+    from arenamcp.action_planner import ActionPlanner
+    from arenamcp.decisions import DecisionOption, PendingDecision
+
+    captured_calls: list[dict] = []
+    responses = [
+        '{"option_ids": ["pass"], "reasoning": "hold"}',
+        "INVALID NOT JSON DECLARATION",  # forces combat repair call
+        '{"action_type": "declare_attackers", "attacker_names": []}',
+    ]
+
+    class _FakeClient:
+        def with_options(self, **kwargs):
+            return self
+
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    captured_calls.append(dict(kwargs))
+                    text = responses.pop(0) if responses else '{"option_ids": ["pass"], "reasoning": "ok"}'
+                    if kwargs.get("stream"):
+                        chunk = SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(content=text, reasoning_content=None),
+                                    finish_reason="stop",
+                                )
+                            ],
+                            model="glm-5.3-flash",
+                            usage=None,
+                        )
+                        return iter([chunk])
+                    msg = SimpleNamespace(content=text, reasoning_content=None)
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                        model="glm-5.3-flash",
+                        usage=None,
+                    )
+
+    backend = proxy.ProxyBackend(model="current", api_key="sk-test", base_url="http://127.0.0.1:4000/v1")
+    monkeypatch.setattr(backend, "_get_client", lambda: _FakeClient())
+    planner = ActionPlanner(backend, timeout=15.0, separate_strategy_planning=False, land_drop_first=False)
+
+    state = {
+        "match_id": "match-p03-join",
+        "local_seat_id": 1,
+        "deck_cards": [1001, 1002, 1003, 1004],
+        "turn": {"turn_number": 3, "phase": "Phase_Main1", "active_player": 1},
+        "players": [
+            {"seat_id": 1, "is_local": True, "life": 20},
+            {"seat_id": 2, "is_local": False, "life": 20},
+        ],
+        "battlefield": [],
+        "hand": [],
+        "stack": [],
+    }
+    dec = PendingDecision(
+        (1, 7),
+        "ActionsAvailable",
+        (
+            DecisionOption("opt1", "Cast Spell", payable=True, meta={"actionType": "ActionType_Cast"}),
+            DecisionOption("pass", "Pass"),
+        ),
+    )
+    planner.plan_decision_options(dec, state)
+    assert len(captured_calls) == 1
+    meta0 = captured_calls[0]["extra_body"]["metadata"]
+    assert isinstance(meta0["decision_seq"], int) and meta0["decision_seq"] >= 1
+    assert meta0["match_id"] == "match-p03-join"
+    assert meta0.get("deck_hash")
+    assert captured_calls[0]["extra_headers"]["X-MTGACoach-Decision-Seq"] == str(meta0["decision_seq"])
+
+    # Malformed non-dict turn control in _trace_context_kwargs must not raise AttributeError.
+    bad_trace = planner._trace_context_kwargs({**state, "turn": "malformed-turn"})
+    assert isinstance(bad_trace["decision_seq"], int) and bad_trace["decision_seq"] > meta0["decision_seq"]
+    assert bad_trace["match_id"] == "match-p03-join"
+
+    # Combat plan + repair call both inherit monotonic int decision_seq and deck_hash.
+    captured_calls.clear()
+    planner.plan_actions(state, "decision_required", ["Attack with: Bear [id:10]"])
+    assert len(captured_calls) >= 2  # initial combat call + repair call
+    for call in captured_calls:
+        meta = call["extra_body"]["metadata"]
+        assert isinstance(meta["decision_seq"], int) and meta["decision_seq"] > meta0["decision_seq"]
+        assert meta["match_id"] == "match-p03-join"
+        assert meta.get("deck_hash") == meta0["deck_hash"]
+
+
+def test_p1_5_complete_with_image_retries_once_on_metadata_rejection(monkeypatch):
+    """P1-5: complete_with_image drops metadata on 400 rejection instead of poisoning _vision_dead."""
+    import copy
+    from types import SimpleNamespace
+
+    calls: list[dict] = []
+
+    class _BadRequestError(Exception):
+        status_code = 400
+
+    class _FakeClient:
+        def with_options(self, **kwargs):
+            return self
+
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    calls.append(copy.deepcopy(kwargs))
+                    if "metadata" in (kwargs.get("extra_body") or {}):
+                        raise _BadRequestError("400 Bad Request: unknown field 'metadata'")
+                    msg = SimpleNamespace(content="board ok", reasoning_content=None)
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                        model="vision-strict",
+                        usage=None,
+                    )
+
+    backend = proxy.ProxyBackend(
+        model="vision-strict",
+        api_key="sk-test",
+        base_url="http://127.0.0.1:4999/v1",
+    )
+    monkeypatch.setattr(backend, "_get_client", lambda: _FakeClient())
+    with proxy.trace_context(match_id="match-vision-1", decision_seq=2):
+        out = backend.complete_with_image("sys", "usr", b"\x89PNG\r\n\x1a\n")
+    assert out == "board ok"
+    assert len(calls) == 2
+    assert "metadata" in calls[0]["extra_body"]
+    assert "metadata" not in calls[1]["extra_body"]
+    assert "extra_headers" not in calls[1]
+    assert backend._vision_fail_count == 0
+    assert getattr(backend, "_vision_dead", False) is False
+
+
+def test_p2_2_match_bundle_handles_iso_string_takeover_timestamps(tmp_path):
+    """P2-2: ISO-8601 timestamps on takeover events do not crash build_bundle."""
+    ctx = mb.begin_match("match-iso-ts", coach_log_path=tmp_path / "none.log", player_log_path=None)
+    bundle = mb.build_bundle(
+        ctx,
+        install_id="inst_iso",
+        settings={"share_match_logs": True},
+        takeover_events=[
+            {
+                "timestamp": "2026-12-01T12:00:00Z",
+                "match_id": "match-iso-ts",
+                "trigger_reason": "user_override",
+                "attribution": "human_override",
+            },
+            {
+                "timestamp": "not-a-timestamp",
+                "match_id": "match-iso-ts",
+                "trigger_reason": "user_recovery",
+                "attribution": "human_recovery",
+            },
+        ],
+    )
+    assert len(bundle["takeover_events"]) == 2

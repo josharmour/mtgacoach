@@ -637,15 +637,25 @@ def harvest_bundle(
 
     # Trigger 2: Human takeover events
     for ev in _extract_takeover_events(bundle):
+        attribution = str(ev.get("attribution") or "").strip().lower()
+        # Skip benign "unknown" plan expirations that recorded no observed human action.
+        if attribution == "unknown" and not ev.get("human_observed_action"):
+            continue
+        dec_idx = ev.get("decision_index")
+        if dec_idx is None:
+            dec_idx = ev.get("decision_seq")
         idx = _nearest_decision_index(
             decisions,
-            decision_index=ev.get("decision_index"),
+            decision_index=dec_idx,
             turn=ev.get("turn") or ev.get("turn_number"),
             timestamp=ev.get("timestamp"),
         )
         if idx is not None:
-            reason = str(ev.get("reason_tag") or ev.get("reason") or "human override")
-            _tag(idx, "human_takeover", f"human takeover: {reason}")
+            reason = str(
+                ev.get("trigger_reason") or ev.get("reason_tag") or ev.get("reason") or "human override"
+            )
+            prefix = "human recovery" if attribution == "human_recovery" else "human takeover"
+            _tag(idx, "human_takeover", f"{prefix}: {reason}")
     if (
         log_takeover_lines
         and valid_decision_indices

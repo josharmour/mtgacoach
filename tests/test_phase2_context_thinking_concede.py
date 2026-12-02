@@ -586,12 +586,18 @@ def test_confirmed_declared_lethal_attackers_auto_concedes_cleanly():
             11, "Dragon B", 2, 6, 6, keywords=FLYING, is_attacking=True, tapped=True, attack_target_id=1
         ),
     ]
-    for step in ("Step_DeclareBlock", "Step_DeclareBlockers", "Step_CombatDamage"):
+    for step in ("Step_DeclareBlock", "Step_DeclareBlockers"):
         state = board(declared_fliers, life=5, active=2, phase="Phase_Combat", step=step)
         est = estimate_loss(state, require_confirmed_lethal=True)
         assert est.confidence >= DEFAULT_THRESHOLD, (step, est.blockers)
         assert est.facts["confirmed_lethal"] is True
         assert est.facts["projected_only"] is False
+    # Step_CombatDamage stays capped below DEFAULT_THRESHOLD while damage resolves (#148).
+    dmg_est = estimate_loss(
+        board(declared_fliers, life=5, active=2, phase="Phase_Combat", step="Step_CombatDamage"),
+        require_confirmed_lethal=True,
+    )
+    assert dmg_est.confidence < DEFAULT_THRESHOLD
 
     # End-to-end ConcedeController arms and sends concede cleanly on confirmed DeclareBlockers lethal.
     declared_state = board(declared_fliers, life=5, active=2, phase="Phase_Combat", step="Step_DeclareBlock")
@@ -706,3 +712,313 @@ def test_active_lethal_stack_spell_auto_concedes_without_outs_and_respects_count
     est_x = estimate_loss(x_stack)
     assert est_x.confidence >= DEFAULT_THRESHOLD, est_x.blockers
     assert est_x.facts["lethal_stack_damage"] == 5
+
+
+def test_permanent_spells_abilities_and_conditional_stack_spells_do_not_false_concede():
+    """P0-2: permanent spells, multi-ability stack objects, and conditional texts never auto-concede."""
+    # 1) Unholy Annex (Enchantment — Room) on stack at 2 life with no Demon.
+    unholy_annex = {
+        "instance_id": 601,
+        "name": "Unholy Annex",
+        "controller_seat_id": 2,
+        "owner_seat_id": 2,
+        "type_line": "Enchantment — Room",
+        "oracle_text": (
+            "At the beginning of your end step, draw a card and you lose 2 life. "
+            "If you control a Demon, instead each opponent loses 2 life and you gain 2 life."
+        ),
+        "targeting": [],
+    }
+    st_annex = board([], life=2, active=2, phase="Phase_Main1", step="")
+    st_annex["stack"] = [unholy_annex]
+    assert estimate_loss(st_annex).confidence < DEFAULT_THRESHOLD
+
+    # 2) Chandra planeswalker permanent spell on stack at 2 life.
+    chandra_spell = {
+        "instance_id": 602,
+        "name": "Chandra, Torch of Defiance",
+        "controller_seat_id": 2,
+        "owner_seat_id": 2,
+        "type_line": "Legendary Planeswalker — Chandra",
+        "oracle_text": (
+            "+1: Exile the top card of your library. You may cast that card. "
+            "If you don't, Chandra, Torch of Defiance deals 2 damage to each opponent."
+        ),
+        "targeting": [],
+    }
+    st_chandra = board([], life=2, active=2, phase="Phase_Main1", step="")
+    st_chandra["stack"] = [chandra_spell]
+    assert estimate_loss(st_chandra).confidence < DEFAULT_THRESHOLD
+
+    # 3) Activated ability on stack whose object carries parent card's full oracle text.
+    pw_ability = {
+        "instance_id": 603,
+        "name": "Chandra, Awakened Inferno",
+        "controller_seat_id": 2,
+        "owner_seat_id": 2,
+        "object_type": "GameObjectType_Ability",
+        "type_line": "Instant",  # Even if type metadata were noisy, object_type=Ability must be rejected.
+        "oracle_text": "Chandra deals 5 damage to each opponent.",
+        "targeting": [1],
+    }
+    st_ability = board([], life=5, active=2, phase="Phase_Main1", step="")
+    st_ability["stack"] = [pw_ability]
+    assert estimate_loss(st_ability).confidence < DEFAULT_THRESHOLD
+
+    # 4) Conditional instant (if / instead / kicker / modal choose) must not false-concede.
+    conditional_instant = {
+        "instance_id": 604,
+        "name": "Conditional Burn",
+        "controller_seat_id": 2,
+        "owner_seat_id": 2,
+        "type_line": "Instant",
+        "oracle_text": "If you control a Demon, Conditional Burn deals 4 damage to each opponent.",
+        "targeting": [],
+    }
+    st_cond = board([], life=3, active=2, phase="Phase_Main1", step="")
+    st_cond["stack"] = [conditional_instant]
+    assert estimate_loss(st_cond).confidence < DEFAULT_THRESHOLD
+
+    # Opposite control: unconditional Lightning Bolt Instant targeting us still auto-concedes.
+    bolt = {
+        "instance_id": 605,
+        "name": "Lightning Bolt",
+        "controller_seat_id": 2,
+        "owner_seat_id": 2,
+        "type_line": "Instant",
+        "oracle_text": "Lightning Bolt deals 3 damage to any target.",
+        "targeting": [1],
+    }
+    st_bolt = board([], life=3, active=2, phase="Phase_Main1", step="")
+    st_bolt["stack"] = [bolt]
+    assert estimate_loss(st_bolt).confidence >= DEFAULT_THRESHOLD
+
+
+def test_proxy_and_planner_wire_bounded_thinking_for_stack_combat_and_clock(monkeypatch):
+    """P1-6: ProxyBackend.complete and ActionPlanner wire stack_active, combat_active, and remaining_clock_s."""
+    from types import SimpleNamespace
+
+    from arenamcp.action_planner import ActionPlanner
+    from arenamcp.backends.proxy import ProxyBackend
+    from arenamcp.decisions import DecisionOption, PendingDecision
+
+    monkeypatch.delenv("ARENAMCP_THINKING_ROWS", raising=False)
+    monkeypatch.delenv("ARENAMCP_DECISION_THINKING_BUDGET", raising=False)
+    monkeypatch.delenv("ARENAMCP_PIVOTAL_THINKING_BUDGET", raising=False)
+    monkeypatch.delenv("ARENAMCP_BOUNDED_THINKING_BUDGET", raising=False)
+
+    captured: list[dict] = []
+
+    class _FakeClient:
+        def with_options(self, **kwargs):
+            return self
+
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    captured.append(dict(kwargs))
+                    msg = SimpleNamespace(
+                        content='{"option_ids": ["pass"], "reasoning": "ok"}',
+                        reasoning_content=None,
+                    )
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                        model="glm-5.3-flash",
+                        usage=None,
+                    )
+
+    backend = ProxyBackend(model="current", api_key="sk-test", base_url="http://127.0.0.1:4000/v1")
+    backend._served_model = "glm-5.3-flash"
+    monkeypatch.setattr(backend, "_get_client", lambda: _FakeClient())
+
+    # 1) Non-empty stack typed decision -> stack_active=True -> bounded low thinking (128 tok).
+    planner = ActionPlanner(backend, timeout=15.0, separate_strategy_planning=False, land_drop_first=False)
+    stack_state = {
+        "match_id": "m-p16",
+        "local_seat_id": 1,
+        "turn": {"turn_number": 4, "phase": "Phase_Main1", "active_player": 2},
+        "players": [
+            {"seat_id": 1, "is_local": True, "life": 20},
+            {"seat_id": 2, "is_local": False, "life": 20},
+        ],
+        "battlefield": [],
+        "hand": [],
+        "stack": [{"instance_id": 99, "name": "Shock", "controller_seat_id": 2}],
+    }
+    dec = PendingDecision(
+        (1, 1),
+        "ActionsAvailable",
+        (
+            DecisionOption("opt_a", "Cast Opt", payable=True, meta={"actionType": "ActionType_Cast"}),
+            DecisionOption("pass", "Pass"),
+        ),
+    )
+    planner.plan_decision_options(dec, stack_state)
+    assert captured
+    stack_extra = captured[-1]["extra_body"]
+    assert stack_extra["chat_template_kwargs"]["reasoning_effort"] == "low"
+    assert stack_extra["thinking_token_budget"] == 128
+
+    # 2) Opposite control: empty stack routine typed decision -> unthinking ("none"), no token budget.
+    captured.clear()
+    routine_state = {**stack_state, "stack": []}
+    planner.plan_decision_options(dec, routine_state)
+    assert captured
+    routine_extra = captured[-1]["extra_body"]
+    assert routine_extra["chat_template_kwargs"]["reasoning_effort"] == "none"
+    assert "thinking_token_budget" not in routine_extra
+
+    # 3) Combat declaration via plan_actions -> combat_active=True -> bounded low thinking (128 tok).
+    captured.clear()
+    combat_state = {
+        **routine_state,
+        "turn": {"turn_number": 4, "phase": "Phase_Combat", "step": "Step_DeclareAttack", "active_player": 1},
+    }
+    planner.plan_actions(combat_state, "decision_required", ["Attack with: Bear [id:10]"])
+    assert captured
+    combat_extra = captured[0]["extra_body"]
+    assert combat_extra["chat_template_kwargs"]["reasoning_effort"] == "low"
+    assert combat_extra["thinking_token_budget"] == 128
+
+    # 4) Pivotal call with ample remaining_clock_s >= 10s -> 384-token budget.
+    captured.clear()
+    backend.complete(
+        "sys",
+        "usr",
+        call_class="decision.typed",
+        reasoning_effort="high",
+        pivotal=True,
+        remaining_clock_s=15.0,
+    )
+    assert captured[-1]["extra_body"]["thinking_token_budget"] == 384
+
+    # 5) Kill-switch still wins even when stack_active=True.
+    captured.clear()
+    monkeypatch.setenv("ARENAMCP_THINKING_ROWS", '{"glm":{"decision":"none"}}')
+    backend.complete("sys", "usr", call_class="decision.typed", stack_active=True)
+    assert captured[-1]["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "none"
+    assert "thinking_token_budget" not in captured[-1]["extra_body"]
+
+
+def test_native_nemotron_and_gemma_model_family_settings_and_params(monkeypatch):
+    """Native client config for Nemotron 3.5 Super VL, local Gemma 4, and coach-* LoRA adapters."""
+    from arenamcp.backends.proxy import ProxyBackend
+    from arenamcp.model_call_settings import (
+        decision_thinking_budget,
+        effort_for_backend,
+        family_from_alias,
+        family_from_served,
+    )
+
+    monkeypatch.delenv("ARENAMCP_THINKING_ROWS", raising=False)
+    monkeypatch.delenv("ARENAMCP_DECISION_THINKING_BUDGET", raising=False)
+
+    assert family_from_served("nemotron-3.5-super-vl") == "nemotron"
+    assert family_from_served("gemma-4-26b-a4b-local") == "gemma"
+    assert family_from_served("coach-champion") == "coach-lora"
+    assert family_from_alias("gemma-4-26b-base-eval") == "gemma"
+    assert family_from_alias("coach-canary") == "coach-lora"
+
+    # Nemotron 3.5 Super VL: native enable_thinking + medium_effort mapping
+    nem = ProxyBackend(model="current", api_key="sk-test", base_url="http://127.0.0.1:4000/v1")
+    nem.last_served_model = "nemotron-3.5-super-vl"
+    nem.last_served_alias = "current"
+    assert effort_for_backend(nem, "decision.typed", None) is None
+    assert effort_for_backend(nem, "decision.typed", None, stack_active=True) == "low"
+    assert (
+        decision_thinking_budget(
+            nem, "decision.typed", requested_effort=None, effective_effort="low", stack_active=True
+        )
+        == 128
+    )
+    p_off = nem._build_params(
+        "s",
+        "u",
+        max_tokens=128,
+        temperature=0.0,
+        response_format=None,
+        thinking_enabled=False,
+        reasoning_effort="none",
+    )
+    assert p_off["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    p_low = nem._build_params(
+        "s",
+        "u",
+        max_tokens=128,
+        temperature=0.0,
+        response_format=None,
+        thinking_enabled=True,
+        reasoning_effort="low",
+    )
+    assert p_low["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True, "medium_effort": True}
+    p_high = nem._build_params(
+        "s",
+        "u",
+        max_tokens=128,
+        temperature=0.0,
+        response_format=None,
+        thinking_enabled=True,
+        reasoning_effort="high",
+    )
+    assert p_high["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True}
+
+    # Base local Gemma 4 stays unthinking; fine-tuned coach-* LoRA uses bounded cap_low + enable_thinking.
+    gem_base = ProxyBackend(
+        model="gemma-4-26b-base-eval", api_key="sk-test", base_url="http://127.0.0.1:4000/v1"
+    )
+    assert effort_for_backend(gem_base, "decision.typed", "high") == "none"
+    p_gem = gem_base._build_params(
+        "s",
+        "u",
+        max_tokens=128,
+        temperature=0.0,
+        response_format=None,
+        thinking_enabled=False,
+        reasoning_effort="none",
+    )
+    assert p_gem["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    lora = ProxyBackend(model="coach-champion", api_key="sk-test", base_url="http://127.0.0.1:4000/v1")
+    assert effort_for_backend(lora, "decision.typed", None, stack_active=True) == "low"
+    p_lora = lora._build_params(
+        "s",
+        "u",
+        max_tokens=128,
+        temperature=0.0,
+        response_format=None,
+        thinking_enabled=True,
+        reasoning_effort="low",
+    )
+    assert p_lora["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+def test_dual_model_tactical_and_strategic_routing(monkeypatch):
+    """Dual-model routing sends decision.* to GPU 0 LoRA and background.* to GPU 1 Nemotron."""
+    from tests.proxy_fakes import make_backend
+
+    # Control: without ARENAMCP_TACTICAL_MODEL, all calls stay on primary alias.
+    monkeypatch.delenv("ARENAMCP_TACTICAL_MODEL", raising=False)
+    single = make_backend(model="current")
+    single.last_served_model = "nemotron-3.5-super-vl"
+    single.last_served_alias = "current"
+    single.complete("s", "u", call_class="decision.typed", enable_thinking=False)
+    assert single._client.calls[0]["model"] == "current"
+    assert single._client.calls[0]["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # Dual-model enabled: decision.* -> coach-v1-eval (GPU 0 Gemma 4 LoRA), background.* -> current (GPU 1 Nemotron).
+    monkeypatch.setenv("ARENAMCP_TACTICAL_MODEL", "coach-v1-eval")
+    dual = make_backend(model="current")
+    dual.last_served_model = "nemotron-3.5-super-vl"
+    dual.last_served_alias = "current"
+    dual.complete("s", "u", call_class="decision.typed", enable_thinking=False)
+    dual.complete("s", "u", call_class="decision.stack", stack_active=True)
+    dual.complete("s", "u", background=True, call_class="background.game_plan", reasoning_effort="low")
+
+    c_typed, c_stack, c_plan = dual._client.calls
+    assert c_typed["model"] == "coach-v1-eval"
+    assert c_typed["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert c_stack["model"] == "coach-v1-eval"
+    assert c_stack["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert c_plan["model"] == "current"
+    assert c_plan["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True, "medium_effort": True}

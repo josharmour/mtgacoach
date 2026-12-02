@@ -453,3 +453,108 @@ def test_coach_format_attack_combat_surfaces_hand_trick_lethal():
     assert "Computed optimal attack:" in ctx
     assert "Giant Growth" in ctx
     assert "LETHAL" in ctx
+
+    # P1-3 regression: attacking non-vigilant mana dork alone CANNOT both attack and pay {G} in coach prompt!
+    elf = _creature(10, "Llanowar Elves", 1, 1, seat=1, oracle_text="{T}: Add {G}.")
+    st_elf = _state(battlefield=[elf], hand=[giant_growth], opp_life=4, our_life=20)
+    ctx_elf = coach._format_game_context(st_elf, for_planner=True)
+    attack_line = next(line for line in ctx_elf.splitlines() if "Computed optimal attack:" in line)
+    assert "Giant Growth" not in attack_line
+    assert "LETHAL" not in attack_line
+
+
+def test_p1_3_self_tap_summoning_sickness_attached_equipment_scope_and_flashback():
+    """P1-3 + P2: verify mana-dork self-tap, summoning sickness, equipment attachment, combat scopes, and flashback."""
+    # 1) Mana creature with {1}, {T}: pump cannot tap itself for BOTH {1} and {T}.
+    dork_pumper = _creature(
+        10,
+        "Grove Tender",
+        1,
+        1,
+        seat=1,
+        oracle_text="{T}: Add {G}.\n{1}, {T}: Target creature gets +2/+2 until end of turn.",
+    )
+    st_no_extra = _state(battlefield=[dork_pumper], opp_life=10)
+    assert own_combat_tricks(st_no_extra) == ()
+    # Opposite control: with 1 Forest + Grove Tender, it CAN pay {1} with Forest and {T} itself.
+    st_with_land = _state(battlefield=[dork_pumper, _land(11, "Forest", seat=1)], opp_life=10)
+    assert len(own_combat_tricks(st_with_land)) == 1
+
+    # 2) Summoning-sick creature cannot activate a {T} combat trick (unless it has haste).
+    sick_pumper = _creature(
+        12,
+        "Sick Mentor",
+        2,
+        2,
+        seat=1,
+        oracle_text="{T}: Target creature gets +2/+2 until end of turn.",
+    )
+    sick_pumper["summoning_sickness"] = True
+    assert own_combat_tricks(_state(battlefield=[sick_pumper])) == ()
+    # Opposite control: haste creature entered this turn CAN activate {T}.
+    haste_pumper = {**sick_pumper, "keywords": ["haste"]}
+    assert len(own_combat_tricks(_state(battlefield=[haste_pumper]))) == 1
+
+    # 3) Equipment/Aura activated pump binds strictly to attached_to_id (unattached -> ignored).
+    bear_a = _creature(20, "Bear A", 2, 2, seat=1)
+    bear_b = _creature(21, "Bear B", 2, 2, seat=1)
+    unattached_equip = {
+        "instance_id": 30,
+        "name": "Blazing Sword",
+        "type_line": "Artifact — Equipment",
+        "card_types": ["CardType_Artifact"],
+        "controller_seat_id": 1,
+        "owner_seat_id": 1,
+        "oracle_text": "{R}: Equipped creature gets +3/+0 until end of turn.",
+    }
+    mtn = _land(31, "Mountain", seat=1)
+    assert own_combat_tricks(_state(battlefield=[bear_a, bear_b, unattached_equip, mtn])) == ()
+
+    attached_equip = {**unattached_equip, "attached_to_id": 20}
+    tricks_eq = own_combat_tricks(_state(battlefield=[bear_a, bear_b, attached_equip, mtn]))
+    assert len(tricks_eq) == 1
+    assert tricks_eq[0].bound_target_id == 20
+    # Bear A (id=20) gets +3/+0 -> lethal at 5 life; Bear B (id=21) alone does NOT!
+    plan_a = evaluate_attack([bear_a], [], [], 5, 20, [], own_tricks=tricks_eq)
+    plan_b = evaluate_attack([bear_b], [], [], 5, 20, [], own_tricks=tricks_eq)
+    assert plan_a.trick_lethal is True
+    assert plan_b.trick_lethal is False
+
+    # 4) Attacking-only / blocking-only scopes are respected.
+    blk_only = _instant(
+        40, "Defensive Stance", "{W}", "Target blocking creature gets +3/+3 until end of turn.", seat=1
+    )
+    atk_only = _instant(
+        41, "Furious Charge", "{R}", "Target attacking creature gets +3/+3 until end of turn.", seat=1
+    )
+    plains = _land(42, "Plains", seat=1)
+    st_blk = _state(battlefield=[bear_a, plains], hand=[blk_only], opp_life=5)
+    t_blk = own_combat_tricks(st_blk)
+    assert len(t_blk) == 1 and t_blk[0].only_blocking is True and t_blk[0].only_attacking is False
+    # Blocking-only pump must NOT make an attack lethal!
+    assert evaluate_attack([bear_a], [], [], 5, 20, [], own_tricks=t_blk).trick_lethal is False
+
+    st_atk = _state(battlefield=[bear_a, mtn], hand=[atk_only], opp_life=5)
+    t_atk = own_combat_tricks(st_atk)
+    assert len(t_atk) == 1 and t_atk[0].only_attacking is True and t_atk[0].only_blocking is False
+    assert evaluate_attack([bear_a], [], [], 5, 20, [], own_tricks=t_atk).trick_lethal is True
+    # Attacking-only pump must NOT be used on blocks!
+    opp_44 = _creature(50, "Beast", 4, 4, seat=2)
+    blk_plan = optimal_blocks([opp_44], [bear_a], your_life=10, own_tricks=t_atk)
+    assert blk_plan is not None and blk_plan.own_trick_used == ""
+
+    # 5) Aura with "Flashback" (not "Flash") in hand must NOT be treated as an instant-speed trick.
+    flashback_aura = {
+        "instance_id": 60,
+        "name": "Slow Aura",
+        "type_line": "Enchantment — Aura",
+        "card_types": ["CardType_Enchantment"],
+        "mana_cost": "{G}",
+        "oracle_text": "Enchanted creature gets +3/+3. Flashback {3}{G}",
+        "controller_seat_id": 1,
+        "owner_seat_id": 1,
+    }
+    assert (
+        own_combat_tricks(_state(battlefield=[bear_a, _land(61, "Forest", seat=1)], hand=[flashback_aura]))
+        == ()
+    )

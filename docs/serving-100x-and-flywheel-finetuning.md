@@ -8,8 +8,8 @@
 ## 1. The Serving Bottleneck: Why `GLM-5.3-Flash` Starves Dual RTX PRO 6000 GPUs
 
 ### Available Hardware
-- **`blackwell` (`10.0.0.10`)**: **2 × NVIDIA RTX PRO 6000 96GB Blackwell Max-Q Workstation Edition** (`sm_120`, 96 GB / 97,887 MiB GDDR7 ECC per GPU = **192 GB / 195.77 GB total VRAM**, ~1,792 GB/s memory bandwidth per GPU, 300 W Max-Q TDP).
-- **`plex` (`10.0.0.100`)**: **AMD Radeon AI PRO R9700 (32 GB, `gfx1201`)** — currently hosting Chatterbox TTS (`arenaonair-r9700-tts.service`) and available for low-priority auxiliary isolation (e.g., `sobriety-copilot` offload).
+- **Primary GPU Host**: **2 × NVIDIA RTX PRO 6000 96GB Blackwell Max-Q Workstation Edition** (`sm_120`, 96 GB / 97,887 MiB GDDR7 ECC per GPU = **192 GB / 195.77 GB total VRAM**, ~1,792 GB/s memory bandwidth per GPU, 300 W Max-Q TDP).
+- **Optional Auxiliary GPU Host**: e.g. a 32 GB workstation GPU available for low-priority auxiliary tenant isolation.
 
 ### Current Production Footprint (`glm53-flash-2x-rtxpro6000`)
 Right now, `glm53-flash-2x-rtxpro6000` runs across **both** Blackwell GPUs (`TP=2`, `DCP=2`):
@@ -18,10 +18,10 @@ Right now, `glm53-flash-2x-rtxpro6000` runs across **both** Blackwell GPUs (`TP=
 |---|---:|---|
 | Model weights + runtime footprint | **192.98 GB / 195.77 GB** (98.6% VRAM) | Zero room for KV growth or LoRA adapters |
 | Remaining KV cache budget | **3.85 GB** (`kv_cache_memory_bytes: 3853000000`) | Severe prefix eviction on 8k–15k Brawl prompts |
-| Concurrency cap (`max_num_seqs`) | **8 sequences TOTAL across both GPUs** | Shared by ALL MTGA customers + `background.game_plan` + commentary + `coding-admission` + `sobriety-copilot` |
+| Concurrency cap (`max_num_seqs`) | **8 sequences TOTAL across both GPUs** | Shared by ALL MTGA customers + `background.game_plan` + commentary + auxiliary non-MTGA tenants |
 | Multi-user burst behavior | Head-of-line queueing past 8 in-flight calls | Triggers 8.0 s `FirstTokenTimeout`, `model_unavailable` fallbacks, and cancelled `background.game_plan` calls |
 
-A single active MTGA Coach player in a Brawl match regularly has **2–3 overlapping requests** (`decision.typed` + `background.game_plan` + optional `background.commentary`), while `coding-admission` and `sc-generator` (`sobriety-copilot`) compete for the exact same 8 sequence slots. That means **just 3–5 concurrent users + 1 background coding session** saturates `max_num_seqs=8` and exhausts the 3.85 GB KV cache, forcing prefix recomputation on 8k–15k-token prompts and causing cascading `FirstTokenTimeout` errors.
+A single active MTGA Coach player in a Brawl match regularly has **2–3 overlapping requests** (`decision.typed` + `background.game_plan` + optional `background.commentary`), while auxiliary internal tenants compete for the exact same 8 sequence slots. That means **just 3–5 concurrent users + 1 background long-context session** saturates `max_num_seqs=8` and exhausts the 3.85 GB KV cache, forcing prefix recomputation on 8k–15k-token prompts and causing cascading `FirstTokenTimeout` errors.
 
 ---
 
@@ -142,8 +142,8 @@ Defined in `gateway/vllm-dp2-small-model/docker-compose.yml`:
 
 ### 4.3 Strict Tenant Isolation (`gateway/vllm-dp2-small-model/litellm_canary_example.yaml`)
 - **`current`** (`mtga-customer`, `mtga-trial`, `owner-eval`): balanced across GPU 0 + GPU 1 with weighted `coach-champion` (90%) / `coach-canary` (10%) traffic split (or 100/0 prior to canary promotion).
-- **`coding-admission`** (`coding-internal` only): pinned to GPU 1 with strict `rpm`/`tpm` ceilings and `extra_body.priority: 100` (lower priority than MTGA tactical `priority: 10`), guaranteeing long-context coding sessions never stall live MTGA decisions on GPU 0.
-- **`sc-generator` (`sobriety-copilot`)** (`sobriety-copilot` only): isolated to its own access group and rate ceiling on GPU 1 (`priority: 100`) — or offloadable to `plex` (`10.0.0.100`, AMD R9700 32 GB) — completely decoupled from customer MTGA SLA.
+- **`aux-coding-tenant`** (`aux-coding` only): pinned to GPU 1 with strict `rpm`/`tpm` ceilings and `extra_body.priority: 100` (lower priority than MTGA tactical `priority: 10`), guaranteeing long-context sessions never stall live MTGA decisions on GPU 0.
+- **`aux-service-tenant`** (`aux-service` only): isolated to its own access group and rate ceiling on GPU 1 (`priority: 100`) — or offloadable to an auxiliary GPU host — completely decoupled from customer MTGA SLA.
 
 ---
 
@@ -169,7 +169,7 @@ Defined in `gateway/vllm-dp2-small-model/docker-compose.yml`:
 1. Generate and inspect the validated manifest (`tools/flywheel/lora_train_config.py`) — confirm `vram_budget.fits_in_vram == True` and `quantization_consistency.consistent == True`.
 2. Run **Stage 3B-1 (Fast-Thinking + Strict-JSON SFT)** on `sft_train.jsonl` with `completion_only_loss=True` (`<= 256` reasoning tokens + exact JSON).
 3. Run **Stage 3B-2 (Same-State Counterfactual DPO)** on `dpo_train.jsonl` starting from the SFT LoRA checkpoint (`beta=0.1`, `same_state_verified=True`).
-4. Copy the resulting adapter to `/home/joshu/mtgacoach-loras/coach-canary`.
+4. Copy the resulting adapter to `${LORA_ADAPTERS_DIR}/coach-canary` (e.g., `/var/lib/mtgacoach/loras/coach-canary`).
 
 ### Phase 2 — Offline Quantization-Matched Proof (All 3 Hard Gates MUST Pass)
 Stand up a staging `vllm-gemma4-gpu0` instance (e.g., during a brief maintenance window or after verifying weights) on `127.0.0.1:8010` with base FP8 + `coach-canary` LoRA, keeping `glm53-flash-2x-rtxpro6000` rollback ready.
