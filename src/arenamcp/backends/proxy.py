@@ -1814,16 +1814,16 @@ class ProxyBackend:
             call.client_setup_ms = (time.perf_counter() - client_setup_started) * 1000
             from arenamcp.selective_thinking import enabled as selective_enabled
 
-            bounded_thinking = (
-                selective_thinking is True
-                and selective_enabled(served_name_for_backend(self))
-                and call.call_class == "decision.typed"
-            )
             routed_model = self._route_model_for_call_class(call.call_class)
             settings_target: Any = (
                 self
                 if routed_model == self.model
                 else types.SimpleNamespace(model=routed_model, last_served_model=None, last_served_alias=None)
+            )
+            bounded_thinking = (
+                selective_thinking is True
+                and selective_enabled(served_name_for_backend(settings_target))
+                and call.call_class == "decision.typed"
             )
             requested_effort = reasoning_effort
             reasoning_effort = effort_for_backend(
@@ -2139,8 +2139,10 @@ class ProxyBackend:
 
     def _route_model_for_call_class(self, call_class: str | None) -> str:
         """Dual-model routing: send tactical ``decision.*`` calls to an optional fast
-        tactical model (``self.tactical_model`` or ``ARENAMCP_TACTICAL_MODEL``), while
-        keeping strategic/background/vision calls on ``self.model``.
+        tactical model (``self.tactical_model`` or ``ARENAMCP_TACTICAL_MODEL``) and
+        strategic ``background.game_plan`` / ``background.deck_playbook`` calls to an
+        optional strategic model (``self.strategic_model`` or
+        ``ARENAMCP_STRATEGIC_MODEL``), while keeping other calls on ``self.model``.
         """
         cc = str(call_class or "")
         if cc.startswith("decision."):
@@ -2149,6 +2151,13 @@ class ProxyBackend:
             )
             if tactical:
                 return str(tactical).strip()
+        elif cc in ("background.game_plan", "background.deck_playbook"):
+            strategic = (
+                getattr(self, "strategic_model", None)
+                or os.environ.get("ARENAMCP_STRATEGIC_MODEL", "").strip()
+            )
+            if strategic:
+                return str(strategic).strip()
         return self.model
 
     def _build_params(
@@ -2505,8 +2514,11 @@ class ProxyBackend:
         max_tokens = call.max_tokens if call is not None else None
         if max_tokens is None and params is not None:
             max_tokens = params.get("max_tokens") or params.get("max_completion_tokens")
+        reported_model = (
+            params.get("model") if isinstance(params, dict) and params.get("model") else self.model
+        )
         metrics = {
-            "model": self.model,
+            "model": reported_model,
             "call_id": call.call_id if call is not None else None,
             "trace_id": call.trace_id if call is not None else None,
             "match_id": call.match_id if call is not None else None,

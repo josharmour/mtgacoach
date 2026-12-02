@@ -6804,7 +6804,11 @@ class GamePlanManager:
         system_prompt = shared_match_system_prompt(game_state, reference_head=head, playbook_core=shared_core)
 
         self._reform_failure = ""
-        model = str(getattr(self._backend, "model", "")).lower()
+        route_fn = getattr(self._backend, "_route_model_for_call_class", None)
+        routed_model = (
+            route_fn(self._CALL_CLASS) if callable(route_fn) else getattr(self._backend, "model", "")
+        )
+        model = str(routed_model or "").lower()
         hosted = model == "current" or any(name in model for name in ("deepseek", "dsv4"))
         compact = hosted and (
             self._plan is None

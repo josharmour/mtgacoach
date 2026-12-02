@@ -160,7 +160,7 @@ def test_zero_pii_enforcement_blocks_emails_keys_names_and_paths(monkeypatch, ca
             trace_id="/Users/alice/private",  # home path rejected
             email="secret@example.com",  # non-allowlisted key dropped
             license_key="sk-live-secret-license-9999",
-            player_name="JoshArmour#12345",
+            player_name="PlayerOne#12345",
             account_id="T3MARZNUZRD4RDKHEA6GNFXM3M",
         ):
             be.complete("sys", "user", call_class="decision.typed")
@@ -181,7 +181,7 @@ def test_zero_pii_enforcement_blocks_emails_keys_names_and_paths(monkeypatch, ca
         "user@example.com",
         "sk-live-secret-license-9999",
         "sk-secret-token-12345",
-        "JoshArmour",
+        "PlayerOne",
         "Alice#12345",
         "T3MARZNUZRD4RDKHEA6GNFXM3M",
         "/Users/alice",
@@ -889,3 +889,72 @@ def test_p2_2_match_bundle_handles_iso_string_takeover_timestamps(tmp_path):
         ],
     )
     assert len(bundle["takeover_events"]) == 2
+
+
+def test_dual_model_tactical_and_strategic_routing_with_thinking_split(monkeypatch):
+    """Dual-model routing sends decision.* to tactical (thinking off), game_plan to strategic (thinking on), and keeps commentary on default."""
+    monkeypatch.setenv("ARENAMCP_TACTICAL_MODEL", "or-gemma-4-31b")
+    monkeypatch.setenv("ARENAMCP_STRATEGIC_MODEL", "or-gemma-4-31b")
+    monkeypatch.setenv(
+        "ARENAMCP_THINKING_ROWS",
+        json.dumps(
+            {
+                "*": {
+                    "decision": "none",
+                    "plan": "cap_low",
+                    "playbook": "none",
+                    "announcer": "none",
+                    "probe": "none",
+                }
+            }
+        ),
+    )
+
+    be = proxy.ProxyBackend.create_online(model="current", license_key="sk-test")
+    be._client = FakeClient(
+        [ok_stream('{"action":"pass"}'), ok_stream('{"role":"aggressor"}'), ok_stream("Great turn!")]
+    )
+
+    # 1. Tactical call: routed to or-gemma-4-31b with thinking OFF even when pivotal/high requested.
+    be.complete(
+        "sys",
+        "usr",
+        call_class="decision.typed",
+        reasoning_effort="high",
+        pivotal=True,
+    )
+    tactical_call = be._client.calls[0]
+    assert tactical_call["model"] == "or-gemma-4-31b"
+    assert tactical_call["extra_body"]["reasoning"] == {"enabled": False}
+    assert be.last_request_metrics["model"] == "or-gemma-4-31b"
+    assert be.last_served_model is None  # tactical/strategic override never mutates default served_model
+
+    # 2. Strategic game_plan call: routed to or-gemma-4-31b with thinking ON (capped to low).
+    be.complete(
+        "sys",
+        "usr",
+        call_class="background.game_plan",
+        reasoning_effort="high",
+        background=True,
+    )
+    strategic_call = be._client.calls[1]
+    assert strategic_call["model"] == "or-gemma-4-31b"
+    assert strategic_call["extra_body"]["reasoning"] == {"effort": "low"}
+    assert be.last_request_metrics["model"] == "or-gemma-4-31b"
+    assert be.last_served_model is None
+
+    # 3. Commentary call: stays on default model ("current"), does not pay OpenRouter.
+    be.complete("sys", "usr", call_class="background.commentary", background=True)
+    commentary_call = be._client.calls[2]
+    assert commentary_call["model"] == "current"
+    assert be.last_request_metrics["model"] == "current"
+
+    # 4. Opposite control: with overrides cleared, both decision.* and background.game_plan stay on "current".
+    monkeypatch.delenv("ARENAMCP_TACTICAL_MODEL", raising=False)
+    monkeypatch.delenv("ARENAMCP_STRATEGIC_MODEL", raising=False)
+    monkeypatch.delenv("ARENAMCP_THINKING_ROWS", raising=False)
+    be._client = FakeClient([ok_stream("ok1"), ok_stream("ok2")])
+    be.complete("sys", "usr", call_class="decision.typed")
+    be.complete("sys", "usr", call_class="background.game_plan", background=True)
+    assert be._client.calls[0]["model"] == "current"
+    assert be._client.calls[1]["model"] == "current"
