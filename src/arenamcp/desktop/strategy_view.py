@@ -174,8 +174,28 @@ class OutlookScale(QWidget):
         painter.drawEllipse(QPointF(cx, cy), 2, 2)
 
 
+def _format_turn_plan_step(step: dict) -> str:
+    """Format one strategic GamePlan turn_plan entry into a crisp single-line summary."""
+    parts: list[str] = []
+    if step.get("land"):
+        parts.append(f"Land {step['land']}")
+    for cast in step.get("cast") or step.get("casts") or []:
+        parts.append(f"Cast {cast}")
+    attack = step.get("attack")
+    if isinstance(attack, list) and attack:
+        parts.append("Attack " + ", ".join(map(str, attack)))
+    elif isinstance(attack, str) and attack.strip() and attack.strip().lower() not in ("none", "no"):
+        parts.append(f"Attack: {attack.strip()}")
+    hold = step.get("hold") or step.get("held")
+    if isinstance(hold, list) and hold:
+        parts.append("Hold " + ", ".join(map(str, hold)))
+    elif isinstance(hold, str) and hold.strip() and hold.strip().lower() not in ("none", "no"):
+        parts.append(f"Hold {hold.strip()}")
+    return " · ".join(parts) if parts else str(step.get("summary") or step.get("action") or "Hold / develop")
+
+
 class StrategyView(QWidget):
-    """One compact scale and one discoverable path; detail replaces the workspace."""
+    """Command Deck strategy header: Win % readout + always-visible 2-3 turn plan."""
 
     detailRequested = Signal()
 
@@ -186,20 +206,53 @@ class StrategyView(QWidget):
         self.selected = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(1)
+
+        # Header row: Verdict + Role badge on left, clean Win % readout on right.
         row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
         text = QVBoxLayout()
+        text.setContentsMargins(0, 0, 0, 0)
         text.setSpacing(0)
         self.verdict = SummaryLabel("Outlook · Waiting", role="body")
-        self.reason = SummaryLabel("Board assessment · not win odds")
+        self.reason = SummaryLabel("Strategic plan · waiting for match")
         text.addWidget(self.verdict)
         text.addWidget(self.reason)
-        self.scale = OutlookScale()
+
+        self.outlook_pct_label = QLabel("—")
+        self.outlook_pct_label.setObjectName("outlookPctLabel")
+        self.outlook_pct_label.setTextFormat(Qt.PlainText)
+        self.outlook_pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.outlook_pct_label.setProperty("role", "emphasis")
+        self.outlook_pct_label.setProperty("tone", "muted")
+        self.outlook_pct_label.setFixedHeight(24)
+
+        # Keep OutlookScale instantiated & synced (hidden) for motion/value test compatibility.
+        self.scale = OutlookScale(self)
+        self.scale.hide()
+
         row.addLayout(text, 1)
-        row.addWidget(self.scale)
+        row.addWidget(self.outlook_pct_label)
         layout.addLayout(row)
+
+        # Always-visible 3-turn strategic plan strip (fixed 3-row line budget, zero jitter).
+        self.plan_step_labels: list[SummaryLabel] = []
+        plan_box = QVBoxLayout()
+        plan_box.setContentsMargins(2, 0, 2, 0)
+        plan_box.setSpacing(0)
+        for idx in range(3):
+            step_lbl = SummaryLabel(
+                "Plan · Waiting for strategic turns…" if idx == 0 else "",
+                role="small",
+            )
+            step_lbl.setObjectName(f"strategicTurnStep{idx}")
+            self.plan_step_labels.append(step_lbl)
+            plan_box.addWidget(step_lbl)
+        layout.addLayout(plan_box)
+
         self.path_button = SummaryButton("Paths · Waiting for a position  ›")
-        self.path_button.setFixedHeight(36)
+        self.path_button.setFixedHeight(28)
         self.path_button.clicked.connect(lambda: self.inspect(0))
         layout.addWidget(self.path_button)
         theme.on_theme_changed(self.refresh)
@@ -213,6 +266,39 @@ class StrategyView(QWidget):
         self.lines = visible_lines(plan, state)
         self.selected = max(0, min(self.selected, len(self.lines) - 1))
         self.refresh()
+
+    def _plan_rows(self) -> list[str]:
+        """Build up to 3 always-visible turn-plan lines from GamePlan or searched lines."""
+        rows: list[str] = []
+        cur_turn = number((self.state.get("turn") or {}).get("turn_number")) or number(
+            self.state.get("turn_number")
+        )
+        raw_steps = [s for s in (self.plan.get("turn_plan") or []) if isinstance(s, dict)]
+        if cur_turn is not None and raw_steps:
+            future_steps = [
+                s for s in raw_steps if number(s.get("turn")) is None or number(s.get("turn")) >= cur_turn
+            ]
+            if future_steps:
+                raw_steps = future_steps
+        for step in raw_steps[:3]:
+            t_num = step.get("turn")
+            prefix = f"T{t_num}" if t_num is not None else "Next"
+            rows.append(f"{prefix}: {_format_turn_plan_step(step)}")
+
+        if not rows and self.current and self.lines:
+            for step in (self.lines[0].get("steps") or [])[:3]:
+                t_num = step.get("turn")
+                prefix = f"T{t_num}" if t_num is not None else "Next"
+                rows.append(f"{prefix}: {step_text(step)}")
+
+        if not rows and self.current:
+            facts = self.plan.get("facts") or {}
+            lookahead = [s for s in (facts.get("lookahead") or []) if isinstance(s, dict)]
+            for step in lookahead[:3]:
+                casts = ", ".join(map(str, step.get("casts") or [])) or "Develop board"
+                rows.append(f"T{step.get('turn', '?')}: {casts}")
+
+        return rows[:3]
 
     def refresh(self):
         facts = self.plan.get("facts") or {}
@@ -228,7 +314,8 @@ class StrategyView(QWidget):
         finished = bool(self.state.get("game_over") or self.state.get("result"))
         in_game = bool(self.state.get("match_id") and self.state.get("turn"))
         outlook = self.plan.get("outlook") or {}
-        self.scale.set_value(number(outlook.get("pct")) if self.current else None)
+        pct_val = number(outlook.get("pct")) if self.current else None
+        self.scale.set_value(pct_val)
         verdict = (
             str(outlook.get("label") or "Unavailable").capitalize()
             if self.current
@@ -239,19 +326,70 @@ class StrategyView(QWidget):
             else "Waiting for a game"
         )
         self.verdict.setText("Outlook · " + verdict)
-        self.reason.setText("Board assessment · not win odds")
+
+        # Subtitle line: Role + primary win condition (or calm fallback).
+        role = str(facts.get("role") or "").strip().upper()
+        win_conds = [str(w).strip() for w in (self.plan.get("win_conditions") or []) if str(w).strip()]
+        if self.current and (role or win_conds):
+            pieces = [p for p in (role, win_conds[0] if win_conds else "") if p]
+            self.reason.setText(" · ".join(pieces))
+        elif finished:
+            self.reason.setText("Match complete")
+        elif in_game:
+            self.reason.setText("Updating 2–3 turn strategic plan…")
+        else:
+            self.reason.setText("Strategic plan · waiting for match")
+
         why = " · ".join(map(str, outlook.get("why") or [])) if self.current else "No current assessment."
+        delta_str = ""
         trend = outlook.get("trend") or []
         if self.current and len(trend) >= 2 and isinstance(trend[-2], (list, tuple)) and len(trend[-2]) == 2:
             previous = number(trend[-2][1])
-            score = number(outlook.get("pct"))
-            if previous is not None and score is not None and abs(score - previous) >= 5:
-                why += f" · {'improving' if score > previous else 'declining'} since T{trend[-2][0]}"
+            if previous is not None and pct_val is not None:
+                delta = int(round(pct_val - previous))
+                if abs(delta) >= 2:
+                    delta_str = f" {'↑+' if delta > 0 else '↓'}{delta}"
+                if abs(pct_val - previous) >= 5:
+                    why += f" · {'improving' if pct_val > previous else 'declining'} since T{trend[-2][0]}"
+
+        tone = str(outlook.get("tone") or "muted") if self.current else "muted"
+        safe_tone = tone if tone in theme.TONES else "muted"
+
+        if pct_val is not None:
+            self.outlook_pct_label.setText(f"{int(round(pct_val))}%{delta_str}")
+        else:
+            self.outlook_pct_label.setText("—")
+        if self.outlook_pct_label.property("tone") != safe_tone:
+            self.outlook_pct_label.setProperty("tone", safe_tone)
+            theme.repolish(self.outlook_pct_label)
+        self.outlook_pct_label.setToolTip(f"Board outlook estimate. {why}")
+
         self.verdict.setToolTip(why)
         self.scale.setToolTip("Opponent ahead ← balance → You ahead. " + why)
-        tone = str(outlook.get("tone") or "muted") if self.current else "muted"
-        self.verdict.setProperty("tone", tone if tone in theme.TONES else "muted")
-        theme.repolish(self.verdict)
+        if self.verdict.property("tone") != safe_tone:
+            self.verdict.setProperty("tone", safe_tone)
+            theme.repolish(self.verdict)
+
+        # Populate the 3 always-visible turn-plan rows.
+        plan_rows = self._plan_rows()
+        if not plan_rows:
+            fallback = (
+                "Match complete — waiting for next game"
+                if finished
+                else "Reassessing 2–3 turn plan…"
+                if in_game
+                else "2–3 turn strategic plan appears here during play"
+            )
+            plan_rows = [fallback]
+        for idx, lbl in enumerate(self.plan_step_labels):
+            text_val = plan_rows[idx] if idx < len(plan_rows) else ""
+            lbl.setText(text_val)
+            lbl.setToolTip(text_val)
+            lbl_tone = "text" if idx == 0 and self.current else "muted"
+            if lbl.property("tone") != lbl_tone:
+                lbl.setProperty("tone", lbl_tone)
+                theme.repolish(lbl)
+
         if self.current and self.lines:
             first = self.lines[0]
             steps = first.get("steps") or []

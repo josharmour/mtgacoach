@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from typing import Any
@@ -32,6 +33,13 @@ def native_arena_identity(pid: int) -> str | None:
         fields = line.strip().split(None, 1)
         if len(fields) == 2 and fields[0].isdigit() and fields[1].endswith("/MTGA.app/Contents/MacOS/MTGA"):
             candidates.append((int(fields[0]), fields[1]))
+    # In dual-instance mode (MTGACOACH_ALLOW_MULTI_ARENA=1), each Arena connects
+    # to its own dedicated loopback port and identifies its exact live PID.
+    if os.environ.get("MTGACOACH_ALLOW_MULTI_ARENA") == "1":
+        for cand_pid, identity in candidates:
+            if cand_pid == pid:
+                return identity
+        return None
     # Multiple tracked Steam PIDs do not prove a restart. Check actual Arena
     # executables, and fail closed if ownership is ambiguous instead of guessing.
     if len(candidates) != 1 or candidates[0][0] != pid:

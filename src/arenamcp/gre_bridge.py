@@ -18,6 +18,7 @@ import errno
 import hashlib
 import json
 import logging
+import os
 import re
 import select
 import socket
@@ -347,7 +348,13 @@ class GREBridge:
             if self._server_socket is None:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                port = BRIDGE_PORT if self._port is None else self._port
+                if self._port is not None:
+                    port = self._port
+                elif BRIDGE_PORT != 44222:
+                    port = BRIDGE_PORT
+                else:
+                    env_port = os.environ.get("MTGACOACH_BRIDGE_PORT", "").strip()
+                    port = int(env_port) if env_port.isdigit() else BRIDGE_PORT
                 try:
                     s.bind(("127.0.0.1", port))
                 except OSError:

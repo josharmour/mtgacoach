@@ -132,6 +132,11 @@ class DeckBuilderDialog(QDialog):
         actions = QHBoxLayout()
         self.refresh_button = QPushButton("Read collection and find decks")
         self.refresh_button.clicked.connect(self.refresh)
+        self.browse_button = QPushButton("Browse decks now")
+        self.browse_button.setToolTip(
+            "Load metagame decks immediately without waiting for Arena's home screen"
+        )
+        self.browse_button.clicked.connect(self.browse_without_collection)
         self.mode = QComboBox()
         self.mode.addItems(
             [
@@ -172,6 +177,7 @@ class DeckBuilderDialog(QDialog):
         self.list_scope.currentIndexChanged.connect(self._render)
         for widget in (
             self.refresh_button,
+            self.browse_button,
             self.mode,
             self.format_filter,
             self.source_filter,
@@ -224,11 +230,16 @@ class DeckBuilderDialog(QDialog):
         footer = QHBoxLayout()
         self.source_button = QPushButton("View selected source ↗")
         self.source_button.clicked.connect(self._open_source)
+        self.create_arena_button = QPushButton("Create deck in Arena")
+        self.create_arena_button.setToolTip(
+            "Create this deck directly in Arena via the bridge (never spends wildcards automatically)"
+        )
+        self.create_arena_button.clicked.connect(self._create_in_arena)
         self.copy_button = QPushButton("Copy deck for Arena import")
         self.copy_button.clicked.connect(self._copy)
         close = QPushButton("Close")
         close.clicked.connect(self.close)
-        for widget in (self.source_button, self.copy_button, close):
+        for widget in (self.source_button, self.create_arena_button, self.copy_button, close):
             footer.addWidget(widget)
         layout.addLayout(footer)
         if session is not None:
@@ -239,18 +250,39 @@ class DeckBuilderDialog(QDialog):
         if self._session is None or self._worker is not None:
             return
         self.refresh_button.setEnabled(False)
+        self.browse_button.setEnabled(False)
         self.check_button.setEnabled(False)
         self.status.setText("Reading collection… Arena must be at its home screen.")
         self._session.request_collection()
+
+    def browse_without_collection(self):
+        """Load metagame decks immediately using cached or empty collection (works even mid-match)."""
+        if self._worker is not None:
+            return
+        if self._collection is None:
+            self._collection = {}
+            self._wildcards = {}
+            self.balance_label.setText(
+                "Collection not read yet — showing full wildcard costs (click 'Read collection' at Arena home to discount owned cards)."
+            )
+        self.refresh_button.setEnabled(False)
+        self.browse_button.setEnabled(False)
+        self.check_button.setEnabled(False)
+        self.status.setText("Finding source decklists…")
+        self._worker = _LoadDecks(self._collection, self._wildcards)
+        self._worker.result.ready.connect(self._loaded)
+        QThreadPool.globalInstance().start(self._worker)
 
     def _on_collection(self, payload):
         if self.refresh_button.isEnabled() or self._worker is not None:
             return
         if payload.get("ok") is not True:
             self.refresh_button.setEnabled(True)
+            self.browse_button.setEnabled(True)
             self.check_button.setEnabled(True)
             self.status.setText(
-                f"Collection unavailable: {payload.get('error', 'return to Arena home and retry')}."
+                f"Collection unavailable: {payload.get('error', 'return to Arena home and retry')}. "
+                "Click 'Browse decks now' to view lists without collection discounts."
             )
             return
         self._collection = {int(k): int(v) for k, v in (payload.get("cards") or {}).items()}
@@ -265,6 +297,7 @@ class DeckBuilderDialog(QDialog):
     def _loaded(self, candidates, error):
         self._worker = None
         self.refresh_button.setEnabled(True)
+        self.browse_button.setEnabled(True)
         self.check_button.setEnabled(True)
         if self._checking_paste:
             self._candidates.extend(candidates)
@@ -425,6 +458,11 @@ class DeckBuilderDialog(QDialog):
     def _select(self):
         deck = self._selected()
         self.copy_button.setEnabled(deck is not None)
+        self.create_arena_button.setEnabled(
+            deck is not None
+            and self._session is not None
+            and hasattr(self._session, "request_import_synced_deck")
+        )
         self.source_button.setEnabled(bool(deck and deck.get("url")))
         if deck:
             cost = self._active_cost(deck)
@@ -486,6 +524,35 @@ class DeckBuilderDialog(QDialog):
         deck = self._selected()
         if deck and deck.get("url"):
             open_url(deck["url"])
+
+    def _create_in_arena(self):
+        deck = self._selected()
+        if not deck or self._session is None or not hasattr(self._session, "request_import_synced_deck"):
+            return
+        export_text = self._active_export(deck)
+        parsed = split_export(export_text)
+
+        def _rows(lines: list[str]) -> list[dict]:
+            out = []
+            for raw in lines or ():
+                parts = raw.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    out.append({"count": int(parts[0]), "name": parts[1].strip()})
+            return out
+
+        payload = {
+            "id": "",
+            "name": str(deck.get("name") or "Imported Deck"),
+            "format": str(deck.get("format") or "standard").lower(),
+            "main": _rows(parsed.get("mainboard") or []),
+            "sideboard": _rows(parsed.get("sideboard") or []),
+            "commander": _rows(parsed.get("commander") or []),
+            "companion": _rows(parsed.get("companion") or []),
+        }
+        self._session.request_import_synced_deck(payload)
+        self.status.setText(
+            f"Sending '{payload['name']}' to Arena via bridge (Arena must be at home screen; no wildcards spent automatically)…"
+        )
 
     def _copy(self):
         deck = self._selected()

@@ -1073,13 +1073,24 @@ async def resolve_auth(
     bearer = _extract_license_key(request).strip()
     if bearer and allow_bearer:
         auth = await match_bundles.authorize_upload(request)
-        owner = match_bundles.owner_of(auth["license_key"])
+        primary_owner = match_bundles.owner_of(auth["license_key"])
+        arena_account_id = str(request.headers.get("X-Arena-Account-Id") or "").strip()[:64]
         with _get_db().get_db() as conn:
-            ensure_profile(conn, owner, auth_source=auth["source"])
-            linked = get_linked_owners(conn, owner)
+            ensure_profile(conn, primary_owner, auth_source=auth["source"])
+            owner = (
+                resolve_sync_target_owner(
+                    conn,
+                    primary_owner,
+                    arena_account_id,
+                    auth_source=auth["source"],
+                )
+                if arena_account_id
+                else primary_owner
+            )
+            linked = get_linked_owners(conn, primary_owner)
         return {
             "owner": owner,
-            "primary_owner": owner,
+            "primary_owner": primary_owner,
             "linked_owners": linked,
             "auth_source": auth["source"],
             "via": "bearer",
@@ -2830,8 +2841,10 @@ async def api_sync_push(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "Payload must be a JSON object")
 
-    root_owner = auth["owner"]
-    arena_account_id = str(body.get("arena_account_id") or "").strip()[:64]
+    root_owner = auth.get("primary_owner") or auth["owner"]
+    arena_account_id = str(
+        body.get("arena_account_id") or request.headers.get("X-Arena-Account-Id") or ""
+    ).strip()[:64]
     now = time.time()
     counts = {"matches": 0, "decks": 0, "catalog": 0, "collection": 0}
 

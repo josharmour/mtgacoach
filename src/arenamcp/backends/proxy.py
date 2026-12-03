@@ -2046,7 +2046,13 @@ class ProxyBackend:
                 call=call,
             )
             logger.error(f"API error: {last_err}")
-            if _counts_for_circuit(last_err):
+            # Optional announcer commentary runs with a tight ~3.8s time budget;
+            # hitting that budget is normal latency shedding, not a global model
+            # outage (must not flash "Model slow, retrying..." or cancel GamePlan).
+            commentary_budget_miss = is_commentary and (
+                _budget_cut_stream(last_err) or _slow_but_alive(last_err)
+            )
+            if _counts_for_circuit(last_err) and not commentary_budget_miss:
                 breaker.record_failure(
                     str(last_err),
                     token=token,
@@ -2057,7 +2063,7 @@ class ProxyBackend:
                     # A hung or saturated server: free the slots background
                     # work holds (09:34 a game plan held one for 57 s).
                     _BACKGROUND_LANE.cancel_all("degraded", keep=call.handle)
-            if not _slow_but_alive(last_err) or _budget_cut_stream(last_err):
+            if (not _slow_but_alive(last_err) or _budget_cut_stream(last_err)) and not commentary_budget_miss:
                 BackendHealth.instance().record_failure(error=str(last_err), status_code=last_err.status_code)
             if raise_on_error:
                 raise last_err

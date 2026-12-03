@@ -1172,6 +1172,9 @@ class _PostMatchMixin(LossStreakMixin):
             tier="light",
         )
         if payload:
+            acct_hash = cloud_sync.hash_arena_account_id(getattr(rec, "local_account_id", ""))
+            if acct_hash:
+                payload["arena_account_id"] = acct_hash
             cloud_sync.upload_replay_async(payload)
 
     def _emit_between_match_brief(self, history, record):

@@ -5116,14 +5116,43 @@ class ActionPlanner(_ActionLegalityMixin):
                 self._last_decision_reasoning = reason
                 self._last_decision_trace = {"policy": "legend_rule", "validated_ids": [chosen]}
                 return [chosen]
-        if (
+        bridge_prompt_text = str(
+            getattr(decision, "prompt_text", "")
+            or ((accept.meta or {}).get("promptText") if accept is not None else "")
+            or ""
+        ).lower()
+        log_context_authoritative = (
+            context.get("type") == "optional_action"
+            and (
+                not all(value > 0 for value in decision.request_id)
+                or (raw.get("gameStateId"), raw.get("msgId")) == decision.request_id
+            )
+        )
+        prompt_card_ids = set((accept.meta or {}).get("promptCardIds") or ()) if accept is not None else set()
+        local_seat = game_state.get("local_seat_id")
+        prompt_card_owned_in_gy_or_exile = bool(
+            prompt_card_ids
+            and any(
+                isinstance(c, dict)
+                and c.get("instance_id") in prompt_card_ids
+                and not c.get("is_token")
+                and (local_seat is None or c.get("owner_seat_id") in (None, local_seat))
+                for zone_key in ("graveyard", "exile")
+                for c in (game_state.get(zone_key) or ())
+            )
+        )
+        bridge_commander_return = (
+            decision.request_type == "OptionalAction"
+            and accept is not None
+            and not log_context_authoritative
+            and all(value > 0 for value in decision.request_id)
+            and "move your commander to the command zone" in bridge_prompt_text
+            and (not prompt_card_ids or prompt_card_owned_in_gy_or_exile)
+        )
+        log_commander_return = (
             decision.request_type == "OptionalAction"
             and context.get("type") == "optional_action"
             and context.get("commander_return") is True
-            and (
-                self._committed_commander_return(game_state, context)
-                or not self._has_deck_rule("commander_zone")
-            )
             and accept is not None
             and all(value > 0 for value in decision.request_id)
             and (raw.get("gameStateId"), raw.get("msgId")) == decision.request_id
@@ -5131,12 +5160,22 @@ class ActionPlanner(_ActionLegalityMixin):
                 not accept.meta.get("recipients")
                 or set(accept.meta["recipients"]) == set(context.get("recipient_ids") or [])
             )
+        )
+        if (log_commander_return or bridge_commander_return) and (
+            self._committed_commander_return(game_state, context)
+            or not self._has_deck_rule("commander_zone")
         ):
-            # The log parser verifies prompt 144, ZoneTransfer, and ownership.
-            # Apply the legacy commander policy in the typed path too, bound
-            # to this exact request so a later optional ETB cannot inherit it.
-            # A model decline here previously let Portal steal the commander.
-            names = ", ".join(context.get("recipient_names") or []) or "your commander"
+            # The log parser verifies prompt 144, ZoneTransfer, and ownership,
+            # and the bridge prompt_text ("Move your commander to the command
+            # zone?") directly covers cases where the bridge delivers the prompt
+            # before the log parser updates decision_context (2026-12-02 match
+            # e29d2396: Crucias was left permanently exiled on a routine decline).
+            prompt_cards = (accept.meta or {}).get("promptCards") or []
+            names = (
+                ", ".join(context.get("recipient_names") or prompt_cards)
+                or str(getattr(decision, "source_label", "") or "")
+                or "your commander"
+            )
             self._last_decision_option_ids = ["optional:accept"]
             self._last_decision_reasoning = (
                 f"Return {names} to the command zone to preserve access to your commander."
@@ -5464,6 +5503,9 @@ class ActionPlanner(_ActionLegalityMixin):
                 chosen = self._apply_role_guard(decision, game_state, chosen)
             if decision.request_type == "ActionsAvailable" and len(chosen) == 1:
                 chosen = self._apply_landfall_order(decision, game_state, chosen)
+                chosen = self._apply_colored_land_over_colorless(decision, game_state, chosen)
+                chosen = self._apply_fetch_for_missing_color(decision, game_state, chosen)
+                chosen = self._apply_fetch_for_landfall_combat(decision, game_state, chosen)
                 chosen = self._apply_land_before_cast_order(decision, game_state, chosen)
                 chosen = self._sequence_sweep(decision, game_state, chosen)
             if chosen and decision.min_weight is not None:
@@ -8287,6 +8329,94 @@ class ActionPlanner(_ActionLegalityMixin):
         trace = getattr(self, "_last_decision_trace", None)
         if isinstance(trace, dict):
             trace["landfall_order"] = {
+                "replaced": chosen[0],
+                "with": verdict.option_id,
+                "reason": verdict.reason,
+            }
+        return [verdict.option_id]
+
+    def _apply_colored_land_over_colorless(
+        self, decision: Any, game_state: dict[str, Any], chosen: list[str]
+    ) -> list[str]:
+        """Play a colored land or basic fetchland before a colorless utility land early when missing colors."""
+        try:
+            from arenamcp.landfall_order import colored_land_over_colorless
+
+            verdict = colored_land_over_colorless(decision, game_state, chosen[0])
+        except Exception as error:
+            logger.debug("colored land guard skipped: %s", error)
+            return chosen
+        if verdict is None:
+            return chosen
+        logger.warning(
+            "Colored land order: %s [model chose %s: %s]",
+            verdict.reason,
+            verdict.picked_land,
+            (getattr(self, "_last_decision_reasoning", "") or "")[:160],
+        )
+        self._last_decision_reasoning = verdict.reason
+        self._last_decision_option_ids = [verdict.option_id]
+        trace = getattr(self, "_last_decision_trace", None)
+        if isinstance(trace, dict):
+            trace["colored_land_guard"] = {
+                "replaced": chosen[0],
+                "with": verdict.option_id,
+                "reason": verdict.reason,
+            }
+        return [verdict.option_id]
+
+    def _apply_fetch_for_missing_color(
+        self, decision: Any, game_state: dict[str, Any], chosen: list[str]
+    ) -> list[str]:
+        """Crack a free basic-land fetchland instead of passing with 0 sources of a needed color."""
+        try:
+            from arenamcp.landfall_order import fetch_for_missing_color
+
+            verdict = fetch_for_missing_color(decision, game_state, chosen[0])
+        except Exception as error:
+            logger.debug("fetchland guard skipped: %s", error)
+            return chosen
+        if verdict is None:
+            return chosen
+        logger.warning(
+            "Fetchland guard: %s [model chose pass: %s]",
+            verdict.reason,
+            (getattr(self, "_last_decision_reasoning", "") or "")[:160],
+        )
+        self._last_decision_reasoning = verdict.reason
+        self._last_decision_option_ids = [verdict.option_id]
+        trace = getattr(self, "_last_decision_trace", None)
+        if isinstance(trace, dict):
+            trace["fetchland_guard"] = {
+                "replaced": chosen[0],
+                "with": verdict.option_id,
+                "reason": verdict.reason,
+            }
+        return [verdict.option_id]
+
+    def _apply_fetch_for_landfall_combat(
+        self, decision: Any, game_state: dict[str, Any], chosen: list[str]
+    ) -> list[str]:
+        """Crack a free basic-land fetchland before combat damage to pump/double a Landfall attacker."""
+        try:
+            from arenamcp.landfall_order import fetch_for_landfall_combat
+
+            verdict = fetch_for_landfall_combat(decision, game_state, chosen[0])
+        except Exception as error:
+            logger.debug("landfall fetch guard skipped: %s", error)
+            return chosen
+        if verdict is None:
+            return chosen
+        logger.warning(
+            "Landfall fetch guard: %s [model chose pass: %s]",
+            verdict.reason,
+            (getattr(self, "_last_decision_reasoning", "") or "")[:160],
+        )
+        self._last_decision_reasoning = verdict.reason
+        self._last_decision_option_ids = [verdict.option_id]
+        trace = getattr(self, "_last_decision_trace", None)
+        if isinstance(trace, dict):
+            trace["landfall_fetch_guard"] = {
                 "replaced": chosen[0],
                 "with": verdict.option_id,
                 "reason": verdict.reason,
@@ -11426,9 +11556,10 @@ class ActionPlanner(_ActionLegalityMixin):
         lines.extend(commander_sacrifice_context(game_state, decision))
         lines.extend(timing_notes(decision, game_state))
         from arenamcp.land_intent import land_payment_notes
-        from arenamcp.landfall_order import bluff_land_notes, superfluous_bluff_land
+        from arenamcp.landfall_order import bluff_land_notes, landfall_fetch_notes, superfluous_bluff_land
 
         lines.extend(land_payment_notes(decision, game_state))
+        lines.extend(landfall_fetch_notes(decision, game_state))
         if any(self._should_hold_bluff_land(o, game_state) for o in decision.options):
             lines.extend(bluff_land_notes(decision, game_state))
         suppress_pass_bluff_tag = any(
@@ -11981,8 +12112,10 @@ class ActionPlanner(_ActionLegalityMixin):
             pivotal_enabled(self.pivotal_thinking) and not separate_active and not selective_requested
         )
         e4_reasons = ()
+        non_trivial_cap: int | None = None
         if e4_enabled:
             from arenamcp.board_assessment import assess
+            from arenamcp.landfall_order import landfall_fetch_notes
 
             ev_reasons = pivotal_evidence(
                 decision,
@@ -11992,7 +12125,33 @@ class ActionPlanner(_ActionLegalityMixin):
                 target_hints=target_hints,
                 unmodelled=unmodelled,
             )
-            e4_reasons = tuple(dict.fromkeys((*([critical] if critical else ()), *ev_reasons)))
+            lf_fetch = landfall_fetch_notes(decision, tag_state)
+            extra_reasons: list[str] = []
+            if lf_fetch:
+                extra_reasons.append("landfall fetchland trigger available")
+            e4_reasons = tuple(dict.fromkeys((*([critical] if critical else ()), *ev_reasons, *extra_reasons)))
+            # Keep bounded thinking ON (96 tokens, ~1.2s on Dual TP=2 + MTP) for
+            # every non-trivial own-turn choice (2+ distinct non-pass playable options,
+            # or non-trivial targeting/modal/search/optional prompts) so Gemma-4-31B
+            # never plays real main-phase sequencing blind at rtok=0. Trivial pass-only
+            # or single-option windows remain thinking=OFF.
+            if not e4_reasons and not _is_opponent_turn(game_state, local_seat):
+                non_pass_playable = [
+                    o
+                    for o in decision.options
+                    if (o.meta or {}).get("actionType") != "ActionType_Pass"
+                    and o.payable is not False
+                ]
+                is_non_trivial_choice = (
+                    (decision.request_type == "ActionsAvailable" and len(non_pass_playable) >= 2)
+                    or (
+                        decision.request_type in {"SelectTargets", "OptionalAction", "Search", "SelectN"}
+                        and len(decision.options) >= 2
+                    )
+                )
+                if is_non_trivial_choice:
+                    e4_reasons = ("non-trivial own-turn choice",)
+                    non_trivial_cap = 96
             critical = "; ".join(e4_reasons)
         selective_reason = selection_reason(decision, game_state, critical) if selective_requested else ""
         if separate_active:
@@ -12008,14 +12167,37 @@ class ActionPlanner(_ActionLegalityMixin):
             own_stack = own_stack_only(decision, game_state)
             if own_stack:
                 selective_reason = ""
+        opponent_turn_bounded_cap: int | None = None
         if critical and opponent_turn:
-            logger.info(
-                "typed-decision: %s, opponent-turn short budget — %s",
-                critical,
-                "routine effort" if e4_enabled else "low effort",
+            # Keep bounded thinking ON (<=128 tokens, ~1.5s on TP=2) for live lethal
+            # or dead-soon spots when we actually have a non-pass option (2026-12-02
+            # match 905effb6: stripping thinking on lethal opponent-turn windows led to
+            # repeated Authority of the Consuls hallucinations).
+            urgent_opp = (
+                e4_enabled
+                and any("lethal" in r.lower() or "dead-soon" in r.lower() for r in e4_reasons)
+                and any(
+                    (o.meta or {}).get("actionType") != "ActionType_Pass" and o.payable is not False
+                    for o in decision.options
+                )
             )
-            critical = ""
-            e4_reasons = ()
+            if urgent_opp:
+                from arenamcp.selective_thinking import pivotal_thinking_token_budget
+
+                opponent_turn_bounded_cap = min(pivotal_thinking_token_budget() or 128, 128)
+                logger.info(
+                    "typed-decision: bounded opponent-turn thinking (%s; cap=%dt)",
+                    critical,
+                    opponent_turn_bounded_cap,
+                )
+            else:
+                logger.info(
+                    "typed-decision: %s, opponent-turn short budget — %s",
+                    critical,
+                    "routine effort" if e4_enabled else "low effort",
+                )
+                critical = ""
+                e4_reasons = ()
         elif critical and own_stack:
             # Nothing of theirs to answer: passing resolves it (2026-10-19 09:03:36).
             logger.info(
@@ -12026,6 +12208,7 @@ class ActionPlanner(_ActionLegalityMixin):
             )
             critical = ""
             e4_reasons = ()
+            non_trivial_cap = None
         elif critical:
             logger.info("typed-decision: high reasoning effort (%s)", critical)
         elif passed_over and not opponent_turn:
@@ -12311,12 +12494,14 @@ class ActionPlanner(_ActionLegalityMixin):
         if remaining_budget <= 0:
             raise concurrent.futures.TimeoutError("Arena clock reserved for safe default")
         normal_budget = min(normal_budget, remaining_budget)
+        e4_token_budget = opponent_turn_bounded_cap if opponent_turn_bounded_cap is not None else non_trivial_cap
         e4_budget = (
             PivotalCallBudget(
                 deadline=decision_deadline,
                 normal_seconds=normal_budget,
                 pivotal_seconds=max(normal_budget, remaining_budget),
                 reasons=e4_reasons,
+                thinking_token_budget=e4_token_budget,
             )
             if e4_enabled
             else None

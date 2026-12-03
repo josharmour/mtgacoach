@@ -334,11 +334,13 @@ def main() -> int:
     from .runtime import get_app_root
 
     root = Path(get_app_root())
-    for candidate in (
+    env_icon = os.environ.get("MTGACOACH_APP_ICON", "").strip()
+    candidates = ([Path(env_icon)] if env_icon else []) + [
         root / "mtga_coach.ico",
         root / "assets" / "icon.png",
         root / "icon.ico",
-    ):
+    ]
+    for candidate in candidates:
         if candidate.exists():
             app.setWindowIcon(QIcon(str(candidate)))
             break

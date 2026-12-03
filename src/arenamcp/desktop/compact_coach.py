@@ -422,6 +422,39 @@ class CompactCoachPanel(QWidget):
         self._activity_history: list[tuple[str, str, str]] = []
         # Chronological (oldest first): (HH:MM:SS, speaker, text).
         self._subtitle_history: list[tuple[str, str, str]] = []
+        # Unified Command Deck stream entries (oldest first; rendered newest-first).
+        self._stream_entries: list[dict[str, Any]] = []
+        self._stream_filter: str = "all"
+        self._last_streamed_plan_sig: str = ""
+        # Dual-brain live inference telemetry (GPU 1 Strategic + GPU 0 Tactical).
+        self._strategy_telemetry: dict[str, Any] = {
+            "state": "idle",
+            "in_flight_since": 0.0,
+            "landed": 0,
+            "failed": 0,
+            "last_ms": None,
+            "last_rtok": None,
+            "last_otok": None,
+            "last_cached": None,
+            "last_finish": "",
+            "last_turn": None,
+            "last_reason": "",
+            "last_error": "",
+        }
+        self._tactical_telemetry: dict[str, Any] = {
+            "state": "idle",
+            "calls": 0,
+            "errors": 0,
+            "last_ms": None,
+            "last_rtok": None,
+            "last_call_class": "",
+            "last_finish": "",
+            "last_at": 0.0,
+            "last_error": "",
+        }
+        self._strategy_thinking_timer = QTimer(self)
+        self._strategy_thinking_timer.setInterval(1000)
+        self._strategy_thinking_timer.timeout.connect(self._render_inference_health)
         self._subtitles_follow_latest = True
         self._subtitles_updating = False
         self._last_state: dict[str, Any] = {}
@@ -546,7 +579,7 @@ class CompactCoachPanel(QWidget):
         now_head.addWidget(self.now_time)
         now_layout.addLayout(now_head)
 
-        self.now_text = SummaryLabel(_NOW_EMPTY, lines=2, role="emphasis")
+        self.now_text = SummaryLabel(_NOW_EMPTY, lines=1, role="emphasis")
         self.now_text.setObjectName("nowText")
         self.now_text.setProperty("role", "emphasis")
         self.now_text.setProperty("empty", False)
@@ -814,23 +847,66 @@ class CompactCoachPanel(QWidget):
         self._install_companion_layout()
 
     def _install_companion_layout(self) -> None:
-        """Keep a bounded shell; details replace a workspace instead of growing it."""
+        """Unified single-view Command Deck shell: fixed top half, scrollable Match Stream below."""
         shell = self.layout()
         shell.removeWidget(self.content_body)
         self.content_body.hide()  # Legacy labels are data sources, never a second UI.
         old_controls = self.primary_controls
         shell.removeWidget(old_controls)
         old_controls.hide()
-        # Bounded chrome: the shell must fit inside the window height the user
-        # chose (e.g. 650px) after menu/status chrome, so spacing stays tight
-        # and content rows keep their own line budgets.
-        shell.setContentsMargins(8, 3, 8, 3)
-        shell.setSpacing(2)
+        # Bounded chrome: fixed-height top deck prevents jitter while the
+        # unified Match Stream absorbs all vertical growth.
+        shell.setContentsMargins(8, 1, 8, 1)
+        shell.setSpacing(1)
         shell.addWidget(self.rank_strip)
         self.rank_strip.show()
-        shell.addWidget(self.turn_strip)
-        self.turn_strip.setFixedHeight(28)
+
+        # Header bar: live turn strip + single ⚙ Settings gear button.
+        self.header_row = QWidget()
+        header_layout = QHBoxLayout(self.header_row)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(4)
+        self.turn_strip.setFixedHeight(26)
         self.turn_strip.setWordWrap(False)
+        header_layout.addWidget(self.turn_strip, 1)
+
+        self.settings_gear_btn = QPushButton("⚙")
+        self.settings_gear_btn.setObjectName("settingsGearButton")
+        self.settings_gear_btn.setAccessibleName("Settings and tools")
+        self.settings_gear_btn.setToolTip("Settings, quick toggles, views & bug reports")
+        self.settings_gear_btn.setProperty("compactRecovery", True)
+        self.settings_gear_btn.setFixedSize(26, 26)
+        self.settings_gear_btn.setStyleSheet(
+            "QPushButton { padding: 0px 2px; } QPushButton::menu-indicator { image: none; width: 0px; }"
+        )
+        header_layout.addWidget(self.settings_gear_btn)
+        self.header_row.setFixedHeight(28)
+        shell.addWidget(self.header_row)
+
+        # Dual-Brain Inference Health strip (GPU 1 Strategic + GPU 0 Tactical).
+        self.inference_strip = QWidget()
+        self.inference_strip.setObjectName("inferenceHealthStrip")
+        inf_layout = QHBoxLayout(self.inference_strip)
+        inf_layout.setContentsMargins(0, 0, 0, 0)
+        inf_layout.setSpacing(4)
+        self.strategy_health_pill = SummaryLabel("● Strategy · Ready", role="small")
+        self.strategy_health_pill.setObjectName("strategyHealthPill")
+        self.strategy_health_pill.setProperty("chip", True)
+        self.strategy_health_pill.setProperty("tone", "muted")
+        self.strategy_health_pill.setToolTip(
+            "Strategic planner (thinking ON): forms and refreshes your 2–3 turn game plan."
+        )
+        self.tactical_health_pill = SummaryLabel("● Tactical · Ready", role="small")
+        self.tactical_health_pill.setObjectName("tacticalHealthPill")
+        self.tactical_health_pill.setProperty("chip", True)
+        self.tactical_health_pill.setProperty("tone", "muted")
+        self.tactical_health_pill.setToolTip(
+            "Tactical engine: fast routine plays + bounded thinking on pivotal turns."
+        )
+        inf_layout.addWidget(self.strategy_health_pill, 1)
+        inf_layout.addWidget(self.tactical_health_pill, 1)
+        self.inference_strip.setFixedHeight(22)
+        shell.addWidget(self.inference_strip)
 
         self.notice_row = QWidget()
         row = QHBoxLayout(self.notice_row)
@@ -842,7 +918,7 @@ class CompactCoachPanel(QWidget):
         row.addWidget(self.notice_button, 1)
         row.addWidget(self.concede_cancel_btn)
         self.concede_cancel_btn.hide()
-        self.notice_row.setFixedHeight(30)
+        self.notice_row.setFixedHeight(24)
         shell.addWidget(self.notice_row)
 
         # Essential information uses stable line budgets, even while stale or idle.
@@ -850,7 +926,10 @@ class CompactCoachPanel(QWidget):
         self.watch_label.setParent(self.content_body)
         self.now_reason.hide()
         self.watch_label.hide()
-        self.now_card.layout().addWidget(self.position_summary)
+        now_lay = self.now_card.layout()
+        now_lay.setContentsMargins(8, 2, 8, 2)
+        now_lay.setSpacing(0)
+        now_lay.addWidget(self.position_summary)
         self.now_time.hide()
         shell.addWidget(self.now_card)
         self.now_card.show()
@@ -859,41 +938,84 @@ class CompactCoachPanel(QWidget):
 
         self.workspace = QStackedWidget()
         self.workspace.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.workspace.setMinimumSize(0, 65)
+        self.workspace.setMinimumSize(0, 32)
         self.overview = QWidget()
         overview_layout = QVBoxLayout(self.overview)
-        overview_layout.setContentsMargins(0, 0, 0, 0)
-        overview_layout.setSpacing(6)
+        overview_layout.setContentsMargins(0, 2, 0, 0)
+        overview_layout.setSpacing(4)
+
+        # Keep legacy summary labels updated as hidden data mirrors for compatibility.
         self.overview_board = SummaryLabel(lines=3)
         self.overview_reason = SummaryLabel(lines=2)
         self.overview_event = SummaryLabel(lines=2)
         for label in (self.overview_board, self.overview_reason, self.overview_event):
-            overview_layout.addWidget(label)
-        overview_layout.addStretch()
-        discover = QHBoxLayout()
-        discover.setSpacing(4)
+            label.setParent(self.content_body)
+            label.hide()
+
+        # Inline filter chips for the unified Match Stream (All · Plays · Subtitles · Plans · Board · Leaders).
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        filter_row.setSpacing(3)
+        self.stream_filter_buttons: dict[str, QPushButton] = {}
         self.detail_buttons = {}
         for key, title, tip in (
-            ("subtitles", "Subtitles", "Live scrollable captions of what Coach and the announcers say aloud"),
-            ("board", "Board", "Current cards in your hand and on both sides of the battlefield"),
-            ("activity", "Activity", "Newest-first paged log of Coach status, advice, and errors"),
-            ("settings", "Settings", "Quick sidebar display preferences (use Speech & voices for audio)"),
+            ("all", "All", "Unified chronological stream of plays, advice, subtitles, and strategic plans"),
+            ("play", "Plays", "Coach plays, advice, and autopilot decisions"),
+            ("subtitle", "Subtitles", "Live spoken captions from Coach and commentators"),
+            ("plan", "Plans", "Strategic game-plan updates with latency and reasoning budgets"),
+            ("board", "Board", "Current hand, life totals, and battlefield snapshot"),
         ):
-            button = QPushButton(title.replace("&", "&&"))
-            button.setToolTip(tip)
-            button.setMinimumWidth(0)
-            button.setProperty("compactRecovery", True)
-            button.clicked.connect(lambda checked=False, name=key: self._show_detail(name))
-            self.detail_buttons[key] = button
-            discover.addWidget(button, 1)
+            btn = QPushButton(title)
+            btn.setObjectName(f"streamFilter_{key}")
+            btn.setCheckable(True)
+            btn.setChecked(key == "all")
+            btn.setToolTip(tip)
+            btn.setMinimumWidth(0)
+            btn.setProperty("compactRecovery", True)
+            btn.clicked.connect(lambda checked=False, f=key: self._set_stream_filter(f))
+            self.stream_filter_buttons[key] = btn
+            filter_row.addWidget(btn, 1)
         leaders_btn = QPushButton("Leaders")
         leaders_btn.setToolTip("Open community Leaderboard, Winning Decks, and mtgacoach.com Profile")
         leaders_btn.setMinimumWidth(0)
         leaders_btn.setProperty("compactRecovery", True)
         leaders_btn.clicked.connect(self.leaderboard_requested.emit)
         self.detail_buttons["leaders"] = leaders_btn
-        discover.addWidget(leaders_btn, 1)
-        overview_layout.addLayout(discover)
+        self.detail_buttons["subtitles"] = self.stream_filter_buttons["subtitle"]
+        self.detail_buttons["board"] = self.stream_filter_buttons["board"]
+        self.detail_buttons["activity"] = self.stream_filter_buttons["all"]
+        self.detail_buttons["settings"] = self.settings_gear_btn
+        filter_row.addWidget(leaders_btn, 1)
+        overview_layout.addLayout(filter_row)
+
+        # Unified Match Stream body (switches cleanly between chronological stream and inline Board view).
+        self.stream_stack = QStackedWidget()
+        self.stream_stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.stream_stack.setMinimumSize(1, 1)
+
+        self.stream_view = QTextBrowser()
+        self.stream_view.setObjectName("matchStreamView")
+        self.stream_view.setProperty("bare", True)
+        self.stream_view.setReadOnly(True)
+        self.stream_view.setOpenLinks(False)
+        self.stream_view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.stream_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.stream_view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.stream_view.setMinimumSize(1, 1)
+        self.stream_stack.addWidget(self.stream_view)
+
+        self.board_inline_view = QTextBrowser()
+        self.board_inline_view.setObjectName("boardInlineView")
+        self.board_inline_view.setProperty("bare", True)
+        self.board_inline_view.setReadOnly(True)
+        self.board_inline_view.setOpenLinks(False)
+        self.board_inline_view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.board_inline_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.board_inline_view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.board_inline_view.setMinimumSize(1, 1)
+        self.stream_stack.addWidget(self.board_inline_view)
+
+        overview_layout.addWidget(self.stream_stack, 1)
         self.workspace.addWidget(self.overview)
         self.detail_pager = DetailPager()
         self.detail_pager.closed.connect(self._close_detail)
@@ -936,6 +1058,7 @@ class CompactCoachPanel(QWidget):
         self.settings_page = QWidget()
         settings_layout = QVBoxLayout(self.settings_page)
         settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setSpacing(2)
         self.settings_back = QPushButton("Back")
         self.settings_back.clicked.connect(self._close_detail)
         settings_layout.addWidget(self.settings_back)
@@ -950,7 +1073,7 @@ class CompactCoachPanel(QWidget):
         self.primary_controls = QWidget()
         footer = QVBoxLayout(self.primary_controls)
         footer.setContentsMargins(0, 0, 0, 0)
-        footer.setSpacing(3)
+        footer.setSpacing(2)
         for buttons in (
             (self.ap_btn, self.more_btn),
             (self.stop_speech_btn, self.after_match_btn, self.autopilot_bug_btn),
@@ -983,7 +1106,7 @@ class CompactCoachPanel(QWidget):
         self.volume_control = QWidget()
         self.volume_control.setObjectName("voiceVolumeRow")
         vol_layout = QHBoxLayout(self.volume_control)
-        vol_layout.setContentsMargins(0, 1, 0, 1)
+        vol_layout.setContentsMargins(0, 0, 0, 0)
         vol_layout.setSpacing(6)
         vol_title = QLabel("Vol")
         vol_title.setProperty("role", "muted")
@@ -1023,6 +1146,8 @@ class CompactCoachPanel(QWidget):
         shell.addWidget(self.primary_controls)
         self._refresh_companion()
         self._render_subtitles()
+        self._render_stream()
+        self._render_inference_health()
         self._fit_overview()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -1032,16 +1157,253 @@ class CompactCoachPanel(QWidget):
             QTimer.singleShot(0, self._fit_overview)
 
     def _fit_overview(self) -> None:
-        # Resize-only disclosure. Never use changing text/data to choose geometry.
-        if not hasattr(self, "workspace"):
+        # Command Deck uses a single unified scrollable stream; keep overview
+        # chrome fixed regardless of window height or live content updates.
+        return
+
+    def _set_stream_filter(self, kind: str) -> None:
+        """Switch inline filter on the unified Match Stream (All / Plays / Subtitles / Plans / Board)."""
+        self._stream_filter = kind
+        if hasattr(self, "stream_filter_buttons"):
+            for key, btn in self.stream_filter_buttons.items():
+                btn.setChecked(key == kind)
+        if hasattr(self, "workspace") and self.workspace.currentWidget() is not self.overview:
+            self._detail_kind = ""
+            self.workspace.setCurrentWidget(self.overview)
+        if hasattr(self, "stream_stack"):
+            if kind == "board":
+                self.stream_stack.setCurrentWidget(self.board_inline_view)
+                self._render_inline_board()
+            else:
+                self.stream_stack.setCurrentWidget(self.stream_view)
+                self._render_stream()
+
+    def _render_inline_board(self) -> None:
+        if not hasattr(self, "board_inline_view"):
             return
-        remaining = self.workspace.height() - 45
-        for label in (self.overview_board, self.overview_reason, self.overview_event):
-            needed = label.height() + 6
-            show = remaining >= needed
-            label.setVisible(show)
-            if show:
-                remaining -= needed
+        self.board_inline_view.document().setDefaultStyleSheet(theme.rich_text_css())
+        content = self.game_state_view.text()
+        if not content:
+            content = block(span("Waiting for match board state…", "muted"), size="caption")
+        self.board_inline_view.setHtml(content)
+
+    def _append_stream_entry(
+        self,
+        *,
+        kind: str,
+        badge: str,
+        text: str,
+        meta: str = "",
+        tone: str = "text",
+        badge_tone: str = "accent",
+    ) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        if self._stream_entries:
+            last = self._stream_entries[-1]
+            if last["kind"] == kind and _same_feed_line(last["text"], clean):
+                if meta and not last["meta"]:
+                    last["meta"] = meta
+                    self._render_stream()
+                return
+        self._stream_entries.append(
+            {
+                "stamp": stamp,
+                "kind": kind,
+                "badge": badge,
+                "text": clean,
+                "meta": meta,
+                "tone": tone,
+                "badge_tone": badge_tone,
+            }
+        )
+        if len(self._stream_entries) > MAX_FEED_LINES:
+            del self._stream_entries[: len(self._stream_entries) - MAX_FEED_LINES]
+        self._render_stream()
+
+    def _stream_entry_html(self, entry: dict[str, Any]) -> str:
+        header = (
+            span(entry["stamp"], "muted", size="caption")
+            + "&nbsp;&nbsp;"
+            + span(entry["badge"], entry["badge_tone"], size="caption", weight=700)
+        )
+        if entry.get("meta"):
+            header += "&nbsp;&nbsp;" + span(entry["meta"], "muted", size="caption")
+        body_text = entry["text"]
+        if entry["kind"] == "subtitle":
+            body_html = f"<i>{span(body_text, entry['tone'], size='body', weight=400)}</i>"
+        else:
+            body_html = span(
+                body_text,
+                entry["tone"],
+                size="body" if entry["kind"] in ("play", "plan") else "caption",
+                weight=600 if entry["kind"] == "play" else 400,
+            )
+        return block(header + "<br>" + body_html, gap=6)
+
+    def _render_stream(self) -> None:
+        if not hasattr(self, "stream_view"):
+            return
+        self.stream_view.document().setDefaultStyleSheet(theme.rich_text_css())
+        filt = getattr(self, "_stream_filter", "all")
+        items = [
+            e
+            for e in reversed(self._stream_entries)
+            if filt == "all"
+            or (filt == "play" and e["kind"] in ("play", "error"))
+            or (filt == "subtitle" and e["kind"] == "subtitle")
+            or (filt == "plan" and e["kind"] == "plan")
+        ]
+        if items:
+            body = "".join(self._stream_entry_html(entry) for entry in items)
+        else:
+            empty_msg = {
+                "play": "Plays, advice, and autopilot decisions will appear here.",
+                "subtitle": "Spoken Coach and commentary subtitles will appear here.",
+                "plan": "Strategic 2–3 turn GamePlan updates will appear here.",
+            }.get(filt, "Plays, spoken subtitles, and strategic plan updates appear here chronologically.")
+            body = block(span(empty_msg, "muted"), size="caption")
+        self.stream_view.setHtml(body)
+
+    def _on_inference_metrics(self, metrics: dict[str, Any]) -> None:
+        """Update live Dual-Brain Strategic & Tactical health pills from proxy/game_plan metrics."""
+        if not isinstance(metrics, dict):
+            return
+        call_class = str(metrics.get("call_class") or "")
+        status = str(metrics.get("status") or "ok").lower()
+        total_ms = number(metrics.get("total_ms"))
+        rtok = number(metrics.get("reasoning_tokens"))
+        otok = number(metrics.get("output_tokens"))
+        cached = number(metrics.get("cached_input_tokens"))
+        finish = str(metrics.get("finish_reason") or "").lower()
+        error = str(metrics.get("error") or "")
+
+        if call_class in ("background.game_plan", "background.deck_playbook", "background.deck_study"):
+            st = self._strategy_telemetry
+            if status == "in_flight":
+                st["state"] = "thinking"
+                st["in_flight_since"] = time.monotonic()
+                st["last_reason"] = str(metrics.get("reason") or "")
+                if not self._strategy_thinking_timer.isActive():
+                    self._strategy_thinking_timer.start()
+            elif status == "cancelled":
+                # Intentional preemption (board changed / match ended) — not a server error.
+                self._strategy_thinking_timer.stop()
+                st["in_flight_since"] = 0.0
+                if st["state"] == "thinking":
+                    st["state"] = "ok" if st["landed"] > 0 else "idle"
+            else:
+                self._strategy_thinking_timer.stop()
+                st["in_flight_since"] = 0.0
+                st["last_ms"] = total_ms
+                st["last_rtok"] = int(rtok) if rtok is not None else None
+                st["last_otok"] = int(otok) if otok is not None else None
+                st["last_cached"] = int(cached) if cached is not None else None
+                st["last_finish"] = finish
+                st["last_error"] = error
+                cur_turn = number((self._last_state.get("turn") or {}).get("turn_number")) or number(
+                    self._last_state.get("turn_number")
+                )
+                if cur_turn is not None:
+                    st["last_turn"] = int(cur_turn)
+                if status == "ok" and finish != "length":
+                    st["state"] = "ok"
+                    st["landed"] += 1
+                else:
+                    st["state"] = "warn"
+                    st["failed"] += 1
+        elif call_class.startswith("decision."):
+            if status == "cancelled":
+                return
+            tac = self._tactical_telemetry
+            tac["calls"] += 1
+            tac["last_ms"] = total_ms
+            tac["last_rtok"] = int(rtok) if rtok is not None else 0
+            tac["last_call_class"] = call_class
+            tac["last_finish"] = finish
+            tac["last_at"] = time.monotonic()
+            tac["last_error"] = error
+            if status == "ok":
+                tac["state"] = "ok"
+            else:
+                tac["state"] = "warn"
+                tac["errors"] += 1
+        else:
+            return
+        self._render_inference_health()
+
+    def _render_inference_health(self) -> None:
+        if not hasattr(self, "strategy_health_pill"):
+            return
+        st = self._strategy_telemetry
+        s_state = st["state"]
+        plan_status = self._game_plan.get("plan_status") if isinstance(self._game_plan, dict) else None
+        if s_state == "thinking":
+            elapsed = max(0, int(time.monotonic() - float(st.get("in_flight_since") or time.monotonic())))
+            s_text = f"◐ Strategy · Thinking {elapsed}s"
+            s_tone = "accent"
+            s_tip = f"Strategic GamePlan thinking ON ({st.get('last_reason') or 'updating'})."
+        elif s_state == "warn":
+            reason = "truncated" if st.get("last_finish") == "length" else (st.get("last_error") or "degraded")
+            s_text = f"▲ Strategy · {reason[:22]}"
+            s_tone = "warn"
+            s_tip = f"Last strategic call issue: {reason} (landed {st['landed']}, failed {st['failed']})."
+        elif s_state == "ok":
+            lat = f"{st['last_ms'] / 1000.0:.1f}s" if st.get("last_ms") is not None else "ok"
+            rtok = f" · {st['last_rtok']}t" if st.get("last_rtok") else ""
+            turn_tag = f"T{st['last_turn']} · " if st.get("last_turn") is not None else ""
+            total = st["landed"] + st["failed"]
+            s_text = f"● Strategy · {turn_tag}{lat}{rtok}"
+            s_tone = "good"
+            s_tip = (
+                f"Strategic planner healthy ({st['landed']}/{total} landed). "
+                f"Last: {lat}, reasoning {st.get('last_rtok') or 0} tok, output {st.get('last_otok') or 0} tok, "
+                f"cached {st.get('last_cached') or 0} tok."
+            )
+        elif isinstance(plan_status, dict) and plan_status.get("state") == "ready":
+            tf = plan_status.get("turn_formed")
+            s_text = f"● Strategy · Plan T{tf}" if tf is not None else "● Strategy · Ready"
+            s_tone = "good"
+            s_tip = "Strategic game plan is active."
+        else:
+            s_text = "● Strategy · Ready"
+            s_tone = "muted"
+            s_tip = "Strategic planner (thinking ON): waiting for next game-plan call."
+        self.strategy_health_pill.setText(s_text)
+        self.strategy_health_pill.setToolTip(s_tip)
+        if self.strategy_health_pill.property("tone") != s_tone:
+            self.strategy_health_pill.setProperty("tone", s_tone)
+            theme.repolish(self.strategy_health_pill)
+
+        tac = self._tactical_telemetry
+        t_state = tac["state"]
+        bh_state = str((self._backend_health or {}).get("state") or "").lower()
+        if bh_state in ("degraded", "down") or t_state == "warn":
+            err = tac.get("last_error") or str((self._backend_health or {}).get("detail") or "retrying")
+            t_text = f"▲ Tactical · {err[:20]}"
+            t_tone = "warn"
+            t_tip = f"Tactical lane issue: {err}"
+        elif t_state == "ok":
+            lat = f"{tac['last_ms'] / 1000.0:.1f}s" if tac.get("last_ms") is not None else "ok"
+            rtok = tac.get("last_rtok") or 0
+            mode_tag = f" · {rtok}t" if rtok > 0 else " fast"
+            t_text = f"● Tactical · {lat}{mode_tag}"
+            t_tone = "good"
+            t_tip = (
+                f"Tactical engine healthy ({tac['calls']} calls, {tac['errors']} errors). "
+                f"Last {tac.get('last_call_class') or 'decision'}: {lat}, reasoning {rtok} tok."
+            )
+        else:
+            t_text = "● Tactical · Ready"
+            t_tone = "muted"
+            t_tip = "Tactical engine: fast routine plays + bounded thinking on pivotal turns."
+        self.tactical_health_pill.setText(t_text)
+        self.tactical_health_pill.setToolTip(t_tip)
+        if self.tactical_health_pill.property("tone") != t_tone:
+            self.tactical_health_pill.setProperty("tone", t_tone)
+            theme.repolish(self.tactical_health_pill)
 
     def _show_detail(self, kind: str) -> None:
         reset = kind != self._detail_kind
@@ -1676,6 +2038,9 @@ class CompactCoachPanel(QWidget):
         health_signal = getattr(self._session, "backendHealthChanged", None)
         if health_signal is not None:
             health_signal.connect(self._on_backend_health)
+        metrics_signal = getattr(self._session, "inferenceMetricsChanged", None)
+        if metrics_signal is not None:
+            metrics_signal.connect(self._on_inference_metrics)
         last_health = getattr(self._session, "last_backend_health", None)
         if isinstance(last_health, dict) and last_health:
             self._on_backend_health(last_health)
@@ -1769,6 +2134,7 @@ class CompactCoachPanel(QWidget):
         self._backend_health = dict(snapshot)
         self._render_backend_status()
         self._refresh_status_dots()
+        self._render_inference_health()
 
     def _is_backend_auth_expired(self) -> bool:
         status_code = self._backend_health.get("last_status_code")
@@ -2004,11 +2370,19 @@ class CompactCoachPanel(QWidget):
         if not self._last_state.get("turn"):
             self._last_mcts = None
             self.mcts_pill_label.hide()
+            self._strategy_thinking_timer.stop()
+            if self._strategy_telemetry.get("state") == "thinking":
+                self._strategy_telemetry["in_flight_since"] = 0.0
+                self._strategy_telemetry["state"] = (
+                    "ok" if self._strategy_telemetry.get("landed") else "idle"
+                )
+                self._render_inference_health()
             self._sync_now_divider()
         self._settle_geometry()
 
     def _render_board(self, state: dict[str, Any]) -> None:
         self.game_state_view.setText(self._format_game_state_html(state))
+        self._render_inline_board()
         local = state.get("local_seat_id")
         players = [p for p in state.get("players") or [] if isinstance(p, dict)]
         you = next((p for p in players if p.get("seat_id") == local), {})
@@ -2123,7 +2497,47 @@ class CompactCoachPanel(QWidget):
             self.strategy_view.set_data(plan, self._last_state)
             self._render_game_plan()
             self._render_now()
+            self._render_inference_health()
+            self._record_plan_in_stream(plan)
             self._settle_geometry()
+
+    def _record_plan_in_stream(self, plan: dict[str, Any]) -> None:
+        """Log a concise strategic plan entry into the unified Match Stream when a new plan forms."""
+        if not is_current(plan, self._last_state):
+            return
+        facts = plan.get("facts") or {}
+        role = str(facts.get("role") or "").strip().upper()
+        steps = [s for s in (plan.get("turn_plan") or []) if isinstance(s, dict)]
+        win_conds = [str(w).strip() for w in (plan.get("win_conditions") or []) if str(w).strip()]
+        plan_status = plan.get("plan_status") if isinstance(plan.get("plan_status"), dict) else {}
+        turn_formed = plan_status.get("turn_formed")
+        sig = f"{turn_formed}|{role}|{len(steps)}|{win_conds[0] if win_conds else ''}"
+        if not (role or steps or win_conds) or sig == self._last_streamed_plan_sig:
+            return
+        self._last_streamed_plan_sig = sig
+        parts: list[str] = []
+        if role:
+            parts.append(role)
+        if win_conds:
+            parts.append(win_conds[0])
+        if steps:
+            step_bits = [f"T{s.get('turn', '?')} {_plan_step_text(s)}" for s in steps[:2]]
+            parts.append(" → ".join(step_bits))
+        st = self._strategy_telemetry
+        meta_bits: list[str] = []
+        if st.get("last_ms") is not None:
+            meta_bits.append(f"{st['last_ms'] / 1000.0:.1f}s")
+        if st.get("last_rtok"):
+            meta_bits.append(f"{st['last_rtok']}t")
+        badge = f"PLAN · T{turn_formed}" if turn_formed is not None else "PLAN"
+        self._append_stream_entry(
+            kind="plan",
+            badge=badge,
+            text=" — ".join(parts),
+            meta=" · ".join(meta_bits),
+            tone="text",
+            badge_tone="good",
+        )
 
     def _render_game_plan(self) -> None:
         """One assessment UI: details contain reasons, never a second outlook meter."""
@@ -2469,6 +2883,14 @@ class CompactCoachPanel(QWidget):
         if len(self._subtitle_history) > MAX_FEED_LINES:
             del self._subtitle_history[: len(self._subtitle_history) - MAX_FEED_LINES]
         self._render_subtitles()
+        speaker_tone = "accent" if speaker in ("Play-by-play", "Analyst") else "good"
+        self._append_stream_entry(
+            kind="subtitle",
+            badge=speaker.upper(),
+            text=clean,
+            tone="text",
+            badge_tone=speaker_tone,
+        )
 
     def _render_subtitles(self) -> None:
         if not hasattr(self, "subtitles_view"):
@@ -2583,6 +3005,22 @@ class CompactCoachPanel(QWidget):
         # arrived yet. The passive desktop never requires a chat interaction.
         self._now = (datetime.datetime.now().strftime("%H:%M"), text)
         self._render_now()
+        tac = self._tactical_telemetry
+        meta_bits: list[str] = []
+        if tac.get("last_at") and (time.monotonic() - float(tac["last_at"])) <= 8.0:
+            if tac.get("last_ms") is not None:
+                meta_bits.append(f"{tac['last_ms'] / 1000.0:.1f}s")
+            if tac.get("last_rtok"):
+                meta_bits.append(f"{tac['last_rtok']}t")
+        badge = str(label or "PLAY").strip().upper()[:12]
+        self._append_stream_entry(
+            kind="play",
+            badge=badge,
+            text=text,
+            meta=" · ".join(meta_bits),
+            tone="text",
+            badge_tone="accent",
+        )
         self.append_log(text, role="advice")
 
     def _on_log_emitted(self, msg: str, role: str) -> None:
@@ -2644,6 +3082,14 @@ class CompactCoachPanel(QWidget):
         # Qt can finish wrapping/layout after insertHtml returns. Follow the
         # resulting range as well as the immediate document size.
         QTimer.singleShot(0, self._scroll_feed_to_latest)
+        if role not in ("advice", "spoken"):
+            self._append_stream_entry(
+                kind="error" if role == "error" else "status",
+                badge="ERROR" if role == "error" else "STATUS",
+                text=text,
+                tone="bad" if role == "error" else "muted",
+                badge_tone="bad" if role == "error" else "muted",
+            )
         self._refresh_companion()
 
     def _on_feed_scrolled(self, value: int) -> None:
@@ -2821,6 +3267,8 @@ class CompactCoachPanel(QWidget):
         self._render_now()
         self._render_feed()
         self._render_subtitles()
+        self._render_stream()
+        self._render_inference_health()
 
     # -- HTML Game State Formatter --------------------------------------------
 

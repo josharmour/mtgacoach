@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import fcntl
 import io
 import logging
 import math
+import os
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -182,7 +186,12 @@ def click_changed_screen(before: DesktopFrame, after: DesktopFrame, action: Desk
 class NativeMacInput:
     """Use Quartz screen points, independent of the screenshot's Retina scale."""
 
-    def __init__(self, *, raise_when_idle_s: float | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        raise_when_idle_s: float | None = None,
+        target_pid_fn: Callable[[], int | None] | None = None,
+    ) -> None:
         """``raise_when_idle_s``: bring Arena to the front once the user has not
         touched keyboard or mouse for this long, instead of waiting for them to
         (auto-queue only; None keeps the old wait)."""
@@ -202,9 +211,42 @@ class NativeMacInput:
         ApplicationServices.AXUIElementSetMessagingTimeout(self._system_element, 0.5)
         self._foreground = _ForegroundProcess()
         self._raise_when_idle_s = raise_when_idle_s
+        self._target_pid_fn = target_pid_fn
         # Why the last focus check could not proceed ("" once Arena is in
         # front); auto-queue's still-waiting log line reports it.
         self.focus_wait = ""
+
+    def _target_pid(self) -> int | None:
+        fn = getattr(self, "_target_pid_fn", None)
+        if callable(fn):
+            try:
+                pid = fn()
+                if isinstance(pid, int) and pid > 0:
+                    return pid
+            except Exception:
+                pass
+        raw = os.environ.get("MTGACOACH_ARENA_PID", "").strip()
+        return int(raw) if raw.isdigit() and int(raw) > 0 else None
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _input_lock():
+        """Serialize real HID clicks across concurrent Mac Coach instances."""
+        lock_path = Path(tempfile.gettempdir()) / "mtgacoach-mac-input.lock"
+        fh = open(lock_path, "a+")  # noqa: SIM115
+        try:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise DesktopUnavailable(
+                    "Another Coach instance is clicking Arena; waiting for it to finish."
+                ) from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
 
     def check_permissions(self, *, request: bool = False) -> None:
         missing = []
@@ -232,17 +274,25 @@ class NativeMacInput:
         )
 
     def _game_window(self) -> GameWindow:
+        target_pid = self._target_pid()
         for info in self._windows():
             if info.get("kCGWindowOwnerName") != "MTGA" or info.get("kCGWindowLayer") != 0:
+                continue
+            pid = int(info["kCGWindowOwnerPID"])
+            if target_pid is not None and pid != target_pid:
                 continue
             bounds = info.get("kCGWindowBounds") or {}
             width, height = float(bounds.get("Width", 0)), float(bounds.get("Height", 0))
             if width >= 400 and height >= 300:
                 return GameWindow(
                     int(info["kCGWindowNumber"]),
-                    int(info["kCGWindowOwnerPID"]),
+                    pid,
                     (float(bounds["X"]), float(bounds["Y"]), width, height),
                 )
+        if target_pid is not None:
+            raise DesktopUnavailable(
+                f"Waiting for MTGA window (pid {target_pid}) to be visible on screen."
+            )
         raise DesktopUnavailable("Open the native Steam Arena client and keep its game window visible.")
 
     def _check_focus(self, window: GameWindow) -> None:
@@ -309,13 +359,17 @@ class NativeMacInput:
             logger.info("Brought Arena forward from %s after %.0fs without keyboard/mouse input", front, idle)
             return True
         # Cooperative activation can refuse a background request; LaunchServices
-        # activates the running instance (it never starts a second Arena).
-        bundle = app.bundleURL()
-        if bundle is not None:
-            subprocess.run(["/usr/bin/open", str(bundle.path())], capture_output=True, timeout=5, check=False)
-        if self._wait_for_front(window, 1.5):
-            logger.info("Brought Arena forward from %s with LaunchServices after %.0fs idle", front, idle)
-            return True
+        # activates the running instance (only safe when not targeting a specific
+        # second MTGA PID, since LaunchServices always focuses the first bundle).
+        if self._target_pid() is None:
+            bundle = app.bundleURL()
+            if bundle is not None:
+                subprocess.run(
+                    ["/usr/bin/open", str(bundle.path())], capture_output=True, timeout=5, check=False
+                )
+            if self._wait_for_front(window, 1.5):
+                logger.info("Brought Arena forward from %s with LaunchServices after %.0fs idle", front, idle)
+                return True
         self.focus_wait = f"macOS refused to bring Arena forward from {front} after {idle:.0f}s idle"
         return False
 
@@ -405,31 +459,32 @@ class NativeMacInput:
     def execute(self, frame: DesktopFrame, action: DesktopAction, aborted: threading.Event) -> bool:
         if aborted.is_set():
             return False
-        self.check_permissions()
-        self._check_focus(frame.window)
-        if time.monotonic() - frame.captured_at > 2:
-            raise DesktopUnavailable("Screenshot expired before input; recapturing Arena.")
-        self._check_point(frame.window, action.point)
-        quartz = self._quartz
-        position = frame.window.screen_point(action.point)
-        self._mouse(quartz.kCGEventMouseMoved, position)
-        if aborted.wait(0.3):
-            return False
-        self._check_point(frame.window, action.point)
-        # Arena expands/reflows controls on hover. The screenshot checked
-        # before moving the pointer no longer proves what is under it.
-        hovered = self.capture()
-        if aborted.is_set():
-            return False
-        if frame_changed(frame, hovered, action):
-            raise DesktopUnavailable("Arena's UI changed on hover; observing again before input.")
-        if aborted.is_set():
-            return False
-        self._check_point(frame.window, action.point)
-        self._mouse(quartz.kCGEventLeftMouseDown, position)
-        try:
-            # Short presses were intermittently missed by native Arena.
-            aborted.wait(0.12)
-        finally:
-            self._mouse(quartz.kCGEventLeftMouseUp, position)
-        return not aborted.wait(0.12)
+        with self._input_lock():
+            self.check_permissions()
+            self._check_focus(frame.window)
+            if time.monotonic() - frame.captured_at > 2:
+                raise DesktopUnavailable("Screenshot expired before input; recapturing Arena.")
+            self._check_point(frame.window, action.point)
+            quartz = self._quartz
+            position = frame.window.screen_point(action.point)
+            self._mouse(quartz.kCGEventMouseMoved, position)
+            if aborted.wait(0.3):
+                return False
+            self._check_point(frame.window, action.point)
+            # Arena expands/reflows controls on hover. The screenshot checked
+            # before moving the pointer no longer proves what is under it.
+            hovered = self.capture()
+            if aborted.is_set():
+                return False
+            if frame_changed(frame, hovered, action):
+                raise DesktopUnavailable("Arena's UI changed on hover; observing again before input.")
+            if aborted.is_set():
+                return False
+            self._check_point(frame.window, action.point)
+            self._mouse(quartz.kCGEventLeftMouseDown, position)
+            try:
+                # Short presses were intermittently missed by native Arena.
+                aborted.wait(0.12)
+            finally:
+                self._mouse(quartz.kCGEventLeftMouseUp, position)
+            return not aborted.wait(0.12)

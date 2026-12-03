@@ -7,6 +7,7 @@ from the UI process.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import json
 import logging
@@ -78,6 +79,73 @@ def _spoken_model_name(model) -> str:
     return "Model: " + name.replace("-", " ").replace("_", " ")
 
 
+_PROXY_METRICS_MARKER = "[PROXY] Request metrics: "
+_GAME_PLAN_REFORM_MARKER = "Game plan reform ("
+_TELEMETRY_CALL_PREFIXES = (
+    "background.game_plan",
+    "background.deck_playbook",
+    "background.deck_study",
+    "background.commentary",
+    "decision.",
+)
+
+
+class _InferenceTelemetryHandler(logging.Handler):
+    """Forward structured proxy & game-plan telemetry logs over the pipe.
+
+    Subscribes to ``arenamcp.backends.proxy`` and ``arenamcp.game_plan`` so the
+    desktop Command Deck can display live Strategic (GPU 1) and Tactical (GPU 0)
+    health, latency, and reasoning-token budgets without modifying the proxy.
+    """
+
+    def __init__(self, emit_fn) -> None:
+        super().__init__(level=logging.INFO)
+        self._emit = emit_fn
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+            if _PROXY_METRICS_MARKER in msg:
+                raw = msg.split(_PROXY_METRICS_MARKER, 1)[1].strip()
+                parsed = ast.literal_eval(raw)
+                if not isinstance(parsed, dict):
+                    return
+                call_class = str(parsed.get("call_class") or "")
+                if not any(call_class.startswith(prefix) for prefix in _TELEMETRY_CALL_PREFIXES):
+                    return
+                self._emit(
+                    {
+                        "type": "inference_metrics",
+                        "data": {
+                            "call_class": call_class,
+                            "status": str(parsed.get("status") or "ok"),
+                            "total_ms": parsed.get("total_ms"),
+                            "reasoning_tokens": parsed.get("reasoning_tokens"),
+                            "output_tokens": parsed.get("output_tokens"),
+                            "input_tokens": parsed.get("input_tokens"),
+                            "cached_input_tokens": parsed.get("cached_input_tokens"),
+                            "finish_reason": str(parsed.get("finish_reason") or ""),
+                            "model": str(parsed.get("model") or ""),
+                            "error": str(parsed.get("error") or ""),
+                        },
+                    }
+                )
+            elif _GAME_PLAN_REFORM_MARKER in msg:
+                reason = msg.split(_GAME_PLAN_REFORM_MARKER, 1)[1].split(")", 1)[0].strip()
+                self._emit(
+                    {
+                        "type": "inference_metrics",
+                        "data": {
+                            "call_class": "background.game_plan",
+                            "status": "in_flight",
+                            "reason": reason,
+                        },
+                    }
+                )
+        except Exception:  # noqa: BLE001 - telemetry must never disrupt logging
+            return
+
+
 class PipeAdapter:
     """UIAdapter that communicates via JSON lines over stdin/stdout."""
 
@@ -103,6 +171,23 @@ class PipeAdapter:
         # Desktop acknowledgments for speech the engine must wait on.
         self.speech_completion = SpeechCompletion()
         self._commentary = None
+        self._telemetry_handler: _InferenceTelemetryHandler | None = None
+
+    def _install_telemetry_handler(self) -> None:
+        if self._telemetry_handler is not None:
+            return
+        handler = _InferenceTelemetryHandler(self._emit)
+        self._telemetry_handler = handler
+        for logger_name in ("arenamcp.backends.proxy", "arenamcp.game_plan"):
+            logging.getLogger(logger_name).addHandler(handler)
+
+    def _remove_telemetry_handler(self) -> None:
+        handler = self._telemetry_handler
+        if handler is None:
+            return
+        self._telemetry_handler = None
+        for logger_name in ("arenamcp.backends.proxy", "arenamcp.game_plan"):
+            logging.getLogger(logger_name).removeHandler(handler)
 
     def bind_coach(self, coach: StandaloneCoach) -> None:
         """Bind to a coach instance for command dispatch."""
@@ -114,6 +199,7 @@ class PipeAdapter:
         if self._stdout_thread is None:
             self._stdout_thread = threading.Thread(target=self._stdout_loop, daemon=True, name="pipe-stdout")
             self._stdout_thread.start()
+        self._install_telemetry_handler()
         # Startup beacon — confirms pipe is alive
         self._emit({"type": "log", "message": "Pipe adapter connected."})
 
@@ -148,6 +234,7 @@ class PipeAdapter:
 
     def stop(self) -> None:
         self._running = False
+        self._remove_telemetry_handler()
         if self._commentary is not None:
             self._commentary.close()
 

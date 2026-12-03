@@ -69,8 +69,8 @@ MAX_JSON_BYTES = 32 * 1024 * 1024  # decompressed cap (zip-bomb guard; client JS
 DECOMPRESS_CHUNK = 1024 * 1024
 # Rolling-24 h quotas, each applied per owner (key digest) and per install.
 QUOTA_WINDOW_S = 86400.0
-MAX_BUNDLES_PER_DAY = 150
-MAX_BYTES_PER_DAY = 256 * 1024 * 1024
+MAX_BUNDLES_PER_DAY = 500
+MAX_BYTES_PER_DAY = 512 * 1024 * 1024
 MIN_UPLOAD_INTERVAL_S = 10.0
 # Refuse writes when the data volume (shared with the SQLite DB) runs this low.
 MIN_FREE_BYTES = int(os.environ.get("MATCH_BUNDLE_MIN_FREE_MB", "1024")) * 1024 * 1024

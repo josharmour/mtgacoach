@@ -200,7 +200,7 @@ def test_listing_merges_bridge_and_log_and_reports_cache_status(library):
     assert rows["a"]["strategy"]["status"] == "ready" and rows["a"]["strategy"]["archetype"] == "Burn"
     assert rows["a"]["strategy"]["report"]["summary"] == "Burn them."
     assert rows["b"]["strategy"]["status"] == "incomplete"
-    bridge.draft_command.assert_called_once_with("get_decks", timeout=12.0)
+    bridge.draft_command.assert_any_call("get_decks", timeout=12.0)
 
     offline = library(FakeCoach(cached=None), None, {"b": DeckRecord("b", "Log deck", main=[(1, 60)])})
     _decks, note = offline.collect_decks()

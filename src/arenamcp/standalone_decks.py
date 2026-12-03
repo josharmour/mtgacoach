@@ -108,10 +108,20 @@ class _DeckLibraryMixin:
         notes = []
         bridge_decks: dict[str, Any] = {}
         bridge = self._deck_library_bridge()
+        collection_payload = None
         if bridge is not None:
             response = bridge.draft_command("get_decks", timeout=12.0)
             if response.get("ok"):
                 bridge_decks = records_from_bridge(response)
+                last_col = getattr(self, "_last_collection_sync_at", None)
+                if last_col is None or (time.monotonic() - float(last_col)) >= 1800.0:
+                    try:
+                        col_resp = bridge.draft_command("get_collection", timeout=12.0)
+                        if isinstance(col_resp, dict) and col_resp.get("ok") is True:
+                            collection_payload = col_resp
+                            self._last_collection_sync_at = time.monotonic()
+                    except Exception as col_err:
+                        logger.debug("Auto collection read during deck sync skipped: %s", col_err)
             else:
                 notes.append(f"bridge: {response.get('error') or 'no decks'}")
         else:
@@ -134,7 +144,10 @@ class _DeckLibraryMixin:
         try:
             from arenamcp import cloud_sync
 
-            cloud_sync.sync_collection_and_decks_async(decks=library)
+            cloud_sync.sync_collection_and_decks_async(
+                collection_payload=collection_payload,
+                decks=library,
+            )
         except Exception as error:
             logger.debug("Cloud deck sync skipped: %s", error)
         return library, "; ".join(notes)
@@ -313,8 +326,8 @@ class _DeckLibraryMixin:
                 )
 
             bridge = self._deck_library_bridge()
-            if bridge is None or getattr(bridge, "client_runtime", "") != "il2cpp-macos":
-                _clipboard_fallback("Bridge deck creation requires the macOS home-screen bridge.")
+            if bridge is None or getattr(bridge, "client_runtime", "") not in {"il2cpp-macos", "bepinex"}:
+                _clipboard_fallback("Bridge deck creation requires the live Arena home-screen bridge.")
                 return
 
             try:

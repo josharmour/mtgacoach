@@ -93,6 +93,23 @@ class LandBeforeCast:
     reason: str
 
 
+@dataclass(frozen=True)
+class FetchForMissingColor:
+    option_id: str
+    land_name: str
+    missing_colors: tuple[str, ...]
+    reason: str
+
+
+@dataclass(frozen=True)
+class ColoredLandOverColorless:
+    option_id: str
+    chosen_land: str
+    picked_land: str
+    missing_colors: tuple[str, ...]
+    reason: str
+
+
 def landfall_trigger(card: dict[str, Any]) -> bool:
     """A permanent whose own trigger fires on our land drops while it is on the battlefield."""
     types = str(card.get("type_line") or "").lower()
@@ -507,3 +524,373 @@ def bluff_land_notes(decision: Any, state: dict[str, Any]) -> list[str]:
                 f"bluff interaction instead of revealing an empty hand."
             ]
     return []
+
+
+_COLOR_SYMBOLS = ("W", "U", "B", "R", "G")
+_BASIC_TYPE_COLORS = {
+    "plains": "W",
+    "island": "U",
+    "swamp": "B",
+    "mountain": "R",
+    "forest": "G",
+}
+_BASIC_FETCH_RE = re.compile(
+    r"search your library for a basic land card",
+    re.IGNORECASE,
+)
+_ACTIVATION_MANA_COST_RE = re.compile(r"\{[0-9XWUBRGCS/]+\}")
+_ADD_MANA_COLOR_RE = re.compile(r"add\b[^.\n]*\{([WUBRG])\}", re.IGNORECASE)
+_ADD_ANY_COLOR_RE = re.compile(r"add\s+(?:one|two|three)\s+mana\s+of\s+any\s+(?:one\s+)?color", re.IGNORECASE)
+_ADD_COLORLESS_RE = re.compile(r"add\b[^.\n]*\{C\}", re.IGNORECASE)
+_PAY_LIFE_RE = re.compile(r"pay\s+(\d+)\s+life", re.IGNORECASE)
+_LANDFALL_POWER_GROWTH_RE = re.compile(
+    r"(?:\+1/\+1 counter|double the number of|double\s+[^.\n]*power|\+\d+/\+\d+)",
+    re.IGNORECASE,
+)
+
+
+def _land_produced_colors(card: dict[str, Any]) -> set[str]:
+    """Colors {W,U,B,R,G} a land card can directly produce from types or oracle text."""
+    colors: set[str] = set()
+    tl = str(card.get("type_line") or "").lower()
+    for basic, color in _BASIC_TYPE_COLORS.items():
+        if basic in tl:
+            colors.add(color)
+    rules = _rules_text(card)
+    if _ADD_ANY_COLOR_RE.search(rules):
+        return set(_COLOR_SYMBOLS)
+    for match in _ADD_MANA_COLOR_RE.finditer(rules):
+        colors.add(match.group(1).upper())
+    return colors
+
+
+def _is_free_basic_fetchland(card: dict[str, Any]) -> bool:
+    """True for a land with a 0-mana tap-and-sacrifice basic-land fetch (Fabled Passage, Elven Passage, etc.)."""
+    if not _is_land(card):
+        return False
+    rules = _rules_text(card)
+    if not _BASIC_FETCH_RE.search(rules) or "sacrifice" not in rules.lower():
+        return False
+    for line in rules.splitlines():
+        if _BASIC_FETCH_RE.search(line) and ":" in line:
+            cost_part = line.split(":", 1)[0]
+            # Reject paid fetches like "{2}, {T}, Sacrifice ..." (Shire Terrace / Promising Vein).
+            if _ACTIVATION_MANA_COST_RE.search(cost_part):
+                return False
+            return True
+    return False
+
+
+def _is_colorless_only_land(card: dict[str, Any]) -> bool:
+    """True for a utility land that produces {C} only and cannot fetch or produce colored mana."""
+    if not _is_land(card) or _is_free_basic_fetchland(card):
+        return False
+    if _land_produced_colors(card):
+        return False
+    rules = _rules_text(card)
+    return bool(_ADD_COLORLESS_RE.search(rules))
+
+
+def _battlefield_mana_colors(state: dict[str, Any], local: Any) -> set[str]:
+    """Colors currently producible by our lands on the battlefield."""
+    colors: set[str] = set()
+    for card in state.get("battlefield") or ():
+        if not isinstance(card, dict) or _controller(card) != local:
+            continue
+        if _is_land(card):
+            colors.update(_land_produced_colors(card))
+    return colors
+
+
+def _hand_required_colors(state: dict[str, Any], *, max_cmc: int | None = None) -> set[str]:
+    """Colored mana pips required by non-land spells in hand (optionally bounded by CMC)."""
+    needed: set[str] = set()
+    for card in state.get("hand") or ():
+        if not isinstance(card, dict) or _is_land(card):
+            continue
+        cost = str(card.get("mana_cost") or "")
+        if not cost:
+            continue
+        if max_cmc is not None and mana_cost_to_cmc(cost) > max_cmc:
+            continue
+        for color in _COLOR_SYMBOLS:
+            if f"{{{color}}}" in cost.upper():
+                needed.add(color)
+    return needed
+
+
+def _local_life(state: dict[str, Any], local: Any) -> int | None:
+    for player in state.get("players") or ():
+        if isinstance(player, dict) and (player.get("seat_id") == local or player.get("is_local")):
+            life = player.get("life_total")
+            if isinstance(life, (int, float)):
+                return int(life)
+    return None
+
+
+def fetch_for_missing_color(
+    decision: Any,
+    game_state: dict[str, Any],
+    picked: str,
+) -> FetchForMissingColor | None:
+    """Crack a free basic-land fetchland instead of passing with 0 sources of a needed color.
+
+    2026-12-02 live Standard Ladder (MONOGREEEEEEEN, match 4b572bfd): kept two Fabled
+    Passages and Demolition Field with Sazh's Chocobo / Carnivorous Cultivator / Mossborn
+    Hydra in hand, and passed for three straight turns (including opponent's end steps)
+    with zero green sources on board.
+    """
+    if getattr(decision, "request_type", "") != "ActionsAvailable":
+        return None
+    if game_state.get("stack"):
+        return None
+    chosen_opt = decision.find(picked)
+    if chosen_opt is None or (chosen_opt.meta or {}).get("actionType") != "ActionType_Pass":
+        return None
+
+    local = _local_seat(game_state)
+    if local is None:
+        return None
+    turn = game_state.get("turn") or {}
+    active = turn.get("active_player")
+    phase_text = f"{turn.get('phase') or ''} {turn.get('step') or ''}".lower()
+
+    is_opp_end = active is not None and active != local and "end" in phase_text
+    is_own_main2 = active == local and "main2" in phase_text
+    if not (is_opp_end or is_own_main2):
+        return None
+
+    # Never override Pass in Main 2 if we still have a castable spell we chose not to cast.
+    if is_own_main2 and any(
+        (o.meta or {}).get("actionType") == "ActionType_Cast" and o.payable is True
+        for o in decision.options
+    ):
+        return None
+
+    missing = sorted(_hand_required_colors(game_state) - _battlefield_mana_colors(game_state, local))
+    if not missing:
+        return None
+
+    fetches = _playable_free_fetch_options(decision, game_state, local)
+    if not fetches:
+        return None
+    opt, name = fetches[0]
+    colors_str = "/".join(missing)
+    return FetchForMissingColor(
+        option_id=opt.option_id,
+        land_name=name,
+        missing_colors=tuple(missing),
+        reason=(
+            f"Activate {name} instead of passing — you have 0 {colors_str} mana sources "
+            f"on board for spells in hand."
+        ),
+    )
+
+
+def colored_land_over_colorless(
+    decision: Any,
+    game_state: dict[str, Any],
+    picked: str,
+) -> ColoredLandOverColorless | None:
+    """Play a colored land or basic fetchland over a colorless utility land when missing colors early.
+
+    2026-12-02 live Standard Ladder (MONOGREEEEEEEN, match 905effb6): on T1 with Llanowar
+    Elves ({G}), Elven Passage, and Demolition Field, the model played colorless Demolition
+    Field and locked itself out of T1/T2 green plays.
+    """
+    if getattr(decision, "request_type", "") != "ActionsAvailable":
+        return None
+    if not _own_main_phase_with_empty_stack(game_state):
+        return None
+    chosen_opt = decision.find(picked)
+    if chosen_opt is None or (chosen_opt.meta or {}).get("actionType") != "ActionType_Play":
+        return None
+
+    local = _local_seat(game_state)
+    if local is None:
+        return None
+    turn_num = int((game_state.get("turn") or {}).get("turn_number") or game_state.get("turn_number") or 0)
+    if turn_num > 3:
+        return None
+
+    picked_card = find_source(game_state, chosen_opt.meta or {})
+    if not _is_colorless_only_land(picked_card):
+        return None
+
+    missing = sorted(
+        _hand_required_colors(game_state, max_cmc=2) - _battlefield_mana_colors(game_state, local)
+    )
+    if not missing:
+        return None
+    missing_set = set(missing)
+
+    best_colored: tuple[str, str] | None = None
+    best_fetch: tuple[str, str] | None = None
+    for opt in decision.options:
+        if opt.option_id == picked or opt.payable is False:
+            continue
+        meta = opt.meta or {}
+        if meta.get("actionType") != "ActionType_Play":
+            continue
+        cand = find_source(game_state, meta)
+        if not _is_land(cand):
+            continue
+        cand_name = str(cand.get("name") or "colored land")
+        if _land_produced_colors(cand) & missing_set:
+            if best_colored is None:
+                best_colored = (opt.option_id, cand_name)
+        elif _is_free_basic_fetchland(cand) and best_fetch is None:
+            best_fetch = (opt.option_id, cand_name)
+
+    replacement = best_colored or best_fetch
+    if replacement is None:
+        return None
+    picked_name = str(picked_card.get("name") or "colorless land")
+    colors_str = "/".join(missing)
+    return ColoredLandOverColorless(
+        option_id=replacement[0],
+        chosen_land=replacement[1],
+        picked_land=picked_name,
+        missing_colors=tuple(missing),
+        reason=(
+            f"Play {replacement[1]} before {picked_name} to unlock missing {colors_str} mana "
+            f"for early spells in hand."
+        ),
+    )
+
+
+def _is_creature_card(card: dict[str, Any]) -> bool:
+    types = " ".join(str(t) for t in (card.get("card_types") or card.get("types") or []))
+    return "creature" in f"{card.get('type_line') or ''} {types}".lower()
+
+
+def _controlled_landfall_permanents(state: dict[str, Any], local: Any) -> list[dict[str, Any]]:
+    return [
+        card
+        for card in state.get("battlefield") or ()
+        if isinstance(card, dict) and _controller(card) == local and landfall_trigger(card)
+    ]
+
+
+def _playable_free_fetch_options(decision: Any, game_state: dict[str, Any], local: Any) -> list[tuple[Any, str]]:
+    life = _local_life(game_state, local)
+    options = getattr(decision, "options", ()) or ()
+    # Count playable ActionType_Activate options per source instance so multi-ability
+    # lands (e.g. Escape Tunnel's unblockable ability vs basic-land fetch) never pick
+    # the wrong mode silently.
+    activate_counts: dict[Any, int] = {}
+    for opt in options:
+        meta = getattr(opt, "meta", None) or {}
+        if getattr(opt, "payable", None) is True and meta.get("actionType") == "ActionType_Activate":
+            inst = meta.get("instanceId")
+            if inst is not None:
+                activate_counts[inst] = activate_counts.get(inst, 0) + 1
+
+    out: list[tuple[Any, str]] = []
+    for opt in options:
+        meta = getattr(opt, "meta", None) or {}
+        if getattr(opt, "payable", None) is not True or meta.get("actionType") != "ActionType_Activate":
+            continue
+        card = find_source(game_state, meta)
+        if not _is_free_basic_fetchland(card):
+            continue
+        inst = meta.get("instanceId")
+        if inst is not None and activate_counts.get(inst, 0) > 1:
+            opt_text = f"{getattr(opt, 'label', '') or ''} {getattr(opt, 'description', '') or ''}".lower()
+            if not any(tok in opt_text for tok in ("search", "basic", "land")):
+                continue
+        pay_match = _PAY_LIFE_RE.search(_rules_text(card))
+        if pay_match and life is not None and life <= int(pay_match.group(1)) + 1:
+            continue
+        out.append((opt, str(card.get("name") or "fetchland")))
+    return out
+
+
+def landfall_fetch_notes(decision: Any, game_state: dict[str, Any]) -> list[str]:
+    """Prompt hint when a free fetchland can immediately trigger our Landfall permanents."""
+    if getattr(decision, "request_type", "") != "ActionsAvailable" or game_state.get("stack"):
+        return []
+    local = _local_seat(game_state)
+    if local is None:
+        return []
+    landfall_cards = _controlled_landfall_permanents(game_state, local)
+    if not landfall_cards:
+        return []
+    fetches = _playable_free_fetch_options(decision, game_state, local)
+    if not fetches:
+        return []
+    fetch_name = fetches[0][1]
+    lf_names = ", ".join(dict.fromkeys(str(c.get("name") or "Landfall permanent") for c in landfall_cards[:3]))
+    return [
+        f"LANDFALL FETCH: Activating {fetch_name} puts a basic land onto the battlefield and triggers "
+        f"{lf_names} (Landfall) immediately — even if the fetched land enters tapped. Crack it before "
+        f"combat damage to pump/double attackers or gain immediate Landfall value."
+    ]
+
+
+def fetch_for_landfall_combat(
+    decision: Any,
+    game_state: dict[str, Any],
+    picked: str,
+) -> FetchForMissingColor | None:
+    """Crack a free basic-land fetchland before combat damage to pump/double a ready Landfall attacker.
+
+    2026-12-02 live Standard Ladder (MONOGREEEEEEEN): with a 16/16 Mossborn Hydra ready
+    to attack and Elven Passage on board, the model passed 8 times claiming "puts a land
+    into play tapped, providing no immediate combat benefit", missing instant 32/32 lethal.
+    """
+    if getattr(decision, "request_type", "") != "ActionsAvailable" or game_state.get("stack"):
+        return None
+    chosen_opt = decision.find(picked)
+    if chosen_opt is None or (chosen_opt.meta or {}).get("actionType") != "ActionType_Pass":
+        return None
+    local = _local_seat(game_state)
+    if local is None:
+        return None
+    turn = game_state.get("turn") or {}
+    if turn.get("active_player") != local:
+        return None
+    phase_text = f"{turn.get('phase') or ''} {turn.get('step') or ''}".lower()
+    in_main1 = "main1" in phase_text
+    in_combat = "combat" in phase_text and "damage" not in phase_text and "end" not in phase_text
+    if not (in_main1 or in_combat):
+        return None
+    # If the player still has a castable spell in hand, leave sequencing to the model.
+    if any(
+        (o.meta or {}).get("actionType") == "ActionType_Cast" and o.payable is True
+        for o in decision.options
+    ):
+        return None
+
+    in_declare_block = "declareblock" in phase_text or "declare_block" in phase_text
+    ready_payoffs: list[str] = []
+    for card in _controlled_landfall_permanents(game_state, local):
+        if not _is_creature_card(card):
+            continue
+        if not _LANDFALL_POWER_GROWTH_RE.search(_rules_text(card)):
+            continue
+        if in_declare_block:
+            can_hit = bool(card.get("is_attacking"))
+        else:
+            can_hit = bool(card.get("is_attacking")) or (
+                not card.get("is_tapped") and not card.get("has_summoning_sickness")
+            )
+        if can_hit:
+            ready_payoffs.append(str(card.get("name") or "Landfall attacker"))
+    if not ready_payoffs:
+        return None
+
+    fetches = _playable_free_fetch_options(decision, game_state, local)
+    if not fetches:
+        return None
+    opt, fetch_name = fetches[0]
+    payoff_str = ", ".join(dict.fromkeys(ready_payoffs[:2]))
+    return FetchForMissingColor(
+        option_id=opt.option_id,
+        land_name=fetch_name,
+        missing_colors=(),
+        reason=(
+            f"Activate {fetch_name} before combat damage to trigger {payoff_str} (Landfall) — "
+            f"even though the fetched land enters tapped, the Landfall buff fires immediately."
+        ),
+    )

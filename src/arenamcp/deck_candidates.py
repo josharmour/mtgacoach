@@ -342,121 +342,182 @@ def load_candidates(
     mtgazone = MTGAZoneClient() if "mtgazone" in active_sources else None
 
     # Gather work items: (rank, fmt_low, label, source_site, source_label, entry, fetch_fn)
-    work: list[tuple[int, str, str, str, str, dict, object]] = []
-    for fmt in formats:
+    # Parallelize metagame-index discovery across formats and sources so 6 formats x 6 sources
+    # does not block sequentially for 2+ minutes before deck fetches even begin.
+    def _discover_for_format(fmt: str) -> list[tuple[int, str, str, str, str, dict, object]]:
         fmt_low = fmt.lower()
         label = FORMATS.get(fmt_low, fmt.title())
+        found: list[tuple[int, str, str, str, str, dict, object]] = []
+        source_tasks: list[object] = []
 
         if goldfish is not None:
-            try:
-                for rank, (entry, src_label) in enumerate(_fetch_mtggoldfish_entries(goldfish, fmt_low), 1):
-                    work.append(
-                        (
-                            rank,
-                            fmt_low,
-                            label,
-                            "MTGGoldfish",
-                            src_label,
-                            entry,
-                            lambda e=entry, c=goldfish: c.get_deck_list(e["url"]),
+
+            def _gf() -> list[tuple[int, str, str, str, str, dict, object]]:
+                out = []
+                try:
+                    for rank, (entry, src_label) in enumerate(
+                        _fetch_mtggoldfish_entries(goldfish, fmt_low), 1
+                    ):
+                        out.append(
+                            (
+                                rank,
+                                fmt_low,
+                                label,
+                                "MTGGoldfish",
+                                src_label,
+                                entry,
+                                lambda e=entry, c=goldfish: c.get_deck_list(e["url"]),
+                            )
                         )
-                    )
-            except Exception as exc:
-                logger.warning("MTGGoldfish %s metagame failed: %s", fmt_low, exc)
+                except Exception as exc:
+                    logger.warning("MTGGoldfish %s metagame failed: %s", fmt_low, exc)
+                return out
+
+            source_tasks.append(_gf)
 
         if aetherhub is not None:
-            try:
-                is_brawl = fmt_low == "brawl"
-                src_label = f"AetherHub {label} (Arena tracker)"
-                for rank, entry in enumerate(aetherhub.get_metagame(fmt_low), 1):
-                    work.append(
-                        (
-                            rank,
-                            fmt_low,
-                            label,
-                            "AetherHub",
-                            src_label,
-                            entry,
-                            lambda e=entry, c=aetherhub, b=is_brawl: c.get_deck_list(e["url"], is_brawl=b),
+
+            def _ah() -> list[tuple[int, str, str, str, str, dict, object]]:
+                out = []
+                try:
+                    is_brawl = fmt_low == "brawl"
+                    src_label = f"AetherHub {label} (Arena tracker)"
+                    for rank, entry in enumerate(aetherhub.get_metagame(fmt_low), 1):
+                        out.append(
+                            (
+                                rank,
+                                fmt_low,
+                                label,
+                                "AetherHub",
+                                src_label,
+                                entry,
+                                lambda e=entry, c=aetherhub, b=is_brawl: c.get_deck_list(
+                                    e["url"], is_brawl=b
+                                ),
+                            )
                         )
-                    )
-            except Exception as exc:
-                logger.warning("AetherHub %s metagame failed: %s", fmt_low, exc)
+                except Exception as exc:
+                    logger.warning("AetherHub %s metagame failed: %s", fmt_low, exc)
+                return out
+
+            source_tasks.append(_ah)
 
         if mtgtop8 is not None:
-            try:
-                src_label = f"MTGTop8 {label} (tournament)"
-                for rank, entry in enumerate(mtgtop8.get_metagame(fmt_low), 1):
-                    work.append(
-                        (
-                            rank,
-                            fmt_low,
-                            label,
-                            "MTGTop8",
-                            src_label,
-                            entry,
-                            lambda e=entry, c=mtgtop8: c.get_deck_list(e["url"]),
+
+            def _t8() -> list[tuple[int, str, str, str, str, dict, object]]:
+                out = []
+                try:
+                    src_label = f"MTGTop8 {label} (tournament)"
+                    for rank, entry in enumerate(mtgtop8.get_metagame(fmt_low), 1):
+                        out.append(
+                            (
+                                rank,
+                                fmt_low,
+                                label,
+                                "MTGTop8",
+                                src_label,
+                                entry,
+                                lambda e=entry, c=mtgtop8: c.get_deck_list(e["url"]),
+                            )
                         )
-                    )
-            except Exception as exc:
-                logger.warning("MTGTop8 %s metagame failed: %s", fmt_low, exc)
+                except Exception as exc:
+                    logger.warning("MTGTop8 %s metagame failed: %s", fmt_low, exc)
+                return out
+
+            source_tasks.append(_t8)
 
         if moxfield is not None:
-            try:
-                src_label = f"Moxfield {label} (community)"
-                for rank, entry in enumerate(moxfield.get_metagame(fmt_low), 1):
-                    work.append(
-                        (
-                            rank,
-                            fmt_low,
-                            label,
-                            "Moxfield",
-                            src_label,
-                            entry,
-                            lambda e=entry, c=moxfield: c.get_deck_list(e.get("public_id") or e["url"]),
+
+            def _mx() -> list[tuple[int, str, str, str, str, dict, object]]:
+                out = []
+                try:
+                    src_label = f"Moxfield {label} (community)"
+                    for rank, entry in enumerate(moxfield.get_metagame(fmt_low), 1):
+                        out.append(
+                            (
+                                rank,
+                                fmt_low,
+                                label,
+                                "Moxfield",
+                                src_label,
+                                entry,
+                                lambda e=entry, c=moxfield: c.get_deck_list(e.get("public_id") or e["url"]),
+                            )
                         )
-                    )
-            except Exception as exc:
-                logger.warning("Moxfield %s search failed: %s", fmt_low, exc)
+                except Exception as exc:
+                    logger.warning("Moxfield %s search failed: %s", fmt_low, exc)
+                return out
+
+            source_tasks.append(_mx)
 
         if archidekt is not None:
-            try:
-                is_brawl = fmt_low == "brawl"
-                src_label = f"Archidekt {label} (community)"
-                for rank, entry in enumerate(archidekt.get_metagame(fmt_low), 1):
-                    work.append(
-                        (
-                            rank,
-                            fmt_low,
-                            label,
-                            "Archidekt",
-                            src_label,
-                            entry,
-                            lambda e=entry, c=archidekt, b=is_brawl: c.get_deck_list(
-                                e.get("deck_id") or e["url"], is_brawl=b
-                            ),
+
+            def _ak() -> list[tuple[int, str, str, str, str, dict, object]]:
+                out = []
+                try:
+                    is_brawl = fmt_low == "brawl"
+                    src_label = f"Archidekt {label} (community)"
+                    for rank, entry in enumerate(archidekt.get_metagame(fmt_low), 1):
+                        out.append(
+                            (
+                                rank,
+                                fmt_low,
+                                label,
+                                "Archidekt",
+                                src_label,
+                                entry,
+                                lambda e=entry, c=archidekt, b=is_brawl: c.get_deck_list(
+                                    e.get("deck_id") or e["url"], is_brawl=b
+                                ),
+                            )
                         )
-                    )
-            except Exception as exc:
-                logger.warning("Archidekt %s search failed: %s", fmt_low, exc)
+                except Exception as exc:
+                    logger.warning("Archidekt %s search failed: %s", fmt_low, exc)
+                return out
+
+            source_tasks.append(_ak)
 
         if mtgazone is not None:
-            try:
-                src_label = f"MTG Arena Zone {label} (tier list)"
-                for rank, entry in enumerate(mtgazone.get_metagame(fmt_low), 1):
-                    work.append(
-                        (
-                            rank,
-                            fmt_low,
-                            label,
-                            "MTG Arena Zone",
-                            src_label,
-                            entry,
-                            lambda e=entry, c=mtgazone: c.get_deck_list(e.get("cache_key") or e["url"]),
+
+            def _az() -> list[tuple[int, str, str, str, str, dict, object]]:
+                out = []
+                try:
+                    src_label = f"MTG Arena Zone {label} (tier list)"
+                    for rank, entry in enumerate(mtgazone.get_metagame(fmt_low), 1):
+                        out.append(
+                            (
+                                rank,
+                                fmt_low,
+                                label,
+                                "MTG Arena Zone",
+                                src_label,
+                                entry,
+                                lambda e=entry, c=mtgazone: c.get_deck_list(e.get("cache_key") or e["url"]),
+                            )
                         )
-                    )
-            except Exception as exc:
-                logger.warning("MTGAZone %s tier list failed: %s", fmt_low, exc)
+                except Exception as exc:
+                    logger.warning("MTGAZone %s tier list failed: %s", fmt_low, exc)
+                return out
+
+            source_tasks.append(_az)
+
+        if len(source_tasks) <= 1:
+            for fn in source_tasks:
+                found.extend(fn())
+        else:
+            with ThreadPoolExecutor(max_workers=len(source_tasks)) as sp:
+                for chunk in sp.map(lambda fn: fn(), source_tasks):
+                    found.extend(chunk)
+        return found
+
+    work: list[tuple[int, str, str, str, str, dict, object]] = []
+    if len(formats) <= 1 or (len(active_sources) == 1 and active_sources[0] == "mtggoldfish"):
+        for fmt in formats:
+            work.extend(_discover_for_format(fmt))
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, len(formats))) as fp:
+            for chunk in fp.map(_discover_for_format, formats):
+                work.extend(chunk)
 
     def _run_item(item):
         rank, fmt_low, label, source_site, src_label, entry, fetch_fn = item
@@ -501,7 +562,7 @@ def load_candidates(
         # Preserve sequential execution for single-source / unit-test callers.
         rows = [_run_item(item) for item in deduped_work]
     else:
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:
             rows = list(pool.map(_run_item, deduped_work))
 
     for row in rows:

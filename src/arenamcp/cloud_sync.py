@@ -73,11 +73,31 @@ def _default_opener(method: str, url: str, body: bytes | None, headers: dict[str
         return 0, f"{type(exc).__name__}: {exc}"
 
 
+def hash_arena_account_id(raw_account_id: str | None) -> str:
+    """Return a privacy-preserving 24-char SHA-256 prefix for an Arena account ID."""
+    raw = str(raw_account_id or "").strip()
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _current_arena_account_hash(arena_account_id: str | None = None) -> str:
+    """Resolve the active Arena account hash without leaking raw Wizards IDs."""
+    raw = str(arena_account_id or "").strip()
+    if not raw:
+        with contextlib.suppress(Exception):
+            from arenamcp.log_utils import get_local_player_id
+
+            raw = str(get_local_player_id() or "").strip()
+    return hash_arena_account_id(raw) if raw else ""
+
+
 def _api_call(
     method: str,
     path: str,
     *,
     payload: dict[str, Any] | None = None,
+    arena_account_id: str | None = None,
     license_key: str | None = None,
     base_url: str | None = None,
     opener: Opener | None = None,
@@ -91,6 +111,9 @@ def _api_call(
     headers.update(get_client_headers())
     if key:
         headers["Authorization"] = f"Bearer {key}"
+        acct_hash = _current_arena_account_hash(arena_account_id)
+        if acct_hash:
+            headers["X-Arena-Account-Id"] = acct_hash
     body = None
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
@@ -404,8 +427,9 @@ def push_sync_payload(
             if cand:
                 acct_raw = str(cand).strip()
                 break
-    if acct_raw:
-        payload["arena_account_id"] = hashlib.sha256(acct_raw.encode("utf-8")).hexdigest()[:24]
+    acct_hash = hash_arena_account_id(acct_raw) if acct_raw else _current_arena_account_hash()
+    if acct_hash:
+        payload["arena_account_id"] = acct_hash
     if matches:
         payload["matches"] = [_serialize_match(m) for m in matches]
     if ranks:
@@ -431,6 +455,7 @@ def push_sync_payload(
         "POST",
         "/v1/sync/push",
         payload=payload,
+        arena_account_id=acct_raw or None,
         license_key=license_key,
         base_url=base_url,
         opener=opener,
@@ -488,6 +513,7 @@ def sync_match_async(record: Any, rank_snapshot: dict[str, Any] | None = None) -
 def upload_replay(
     payload: dict[str, Any],
     *,
+    arena_account_id: str | None = None,
     license_key: str | None = None,
     base_url: str | None = None,
     opener: Opener | None = None,
@@ -497,8 +523,18 @@ def upload_replay(
     if not key:
         return {"ok": False, "error": "No license or trial key configured."}
     base = (base_url or _website_base()).rstrip("/")
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    acct_hash = (
+        hash_arena_account_id(arena_account_id)
+        if arena_account_id
+        else str(payload.get("arena_account_id") or meta.get("arena_account_id") or "").strip()
+        or _current_arena_account_hash()
+    )
+    wire_payload = dict(payload)
+    if acct_hash and not wire_payload.get("arena_account_id"):
+        wire_payload["arena_account_id"] = acct_hash
     raw = gzip.compress(
-        json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+        json.dumps(wire_payload, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
     )
     headers = {
         "Accept": "application/json",
@@ -506,6 +542,8 @@ def upload_replay(
         "Content-Encoding": "gzip",
         "Authorization": f"Bearer {key}",
     }
+    if acct_hash:
+        headers["X-Arena-Account-Id"] = acct_hash
     headers.update(get_client_headers())
     fn = opener or _default_opener
     status, text = fn("POST", f"{base}/v1/replays", raw, headers)

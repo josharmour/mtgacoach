@@ -88,14 +88,17 @@ def _crucias_state(hand: list[dict], *, mulligans: int = 0) -> dict:
     }
 
 
-def test_land_heavy_crucias_deck_defers_to_llm_and_preserves_swamp_on_bottom():
-    """Reported Crucias Brawl bug: 7 lands with Swamp must NOT be auto-mulliganed or have Swamp bottomed."""
+def test_land_heavy_crucias_deck_keeps_covered_colors_and_mulligans_missing_swamp():
+    """Reported Crucias Brawl bug (#6470): 7 lands with Swamp must deterministically KEEP,
+    7 Mountains missing {B} must deterministically MULLIGAN, and Swamp is preserved on bottoming."""
     hand_with_swamp = [_mtn(1), _mtn(2), _mtn(3), _mtn(4), _mtn(5), _mtn(6), _swamp(7)]
     for mulls in (0, 1, 2):
         st = _crucias_state(hand_with_swamp, mulligans=mulls)
         sit = situation(st, mulligans=mulls)
         assert sit.land_heavy_deck is True
-        assert mulligan_verdict(sit) is None
+        verdict = mulligan_verdict(sit)
+        assert verdict is not None and verdict[0] == "keep"
+        assert "Crucias" in verdict[1]
         assert mulligan_fallback_choice(sit)[0] == "keep"
 
     prompt = "\n".join(describe(_crucias_state(hand_with_swamp, mulligans=0)))
@@ -108,8 +111,18 @@ def test_land_heavy_crucias_deck_defers_to_llm_and_preserves_swamp_on_bottom():
     assert any(c.name == "Swamp" for c in kept)
     assert len(bottom) == 1 and bottom[0].name == "Mountain"
 
-    # Opposite control 1: 7 Mountains (no Swamp) flags missing {B} for Crucias.
+    # Opposite control 1: 7 Mountains (no Swamp) deterministically mulligans to dig for {B} at mulls 0..2,
+    # and keeps at mull 4 (keep_size=4) rather than going to 3.
     hand_no_swamp = [_mtn(i) for i in range(1, 8)]
+    for mulls in (0, 1, 2):
+        sit_no_b = situation(_crucias_state(hand_no_swamp, mulligans=mulls), mulligans=mulls)
+        v_no_b = mulligan_verdict(sit_no_b)
+        assert v_no_b is not None and v_no_b[0] == "mulligan"
+        assert "missing" in v_no_b[1]
+    sit_4 = situation(_crucias_state(hand_no_swamp, mulligans=4), mulligans=4)
+    v_4 = mulligan_verdict(sit_4)
+    assert v_4 is not None and v_4[0] == "keep"
+
     prompt_no_b = "\n".join(describe(_crucias_state(hand_no_swamp, mulligans=0)))
     assert "NOT castable from this hand (missing B)" in prompt_no_b
 

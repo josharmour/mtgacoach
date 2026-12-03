@@ -373,7 +373,15 @@ class DecksTab(QWidget):
         builder.show()
         builder.raise_()
         builder.activateWindow()
-        if builder._collection is None:
+        if builder._collection is None and self._collection:
+            builder._collection = dict(self._collection)
+            builder._wildcards = dict(self._wildcards)
+            balance_summary = ", ".join(
+                f"{int(builder._wildcards.get(r) or 0)} {r}" for r in ("common", "uncommon", "rare", "mythic")
+            )
+            builder.balance_label.setText(f"Your wildcard balance: {balance_summary}")
+            builder.browse_without_collection()
+        elif builder._collection is None:
             builder.refresh()
 
     def open_web_builder(self) -> None:

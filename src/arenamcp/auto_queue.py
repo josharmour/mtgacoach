@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import sys
 import threading
@@ -1309,7 +1310,18 @@ class AutoQueueNavigator:
                         "Automatic post-match navigation currently requires native macOS Arena (or the MTGA bridge on Windows)"
                     )
                     return
-                self._controller = NativeMacInput(raise_when_idle_s=FOCUS_WHEN_IDLE_S)
+                multi_arena = (
+                    os.environ.get("MTGACOACH_ALLOW_MULTI_ARENA", "").strip() == "1"
+                    or bool(os.environ.get("MTGACOACH_ARENA_PID", "").strip())
+                )
+                kwargs: dict[str, Any] = {"raise_when_idle_s": FOCUS_WHEN_IDLE_S}
+                if multi_arena:
+                    kwargs["target_pid_fn"] = lambda: getattr(
+                        self._get_bridge() if callable(self._get_bridge) else None,
+                        "_native_pid",
+                        None,
+                    )
+                self._controller = NativeMacInput(**kwargs)
             if not callable(getattr(self._backend, "complete_with_image", None)):
                 self._pause("Auto queue needs a model that accepts screenshots")
                 return

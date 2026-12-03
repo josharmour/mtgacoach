@@ -914,3 +914,151 @@ def test_subtitles_view_is_scrollable_chronological_and_tracks_speakers(panel, q
     qapp.processEvents()
     act = panel.detail_pager.browser.toPlainText()
     assert act.find("Newer notice") < act.find("Older notice")
+
+
+def test_command_deck_inference_telemetry_and_health_pills(panel, qapp):
+    import logging
+
+    from arenamcp.pipe_adapter import _InferenceTelemetryHandler
+
+    emitted: list[dict] = []
+    handler = _InferenceTelemetryHandler(emitted.append)
+    gp_logger = logging.getLogger("arenamcp.game_plan")
+    proxy_logger = logging.getLogger("arenamcp.backends.proxy")
+    gp_logger.addHandler(handler)
+    proxy_logger.addHandler(handler)
+    try:
+        gp_logger.info("Game plan reform (initial turn)")
+        proxy_logger.info(
+            "[PROXY] Request metrics: %r",
+            {
+                "call_class": "background.game_plan",
+                "status": "ok",
+                "total_ms": 7120.4,
+                "reasoning_tokens": 544,
+                "output_tokens": 628,
+                "cached_input_tokens": 5200,
+                "finish_reason": "stop",
+            },
+        )
+        proxy_logger.info(
+            "[PROXY] Request metrics: %r",
+            {
+                "call_class": "decision.typed",
+                "status": "ok",
+                "total_ms": 620.0,
+                "reasoning_tokens": 0,
+                "finish_reason": "stop",
+            },
+        )
+    finally:
+        gp_logger.removeHandler(handler)
+        proxy_logger.removeHandler(handler)
+
+    assert len(emitted) == 3
+    assert emitted[0]["type"] == "inference_metrics"
+    assert emitted[0]["data"]["status"] == "in_flight"
+
+    panel._on_game_state_changed(make_snapshot())
+    panel._on_inference_metrics(emitted[0]["data"])
+    assert "Thinking" in panel.strategy_health_pill.text()
+    assert panel.strategy_health_pill.property("tone") == "accent"
+
+    panel._on_inference_metrics(emitted[1]["data"])
+    assert "7.1s" in panel.strategy_health_pill.text()
+    assert "544t" in panel.strategy_health_pill.text()
+    assert panel.strategy_health_pill.property("tone") == "good"
+
+    # Intentional cancellation (superseded by board change) must NOT flip pill to degraded.
+    panel._on_inference_metrics(
+        {"call_class": "background.game_plan", "status": "in_flight", "reason": "board changed"}
+    )
+    panel._on_inference_metrics(
+        {"call_class": "background.game_plan", "status": "cancelled", "total_ms": 2400.0}
+    )
+    assert panel.strategy_health_pill.property("tone") == "good"
+    assert "degraded" not in panel.strategy_health_pill.text()
+
+    # Opposite control: truncated strategic call flips to warn tone.
+    panel._on_inference_metrics(
+        {"call_class": "background.game_plan", "status": "ok", "finish_reason": "length", "total_ms": 9500.0}
+    )
+    assert panel.strategy_health_pill.property("tone") == "warn"
+    assert "truncated" in panel.strategy_health_pill.text()
+
+    panel._on_inference_metrics(emitted[2]["data"])
+    assert "0.6s fast" in panel.tactical_health_pill.text()
+    assert panel.tactical_health_pill.property("tone") == "good"
+
+    # Tactical intentional cancel must NOT flip tactical pill to degraded.
+    panel._on_inference_metrics(
+        {"call_class": "decision.typed", "status": "cancelled", "total_ms": 500.0}
+    )
+    assert panel.tactical_health_pill.property("tone") == "good"
+
+
+def test_command_deck_unified_stream_and_filters(panel, qapp):
+    from arenamcp.forecast_identity import forecast_key
+
+    snap = make_snapshot()
+    panel._on_game_state_changed(snap)
+    panel._on_game_plan_changed(
+        {
+            "snapshot_key": forecast_key(snap),
+            "plan_status": {"state": "ready", "turn_formed": 3},
+            "win_conditions": ["Trample lethal with Grizzly Bears"],
+            "turn_plan": [
+                {"turn": 3, "land": "Forest", "cast": ["Lightning Bolt"]},
+                {"turn": 4, "attack": ["Grizzly Bears"]},
+            ],
+            "facts": {"role": "aggressor", "search": {}, "lines": []},
+            "outlook": {"pct": 64, "label": "ahead", "tone": "good", "why": ["board +2"]},
+        }
+    )
+    panel._on_advice_received("Cast Lightning Bolt at opponent", "COACH")
+    panel._on_subtitle_line("Going face with Lightning Bolt.", "Play-by-play")
+    qapp.processEvents()
+
+    # Top half shows clean Win % + always-visible turn-plan rows (no clicking Paths).
+    assert panel.strategy_view.outlook_pct_label.text() == "64%"
+    assert "T3: Land Forest" in panel.strategy_view.plan_step_labels[0].text()
+    assert "T4: Attack Grizzly Bears" in panel.strategy_view.plan_step_labels[1].text()
+
+    # Unified stream shows all three event kinds in All mode.
+    all_text = panel.stream_view.toPlainText()
+    assert "Cast Lightning Bolt at opponent" in all_text
+    assert "Going face with Lightning Bolt." in all_text
+    assert "Trample lethal with Grizzly Bears" in all_text
+
+    # Inline filter chips isolate Subtitles vs Plans vs Board.
+    panel.stream_filter_buttons["subtitle"].click()
+    sub_text = panel.stream_view.toPlainText()
+    assert "Going face with Lightning Bolt." in sub_text
+    assert "Cast Lightning Bolt at opponent" not in sub_text
+
+    panel.stream_filter_buttons["board"].click()
+    assert panel.stream_stack.currentWidget() is panel.board_inline_view
+    assert "Lightning Bolt" in panel.board_inline_view.toPlainText()
+
+    panel.stream_filter_buttons["all"].click()
+    assert panel.stream_stack.currentWidget() is panel.stream_view
+
+
+def test_settings_gear_menu_exposes_quick_toggles_and_keeps_clipboard_hotkey(qapp, monkeypatch):
+    from arenamcp.desktop import main_window
+
+    monkeypatch.setattr(main_window.MainWindow, "_start_session", lambda self: None)
+    monkeypatch.setattr(main_window, "WatchdogPingBridge", None)
+    win = main_window.MainWindow()
+    try:
+        gear_menu = win.coach_panel.settings_gear_btn.menu()
+        assert gear_menu is not None
+        labels = [a.text() for a in gear_menu.actions() if a.text()]
+        assert any("Mute Voice" in text for text in labels)
+        assert any("Auto-Concede" in text for text in labels)
+        assert any("Send Bug Report to Discord" in text for text in labels)
+        assert any("Copy Debug Report to Clipboard" in text for text in labels)
+        assert "Ctrl+Shift+C" in win._hotkeys._callbacks
+    finally:
+        win.close()
+        win.deleteLater()

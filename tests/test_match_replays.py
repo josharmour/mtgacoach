@@ -1407,3 +1407,174 @@ def test_enrich_cards_with_scryfall_not_found_and_token_copy(site, monkeypatch) 
     assert enriched["999888"]["img"] == ""
     assert enriched["100661"]["img"] == ""
     assert enriched["n:token_elves"]["img"] == "https://cards.scryfall.io/normal/front/l/e/elves.jpg"
+
+
+def test_linked_arena_account_replays_and_profile_routing_preserve_anonymous_handle(site) -> None:
+    """Single-key multi-Arena routing binds profile settings & replays to each linked account
+    while keeping un-named linked accounts as 'Player #XXXX' by default."""
+    client, db, _app = site
+    import match_bundles
+    import replays
+
+    now = time.time()
+    root_owner = match_bundles.owner_of(PATRON_KEY)
+    acct1_hash = "111111111111111111111111"
+    acct2_hash = "222222222222222222222222"
+
+    # 1. Primary Arena account binds to root_owner and enables replays + custom handle.
+    r1 = client.post(
+        "/v1/sync/push",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct1_hash},
+        json={
+            "arena_account_id": acct1_hash,
+            "matches": [
+                {
+                    "match_id": "m-acct1-1",
+                    "played_at": now - 120,
+                    "result": "win",
+                    "format_name": "Ladder",
+                    "deck_name": "Mono-White Auras",
+                    "autopilot": True,
+                }
+            ],
+        },
+    )
+    assert r1.status_code == 200
+    s1 = client.patch(
+        "/v1/profile/settings",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct1_hash},
+        json={"display_name": "ArmourPrimary", "leaderboard_opt_in": True, "replay_mode": "all"},
+    )
+    assert s1.status_code == 200
+    assert s1.json()["profile"]["display_name"] == "ArmourPrimary"
+
+    # 2. Second Arena account under the same key auto-provisions a linked profile
+    #    that stays anonymous ("Player #XXXX") until the user explicitly opts into a custom name.
+    r2 = client.post(
+        "/v1/sync/push",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct2_hash},
+        json={
+            "arena_account_id": acct2_hash,
+            "matches": [
+                {
+                    "match_id": "m-acct2-new",
+                    "played_at": now - 60,
+                    "result": "win",
+                    "format_name": "Brawl Ladder",
+                    "deck_name": "Elspeth Brawl",
+                    "autopilot": True,
+                },
+                {
+                    "match_id": "m-acct2-legacy",
+                    "played_at": now - 90,
+                    "result": "loss",
+                    "format_name": "Brawl Ladder",
+                    "deck_name": "Elspeth Brawl",
+                    "autopilot": True,
+                },
+            ],
+        },
+    )
+    assert r2.status_code == 200
+
+    me2_anon = client.get(
+        "/v1/profile/me",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct2_hash},
+    )
+    assert me2_anon.status_code == 200
+    prof2 = me2_anon.json()["profile"]
+    assert prof2["owner"] != root_owner
+    assert prof2["display_name"] == ""
+    assert prof2["effective_handle"].startswith("Player #")
+    assert prof2["replay_mode"] == "all"
+
+    # 3. Updating settings from Account 2 edits Account 2 (not Account 1) and never 409s on itself.
+    s2 = client.patch(
+        "/v1/profile/settings",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct2_hash},
+        json={"display_name": "ArmourAlt", "leaderboard_opt_in": True, "replay_mode": "all"},
+    )
+    assert s2.status_code == 200
+    assert s2.json()["profile"]["display_name"] == "ArmourAlt"
+    # Re-saving the same handle on Account 2 succeeds (no spurious 409) and leaves Account 1 untouched.
+    s2_again = client.patch(
+        "/v1/profile/settings",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct2_hash},
+        json={"display_name": "ArmourAlt"},
+    )
+    assert s2_again.status_code == 200
+    me1_check = client.get(
+        "/v1/profile/me",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct1_hash},
+    )
+    assert me1_check.json()["profile"]["display_name"] == "ArmourPrimary"
+
+    # 4. Replay uploaded with Account 2's arena_account_id stores directly under child_owner.
+    up2 = client.post(
+        "/v1/replays",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct2_hash},
+        json=_sample_replay_payload("m-acct2-new"),
+    )
+    assert up2.status_code == 200
+    share_new = up2.json()["share_id"]
+    with db.get_db() as conn:
+        row_new = conn.execute(
+            "SELECT owner FROM match_replays WHERE share_id = ?", (share_new,)
+        ).fetchone()
+    assert row_new["owner"] == prof2["owner"]
+
+    # 5. Legacy replay uploaded under root_owner (no arena_account_id) STILL attaches to Account 2's match list.
+    up_legacy = client.post(
+        "/v1/replays",
+        headers=_auth(PATRON_KEY),
+        json=_sample_replay_payload("m-acct2-legacy"),
+    )
+    assert up_legacy.status_code == 200
+    share_legacy = up_legacy.json()["share_id"]
+
+    me2_after = client.get(
+        "/v1/profile/me",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct2_hash},
+    ).json()
+    by_mid = {m["match_id"]: m for m in me2_after["recent_matches"]}
+    assert by_mid["m-acct2-new"]["replay_url"] == f"/matches/{share_new}"
+    assert by_mid["m-acct2-legacy"]["replay_url"] == f"/matches/{share_legacy}"
+
+    # 6. Opposite privacy controls:
+    # (a) Clearing display_name reverts to "Player #XXXX".
+    s2_clear = client.patch(
+        "/v1/profile/settings",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct2_hash},
+        json={"display_name": "", "replay_mode": "off"},
+    )
+    assert s2_clear.status_code == 200
+    assert s2_clear.json()["profile"]["effective_handle"].startswith("Player #")
+    # (b) With replay_mode="off", new replay upload on Account 2 is skipped, and public lookup omits replays.
+    up_skip = client.post(
+        "/v1/replays",
+        headers={**_auth(PATRON_KEY), "X-Arena-Account-Id": acct2_hash},
+        json=_sample_replay_payload("m-acct2-skipped"),
+    )
+    assert up_skip.status_code == 200
+    assert up_skip.json().get("skipped") is True
+    with db.get_db() as conn:
+        pub_links = replays.lookup_match_replay_links(
+            conn,
+            prof2["owner"],
+            [{"match_id": "m-acct2-new", "autopilot": True}],
+            is_patron=True,
+            replay_mode="off",
+            include_private=False,
+        )
+    assert pub_links == {}
+    # (c) Unrelated owner never sees linked replays.
+    with db.get_db() as conn:
+        other_links = replays.lookup_match_replay_links(
+            conn,
+            "unrelated_owner99",
+            [{"match_id": "m-acct2-new", "autopilot": True}],
+            is_patron=True,
+            replay_mode="all",
+            include_private=True,
+        )
+    assert other_links == {}

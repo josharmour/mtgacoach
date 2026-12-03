@@ -717,3 +717,66 @@ def test_unicode_decimal_digits_are_not_canonical_game_suffixes(monkeypatch, tmp
             unicode_record_id, "win", {"match_id": "match-A", "opponent_name": "ActualOpponent"}
         )
         assert rec.local_account_id == NEW_ACCOUNT_ID, repr(unicode_record_id)
+
+
+def test_get_local_player_id_caches_and_scans_incrementally_without_rereading(monkeypatch, tmp_path):
+    """Reported VM stall fix: repeated calls hit stat cache; appends scan only the delta; rotation invalidates."""
+    log_path = tmp_path / "Player.log"
+    initial = (
+        LOGIN_BLOCK_TEMPLATE.format(
+            ts="[11/9/2026 8:02:11 PM]",
+            client_id=OLD_ACCOUNT_ID,
+            screen_name="OldAccount",
+        )
+        + ("match log noise line\n" * 60000)  # >1.2 MiB (> 1 scan chunk)
+    )
+    log_path.write_text(initial, encoding="utf-8")
+    monkeypatch.setattr("arenamcp.log_utils.PLAYER_LOG_PATH", str(log_path))
+    monkeypatch.setattr("arenamcp.log_utils._PLAYER_ID_CACHE", None)
+
+    ranges: list[tuple[int, int]] = []
+    real_scan = log_utils._scan_player_id_range
+
+    def _spy_scan(path, start_offset, end_offset):
+        ranges.append((start_offset, end_offset))
+        return real_scan(path, start_offset, end_offset)
+
+    monkeypatch.setattr("arenamcp.log_utils._scan_player_id_range", _spy_scan)
+
+    # 1. Cold start scans once and resolves OLD_ACCOUNT_ID.
+    assert get_local_player_id() == OLD_ACCOUNT_ID
+    assert len(ranges) == 1 and ranges[0][0] == 0
+
+    # 2. Repeated call on unchanged file hits stat cache (zero reads).
+    assert get_local_player_id() == OLD_ACCOUNT_ID
+    assert len(ranges) == 1
+
+    # 3. Normal match traffic appended -> scans ONLY the appended delta (+ overlap), not from 0.
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write("extra combat event line\n" * 10)
+    assert get_local_player_id() == OLD_ACCOUNT_ID
+    assert len(ranges) == 2 and ranges[1][0] > 0
+
+    # 4. Opposite control: mid-session account switch appended -> detected immediately!
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(
+            LOGIN_BLOCK_TEMPLATE.format(
+                ts="[11/9/2026 11:15:07 PM]",
+                client_id=NEW_ACCOUNT_ID,
+                screen_name="NewAccount",
+            )
+        )
+    assert get_local_player_id() == NEW_ACCOUNT_ID
+    assert len(ranges) == 3 and ranges[2][0] > 0
+
+    # 5. Truncated/rotated log -> invalidates cache and re-scans from 0.
+    log_path.write_text(
+        LOGIN_BLOCK_TEMPLATE.format(
+            ts="[11/10/2026 8:00:00 AM]",
+            client_id=OLD_ACCOUNT_ID,
+            screen_name="OldAccount",
+        ),
+        encoding="utf-8",
+    )
+    assert get_local_player_id() == OLD_ACCOUNT_ID
+    assert len(ranges) == 4 and ranges[3][0] == 0

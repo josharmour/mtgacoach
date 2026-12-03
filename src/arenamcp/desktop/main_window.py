@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -369,6 +370,80 @@ class MainWindow(QMainWindow):
         docs_act = help_menu.addAction("Online Documentation")
         docs_act.triggered.connect(lambda: open_url("https://mtgacoach.com"))
 
+        # Single Settings gear button menu: surfaces every menu toggle and tool
+        # in one instant-popup menu right inside the Command Deck header.
+        gear_menu = QMenu(self)
+        gear_menu.setToolTipsVisible(True)
+
+        mute_voice_act = QAction("Mute Voice", self)
+        mute_voice_act.setCheckable(True)
+        mute_voice_act.setChecked(bool(getattr(self._session, "_muted", False)))
+        mute_voice_act.triggered.connect(lambda _checked=False: self._session.toggle_mute())
+
+        def _sync_mute_action(key: str, value: str) -> None:
+            if key == "MUTE":
+                mute_voice_act.setChecked(value.strip().lower() in {"on", "muted", "true"})
+
+        self._session.statusChanged.connect(_sync_mute_action)
+        self._mute_voice_action = mute_voice_act
+
+        gear_menu.addAction(mute_voice_act)
+        gear_menu.addAction(aoa_act)
+        gear_menu.addAction(concede_act)
+        gear_menu.addAction(oops_act)
+        gear_menu.addAction(commentary_act)
+        gear_menu.addAction(research_act)
+        gear_menu.addAction(share_logs_act)
+        gear_menu.addAction(debug_logging_act)
+        gear_menu.addSeparator()
+        gear_menu.addAction(decks_act)
+        gear_menu.addAction(perf_act)
+        gear_menu.addAction(lb_act)
+        gear_menu.addAction(repair_act)
+        gear_menu.addAction(preview_act)
+        gear_menu.addAction(web_profile_act)
+        gear_menu.addSeparator()
+        gear_menu.addAction(advice_act)
+        gear_menu.addAction(replay_act)
+        if is_mac:
+            gear_menu.addAction(stop_autoplay_act)
+        gear_menu.addAction(reload_act)
+        gear_menu.addAction(restart_act)
+        # Share QActions (Qt-safe), never share QMenu widget instances across parents.
+        gear_guards_menu = gear_menu.addMenu("Autopilot Guards")
+        gear_guards_menu.setToolTipsVisible(True)
+        for kind, actions in getattr(self, "_guard_actions", {}).items():
+            sub_title = kind.replace("_", " ").title()
+            sub = gear_guards_menu.addMenu(sub_title)
+            for act in actions.values():
+                sub.addAction(act)
+        if getattr(self, "_restore_guards_action", None) is not None:
+            gear_guards_menu.addSeparator()
+            gear_guards_menu.addAction(self._restore_guards_action)
+        gear_theme_menu = gear_menu.addMenu("Theme")
+        for act in self._theme_actions.values():
+            gear_theme_menu.addAction(act)
+        if is_mac:
+            gear_menu.addSeparator()
+            gear_menu.addAction(screen_act)
+            gear_menu.addAction(permissions_act)
+        gear_menu.addSeparator()
+        gear_menu.addAction(copy_debug_act)
+        gear_menu.addAction(debug_act)
+        gear_menu.addAction(discord_bug_act)
+        gear_menu.addSeparator()
+        gear_menu.addAction(keys_act)
+        gear_menu.addAction(contact_act)
+        gear_menu.addAction(docs_act)
+
+        self._settings_gear_menu = gear_menu
+        if hasattr(self.coach_panel, "settings_gear_btn"):
+            self.coach_panel.settings_gear_btn.setMenu(gear_menu)
+        if not is_mac:
+            # Non-macOS windows hide the redundant top menu bar in favor of
+            # the single Command Deck ⚙ button (macOS keeps its native top bar).
+            menu_bar.setVisible(False)
+
     def _shortcut_rows(self) -> list[tuple[str, str]]:
         mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
         rows = [
@@ -416,6 +491,7 @@ class MainWindow(QMainWindow):
         from arenamcp.guard_settings import GUARD_DEFAULTS, GUARD_LABELS, MODE_LABELS, setting_mode
 
         guards_menu = tools_menu.addMenu("Autopilot Guards")
+        self._guards_menu = guards_menu
         guards_menu.setToolTipsVisible(True)
         self._guard_actions: dict[str, dict[str, QAction]] = {}
         for kind, (title, tip) in GUARD_LABELS.items():
@@ -439,6 +515,7 @@ class MainWindow(QMainWindow):
             self._guard_actions[kind] = actions
         guards_menu.addSeparator()
         restore_act = guards_menu.addAction("Restore Recommended Settings")
+        self._restore_guards_action = restore_act
         restore_act.setToolTip("Clears your choices so every guard follows its recommended mode.")
         restore_act.triggered.connect(self._restore_recommended_guards)
 
@@ -777,12 +854,12 @@ class MainWindow(QMainWindow):
         screen = self.screen() or QGuiApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
-            width = 320
-            height = max(600, avail.height() - 60)
+            width = min(480, max(320, avail.width() - 40))
+            height = max(650, min(860, avail.height() - 60))
             self.resize(width, height)
             self.move(avail.right() - width - 16, avail.top() + 24)
         else:
-            self.resize(320, 900)
+            self.resize(480, 780)
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)

@@ -159,7 +159,7 @@ def _check_no_pii_keys(value: Any) -> None:
 # (owner digest), rolling 24 h count plus a minimum interval between
 # lookups, both 429 + Retry-After.
 QUOTA_WINDOW_S = 86400.0
-MAX_LOOKUPS_PER_DAY = 1000
+MAX_LOOKUPS_PER_DAY = 5000
 MIN_LOOKUP_INTERVAL_S = 1.0
 
 

@@ -8,8 +8,8 @@ This runbook records the post-December-2026 flywheel plan for training and quali
 
 Wait **2–3 days** after shipping the Dual-`31B` MTP + Strategic Isolation + Flywheel Runtime batch (`v4.0.243+`), then verify all four gates before labeling:
 
-1. **Clean post-cutover match bundles:** At least **300–500 new match bundles** recorded *after* GPU 0 (tactical, thinking OFF) / GPU 1 (strategic, thinking ON) isolation and client `GamePlan` preemption fixes shipped. Filter strictly by bundle timestamp / client version so pre-cutover blackout games are excluded.
-2. **Strategic thinking verified healthy in live traces:** `background.game_plan` completion rate `>= 90%` with thinking ON on GPU 1, and `decision.*` tactical error rate `< 0.5%` on GPU 0.
+1. **Clean post-cutover match bundles:** At least **300–500 new match bundles** recorded *after* GPU 0 (`current-tactical`, routine thinking OFF + pivotal thinking ON capped at `64–256` tok) / GPU 1 (`current-strategic`, `GamePlan` thinking ON capped at `1,024` tok via native vLLM `thinking_token_budget`) isolation and client `GamePlan` preemption fixes shipped. Filter strictly by bundle timestamp / client version so pre-cutover blackout games are excluded.
+2. **Strategic & pivotal thinking verified healthy in live traces:** `background.game_plan` completion rate `>= 90%` with thinking ON (`<= 1,024` reasoning tokens, `0%` truncation) on GPU 1, pivotal `decision.*` honoring `64–256`-token bounded thinking on GPU 0, and `decision.*` tactical error rate `< 0.5%`. **Never disable thinking on strategic or pivotal calls** — use native `thinking_token_budget` to bound latency.
 3. **Frozen eval holdout integrity (`600` cases):** Confirm `b3_holdout_ids.json` contains **all `600` frozen eval `case_id`s** (`B3` 200 + `B3-v2` 200 + `B3-v3` 200, plus `S1` and `A1`). **Never train or distill on any case or match in the frozen holdout suites.**
 4. **Nightly flywheel artifacts healthy:** Confirm `value_model_v1.json`, `meta_ranges_v1.json`, and `empirical_studies_v1.json` are regenerating and publishing cleanly via `/v1/flywheel/bundle`, and `CardFacts` backlog drain is advancing cleanly.
 

@@ -103,6 +103,7 @@ class CoachSession(QObject):
     # Transient backend health (ok/degraded/down) from the engine (#215):
     # rendered as a small status line, never as the startup card.
     backendHealthChanged = Signal(dict)
+    inferenceMetricsChanged = Signal(dict)
     autopilotBugStatusChanged = Signal(dict)
     spokenLine = Signal(str)
     subtitleLine = Signal(str, str)  # text, speaker label
@@ -1062,6 +1063,11 @@ class CoachSession(QObject):
                 snap = {k: v for k, v in event.items() if k != "type"}
             self._last_backend_health = dict(snap)
             self.backendHealthChanged.emit(dict(snap))
+
+        elif ev_type == "inference_metrics":
+            metrics = event.get("data")
+            if isinstance(metrics, dict):
+                self.inferenceMetricsChanged.emit(dict(metrics))
 
         elif ev_type == "autopilot_bug_status":
             status = event.get("data", event)

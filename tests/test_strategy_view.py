@@ -278,7 +278,8 @@ def test_companion_fits_without_scroll_or_overlapping_controls(qapp, width, heig
         assert panel.size().height() == height
         assert not panel.findChildren(QScrollArea)
         assert panel.strategy_view.scale.height() <= 36
-        assert panel.strategy_view.height() <= 85
+        assert panel.strategy_view.height() <= 130
+        assert len(panel.strategy_view.plan_step_labels) == 3
         assert panel.rank_strip.isVisible()
         controls = [w for w in panel.findChildren(QPushButton) if w.isVisible() and w.window() == panel]
         rects = [w.rect().translated(w.mapTo(panel, QPoint())) for w in controls]
@@ -429,17 +430,7 @@ def test_footer_and_workspace_stay_put_across_updates_and_themes(qapp, monkeypat
     [("dark", None), ("light", "DejaVu Sans"), ("high-contrast", "Arial")],
 )
 def test_resize_reveals_context_but_live_updates_do_not(qapp, palette, font_family):
-    """Only the viewport budget discloses overview context; live data never does.
-
-    Regression for CI run 43177283352: the old fixture assumed a 320x650
-    window hid overview labels, but under native 9pt fonts every label
-    legitimately fits there after the bounded spacing fix. Constrain the
-    viewport from measured native budgets instead of assuming a
-    font-dependent window height: shrink the window by exactly the
-    workspace surplus above one funded label plus half of the next label's
-    budget, so the production disclosure rule must withhold the rest, then
-    enlarge and require strict disclosure.
-    """
+    """Unified Command Deck: live updates never reshuffle layout; resizing expands the Match Stream."""
     from PySide6.QtGui import QFont
 
     theme.apply_theme(qapp, palette)
@@ -454,37 +445,25 @@ def test_resize_reveals_context_but_live_updates_do_not(qapp, palette, font_fami
         panel._on_game_state_changed(state)
         qapp.processEvents()
         qapp.processEvents()
-        labels = (panel.overview_board, panel.overview_reason, panel.overview_event)
-        # Native budgets of the production disclosure rule (_fit_overview):
-        # each laid-out label plus its fixed spacing slot, and the fixed
-        # reserve held back from the workspace.
-        budgets = [label.height() + 6 for label in labels]
-        reserve = 45
-        big_workspace = panel.workspace.height()
-        assert big_workspace - reserve >= sum(budgets)
-        assert all(label.isVisible() for label in labels)
+        big_stream_h = panel.stream_view.height()
+        assert big_stream_h > 100
 
-        # Fund exactly the first label plus half of the second: shrinking
-        # the window by the workspace surplus leaves too little for the
-        # next label while keeping a half-budget margin on both sides of
-        # the cutoff, whatever font rendered the labels.
-        target_remaining = budgets[0] + budgets[1] // 2
-        shrink_by = big_workspace - reserve - target_remaining
-        assert shrink_by > 0
-        panel.resize(690, 900 - shrink_by)
+        panel.resize(690, 680)
         qapp.processEvents()
         qapp.processEvents()
-        # Layout rounding can shift the achieved workspace by a pixel or
-        # two; require it to land inside the intended funding window,
-        # which keeps a half-budget margin on both sides of the cutoff.
-        remaining = panel.workspace.height() - reserve
-        assert budgets[0] <= remaining < budgets[0] + budgets[1]
-        small = [label.isVisible() for label in labels]
-        assert small == [True, False, False]
+        small_stream_h = panel.stream_view.height()
+        assert small_stream_h < big_stream_h
 
-        # Live data updates must neither reveal nor reshuffle the
-        # constrained overview; only the viewport decides disclosure.
-        before = [label.geometry() for label in labels]
+        # Live data updates must never reshuffle fixed Command Deck geometry.
+        watched = (
+            panel.header_row,
+            panel.inference_strip,
+            panel.now_card,
+            panel.strategy_view,
+            panel.workspace,
+            panel.primary_controls,
+        )
+        before = [w.geometry() for w in watched]
         for iteration in range(4):
             changed = deepcopy(state)
             changed["battlefield"][0]["power"] += iteration
@@ -492,28 +471,19 @@ def test_resize_reveals_context_but_live_updates_do_not(qapp, palette, font_fami
             plan = forecast(changed)
             plan["facts"]["role_reason"] = "A long explanation " * 80
             panel._on_game_plan_changed(plan)
+            panel._on_advice_received(f"Play turn {iteration} threat", "COACH")
+            panel._on_subtitle_line(f"Spoken line {iteration}", "Play-by-play")
             qapp.processEvents()
-            assert [label.isVisible() for label in labels] == small
-            assert [label.geometry() for label in labels] == before
-            for label in labels:
-                rect = label.rect().translated(label.mapTo(panel, QPoint()))
-                assert panel.rect().contains(rect), label.objectName()
+            assert [w.geometry() for w in watched] == before
+            for widget in watched:
+                rect = widget.rect().translated(widget.mapTo(panel, QPoint()))
+                assert panel.rect().contains(rect), widget.objectName()
 
-        # Enlarging the viewport must disclose the withheld context.
+        # Enlarging the viewport expands the scrollable Match Stream cleanly.
         panel.resize(690, 900)
         qapp.processEvents()
         qapp.processEvents()
-        large = [label.isVisible() for label in labels]
-        assert large == [True, True, True]
-        assert sum(large) > sum(small)
-        changed = deepcopy(state)
-        changed["battlefield"][0]["power"] += 99
-        panel._on_game_state_changed(changed)
-        qapp.processEvents()
-        assert [label.isVisible() for label in labels] == large
-        for label in labels:
-            rect = label.rect().translated(label.mapTo(panel, QPoint()))
-            assert panel.rect().contains(rect), label.objectName()
+        assert panel.stream_view.height() > small_stream_h
     finally:
         panel.close()
         panel.deleteLater()

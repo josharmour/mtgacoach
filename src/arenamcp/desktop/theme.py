@@ -256,7 +256,9 @@ def apply_theme(app: QApplication, theme_name: str | None) -> str:
 
     t = tokens_for(theme)
     _CURRENT = t
-    app.setStyle("Fusion")
+    current_style = app.style()
+    if current_style is None or current_style.objectName().lower() != "fusion":
+        app.setStyle("Fusion")
     app.setPalette(_build_palette(t))
     app.setStyleSheet(build_stylesheet(t))
 
@@ -364,8 +366,9 @@ def block(
 def repolish(widget: QWidget) -> None:
     """Re-evaluate stylesheet rules after a dynamic property changed."""
     style = widget.style()
-    style.unpolish(widget)
-    style.polish(widget)
+    if style is not None and hasattr(style, "unpolish") and hasattr(style, "polish"):
+        style.unpolish(widget)
+        style.polish(widget)
     widget.update()
 
 

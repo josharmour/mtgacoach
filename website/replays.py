@@ -2131,20 +2131,29 @@ def lookup_match_replay_links(
     effective_mode = profiles.normalize_replay_mode(replay_mode, is_patron=is_patron)
     match_ap_map = {str(m.get("match_id") or ""): m.get("autopilot") for m in matches}
 
+    # Include linked Arena accounts under the same Patron key so replays uploaded
+    # before account-specific routing (or under a sibling linked owner) still attach.
+    linked_owners = profiles.get_linked_owners(conn, owner)
+    search_owners = [owner] + [lo for lo in linked_owners if lo != owner]
+    oph = ",".join("?" for _ in search_owners)
+
     try:
         rows = conn.execute(
             f"""
-            SELECT match_id, share_id, tier, bug_id, autopilot
+            SELECT owner, match_id, share_id, tier, bug_id, autopilot
             FROM match_replays
-            WHERE owner = ? AND match_id IN ({ph})
+            WHERE owner IN ({oph}) AND match_id IN ({ph})
             """,
-            [owner, *match_ids],
+            [*search_owners, *match_ids],
         ).fetchall()
     except sqlite3.OperationalError:
         return {}
 
-    for r in rows:
+    rows_sorted = sorted(rows, key=lambda r: (0 if str(r["owner"]) == owner else 1))
+    for r in rows_sorted:
         mid = str(r["match_id"])
+        if mid in out:
+            continue
         ap = match_ap_map.get(mid)
         if ap is None and r["autopilot"] is not None:
             ap = bool(r["autopilot"])
@@ -2163,15 +2172,21 @@ def lookup_match_replay_links(
         if missing:
             mph = ",".join("?" for _ in missing)
             try:
-                for br in conn.execute(
+                bundle_rows = conn.execute(
                     f"""
-                    SELECT match_id, autopilot_enabled
+                    SELECT owner, match_id, autopilot_enabled
                     FROM match_bundles
-                    WHERE owner = ? AND match_id IN ({mph})
+                    WHERE owner IN ({oph}) AND match_id IN ({mph})
                     """,
-                    [owner, *missing],
-                ).fetchall():
+                    [*search_owners, *missing],
+                ).fetchall()
+                bundle_rows_sorted = sorted(
+                    bundle_rows, key=lambda br: (0 if str(br["owner"]) == owner else 1)
+                )
+                for br in bundle_rows_sorted:
                     mid = str(br["match_id"])
+                    if mid in out:
+                        continue
                     ap = match_ap_map.get(mid)
                     if ap is None and br["autopilot_enabled"] is not None:
                         ap = bool(br["autopilot_enabled"])
@@ -2215,15 +2230,27 @@ async def api_upload_replay(request: Request, auth: dict = Depends(match_bundles
         raise HTTPException(400, "Replay payload must be a JSON object")
 
     _record_client_telemetry(request, auth["license_key"])
-    owner = match_bundles.owner_of(auth["license_key"])
+    root_owner = match_bundles.owner_of(auth["license_key"])
     match_id = str(body.get("match_id") or "").strip()[:120]
     if not match_id:
         raise HTTPException(422, "match_id is required")
 
     meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
     autopilot = meta.get("autopilot")
+    arena_account_id = str(
+        body.get("arena_account_id")
+        or meta.get("arena_account_id")
+        or request.headers.get("X-Arena-Account-Id")
+        or ""
+    ).strip()[:64]
 
     with _get_db().get_db() as conn:
+        owner = profiles.resolve_sync_target_owner(
+            conn,
+            root_owner,
+            arena_account_id,
+            auth_source=auth["source"],
+        )
         prof = profiles.ensure_profile(conn, owner, auth_source=auth["source"])
         is_patron = bool(prof.get("is_patron")) or auth["source"] == "subscriber"
         effective_mode = profiles.normalize_replay_mode(prof.get("replay_mode"), is_patron=is_patron)
@@ -2258,12 +2285,17 @@ async def resolve_bundle_replay(owner: str, match_id: str, request: Request):
     clean_mid = match_id.strip()[:120]
 
     with _get_db().get_db() as conn:
+        linked_owners = profiles.get_linked_owners(conn, clean_owner)
+        search_owners = [clean_owner] + [lo for lo in linked_owners if lo != clean_owner]
+        oph = ",".join("?" for _ in search_owners)
+
         existing = conn.execute(
-            "SELECT share_id FROM match_replays WHERE owner = ? AND match_id = ?",
-            (clean_owner, clean_mid),
-        ).fetchone()
+            f"SELECT owner, share_id FROM match_replays WHERE owner IN ({oph}) AND match_id = ?",
+            [*search_owners, clean_mid],
+        ).fetchall()
         if existing:
-            return RedirectResponse(url=f"/matches/{existing['share_id']}", status_code=302)
+            existing_sorted = sorted(existing, key=lambda r: (0 if str(r["owner"]) == clean_owner else 1))
+            return RedirectResponse(url=f"/matches/{existing_sorted[0]['share_id']}", status_code=302)
 
         prof = conn.execute(
             "SELECT is_patron, replay_mode FROM player_profiles WHERE owner = ?",
@@ -2275,10 +2307,15 @@ async def resolve_bundle_replay(owner: str, match_id: str, request: Request):
         if effective_mode == "off":
             raise HTTPException(404, "Replay not available")
 
-        br = conn.execute(
-            "SELECT * FROM match_bundles WHERE owner = ? AND match_id = ? ORDER BY received_at DESC LIMIT 1",
-            (clean_owner, clean_mid),
-        ).fetchone()
+        br_rows = conn.execute(
+            f"SELECT * FROM match_bundles WHERE owner IN ({oph}) AND match_id = ? ORDER BY received_at DESC",
+            [*search_owners, clean_mid],
+        ).fetchall()
+        br = (
+            sorted(br_rows, key=lambda r: (0 if str(r["owner"]) == clean_owner else 1))[0]
+            if br_rows
+            else None
+        )
         if not br or not br["path"]:
             raise HTTPException(404, "Match bundle not found")
 

@@ -2,8 +2,19 @@ import json
 import logging
 import os
 import re
+import threading
 
 logger = logging.getLogger(__name__)
+
+_AUTH_RESPONSE_BYTES = b"authenticateResponse"
+_AUTH_CLIENT_ID_RE = re.compile(r'"authenticateResponse"\s*:\s*\{[^}]*"clientId"\s*:\s*"([^"]+)"')
+_LOGIN_MARKER = "[Accounts - Login] Logged in successfully"
+_SCAN_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming window (avoids loading 200+ MB logs into RAM)
+_SCAN_OVERLAP_BYTES = 8192
+
+_PLAYER_ID_CACHE_LOCK = threading.Lock()
+# (path, st_ino, st_dev, scanned_offset, st_mtime_ns, client_id)
+_PLAYER_ID_CACHE: tuple[str, int, int, int, int, str | None] | None = None
 
 
 def _resolve_player_log_path() -> str:
@@ -128,14 +139,59 @@ def bind_match_account_from_room(
         bind_match_account(key, str(current_login))
 
 
+def _extract_player_id_from_text(content: str) -> tuple[str | None, str]:
+    """Extract the most recent local clientId from a decoded log window."""
+    marker_idx = content.rfind(_LOGIN_MARKER)
+    if marker_idx != -1:
+        match = _AUTH_CLIENT_ID_RE.search(content, marker_idx)
+        if match:
+            return match.group(1), "most recent login"
+
+    last_match = None
+    for match in _AUTH_CLIENT_ID_RE.finditer(content):
+        last_match = match
+    if last_match:
+        return last_match.group(1), "last authenticateResponse"
+    return None, ""
+
+
+def _scan_player_id_range(path: str, start_offset: int, end_offset: int) -> tuple[str | None, str]:
+    """Scan ``[start_offset, end_offset)`` backwards in bounded binary chunks.
+
+    Uses a fast C-level ``b"authenticateResponse"`` substring check per 1 MiB
+    chunk so 200+ MB Arena logs never get slurped into RAM or regex-scanned in
+    full on the coaching thread.
+    """
+    if end_offset <= start_offset:
+        return None, ""
+    with open(path, "rb") as f:
+        pos = end_offset
+        trailing = b""
+        while pos > start_offset:
+            read_start = max(start_offset, pos - _SCAN_CHUNK_BYTES)
+            f.seek(read_start)
+            chunk = f.read(pos - read_start)
+            window = chunk + trailing
+            if _AUTH_RESPONSE_BYTES in window:
+                text = window.decode("utf-8", errors="ignore")
+                found, source = _extract_player_id_from_text(text)
+                if found:
+                    return found, source
+            trailing = chunk[:_SCAN_OVERLAP_BYTES]
+            pos = read_start
+    return None, ""
+
+
 def get_local_player_id():
     """Scans Player.log for the AuthenticateResponse to find the local user ID.
 
     Order of precedence:
     1. MTGA_PLAYER_ID environment variable
     2. settings.json "player_id" value
-    3. Scanned value from Player.log
+    3. Scanned value from Player.log (incrementally cached by file offset/stat)
     """
+    global _PLAYER_ID_CACHE
+
     # 1. Environment Variable
     env_id = os.environ.get("MTGA_PLAYER_ID")
     if env_id:
@@ -154,42 +210,52 @@ def get_local_player_id():
     except Exception as e:
         logger.warning(f"Failed to check settings for player_id: {e}")
 
-    # 3. Log Scan
-    if not os.path.exists(PLAYER_LOG_PATH):
-        logger.error(f"Player.log not found at {PLAYER_LOG_PATH}")
+    # 3. Log Scan (stat-cached + incremental tail delta + bounded backward chunks)
+    log_path = PLAYER_LOG_PATH
+    try:
+        st = os.stat(log_path)
+    except OSError:
+        logger.error(f"Player.log not found at {log_path}")
         return None
 
+    size = st.st_size
+    mtime_ns = st.st_mtime_ns
+    ino = getattr(st, "st_ino", 0)
+    dev = getattr(st, "st_dev", 0)
+
+    with _PLAYER_ID_CACHE_LOCK:
+        cached = _PLAYER_ID_CACHE
+        if cached is not None:
+            c_path, c_ino, c_dev, c_off, c_mtime, c_id = cached
+            same_file = c_path == log_path and c_ino == ino and c_dev == dev
+            if same_file and size == c_off and mtime_ns == c_mtime:
+                return c_id
+        else:
+            same_file = False
+            c_off = 0
+            c_id = None
+
     try:
-        # Regex to capture clientId from AuthenticateResponse structure
-        # Matches: "authenticateResponse": { "clientId": "X", ... }
-        # Handles potential whitespace and newlines
-        pattern = re.compile(r'"authenticateResponse"\s*:\s*\{[^}]*"clientId"\s*:\s*"([^"]+)"')
+        if same_file and size > c_off:
+            # Incremental append: scan only the newly written bytes (+ overlap)
+            # so mid-session account switches are caught immediately in <1 ms.
+            delta_start = max(0, c_off - _SCAN_OVERLAP_BYTES)
+            found, source = _scan_player_id_range(log_path, delta_start, size)
+            if found:
+                if found != c_id:
+                    logger.info(f"Found Local Player ID via Regex ({source}): {found}")
+                result = found
+            else:
+                result = c_id
+        else:
+            found, source = _scan_player_id_range(log_path, 0, size)
+            if found:
+                logger.info(f"Found Local Player ID via Regex ({source}): {found}")
+            result = found
 
-        with open(PLAYER_LOG_PATH, encoding="utf-8", errors="ignore") as f:
-            content = f.read()
-
-        # Player.log accumulates across sessions and account switches, so the
-        # FIRST authenticateResponse in the file can belong to an account that
-        # logged out long ago. The local player is whoever logged in most
-        # recently: prefer the clientId that follows the last
-        # "[Accounts - Login] Logged in successfully" marker, and fall back to
-        # the last authenticateResponse anywhere in the file.
-        login_marker = "[Accounts - Login] Logged in successfully"
-        marker_idx = content.rfind(login_marker)
-        if marker_idx != -1:
-            match = pattern.search(content, marker_idx)
-            if match:
-                client_id = match.group(1)
-                logger.info(f"Found Local Player ID via Regex (most recent login): {client_id}")
-                return client_id
-
-        last_match = None
-        for match in pattern.finditer(content):
-            last_match = match
-        if last_match:
-            client_id = last_match.group(1)
-            logger.info(f"Found Local Player ID via Regex (last authenticateResponse): {client_id}")
-            return client_id
+        with _PLAYER_ID_CACHE_LOCK:
+            _PLAYER_ID_CACHE = (log_path, ino, dev, size, mtime_ns, result)
+        return result
 
     except Exception as e:
         logger.error(f"Error scanning for local player ID: {e}")

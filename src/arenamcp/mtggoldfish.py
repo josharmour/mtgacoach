@@ -83,6 +83,7 @@ class MTGGoldfishClient:
     def __init__(self) -> None:
         """Initialize the client."""
         self._cache = FileCache(CACHE_DIR, CACHE_DURATION)
+        self._deck_403_count = 0
         self.headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -232,10 +233,16 @@ class MTGGoldfishClient:
                         pass
                 return cached
 
+        is_budget_deck_url = "/deck/" in urlsplit(url).path
+        if is_budget_deck_url and getattr(self, "_deck_403_count", 0) >= 2:
+            return {"mainboard": [], "sideboard": [], "error": "MTGGoldfish /deck/ blocked (403)"}
+
         logger.info(f"Scraping deck list from {url}...")
 
         try:
             response = requests.get(url, headers=self.headers, timeout=10)
+            if getattr(response, "status_code", 200) == 403 and is_budget_deck_url:
+                self._deck_403_count = getattr(self, "_deck_403_count", 0) + 1
             response.raise_for_status()
 
             soup = BeautifulSoup(response.content, "html.parser")

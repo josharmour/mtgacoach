@@ -350,3 +350,44 @@ def test_backfill_from_local_pushes_history_ranks_and_decks(monkeypatch) -> None
     assert captured[0]["matches"][0]["match_id"] == "hist-1"
     assert captured[0]["ranks"]["constructedClass"] == "Diamond"
     assert captured[0]["decks"][0]["name"] == "Log Red"
+
+
+def test_api_call_and_upload_replay_send_hashed_arena_account_header(monkeypatch) -> None:
+    import gzip
+
+    monkeypatch.setattr("arenamcp.log_utils.get_local_player_id", lambda: "RAW_MTGA_PLAYER_ID_12345")
+    expected_hash = cloud_sync.hash_arena_account_id("RAW_MTGA_PLAYER_ID_12345")
+    assert len(expected_hash) == 24
+    assert "RAW_MTGA_PLAYER_ID" not in expected_hash
+
+    captured: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+
+    def fake_opener(method, url, body, headers):
+        captured.append((method, url, body, dict(headers)))
+        return 200, json.dumps({"ok": True, "profile": {"display_name": "armour.tv", "replay_mode": "all"}})
+
+    prof = cloud_sync.fetch_profile_me(license_key="sk-test", base_url="https://example.test", opener=fake_opener)
+    assert prof["ok"] is True
+    assert captured[-1][3]["X-Arena-Account-Id"] == expected_hash
+
+    upd = cloud_sync.update_profile_settings(
+        display_name="armour.tv",
+        license_key="sk-test",
+        base_url="https://example.test",
+        opener=fake_opener,
+    )
+    assert upd["ok"] is True
+    assert captured[-1][3]["X-Arena-Account-Id"] == expected_hash
+
+    # Explicit payload arena_account_id (from match record) takes precedence over current log ID.
+    explicit_hash = cloud_sync.hash_arena_account_id("MATCH_SPECIFIC_PLAYER_999")
+    rep = cloud_sync.upload_replay(
+        {"match_id": "m-1", "arena_account_id": explicit_hash, "steps": []},
+        license_key="sk-test",
+        base_url="https://example.test",
+        opener=fake_opener,
+    )
+    assert rep["ok"] is True
+    assert captured[-1][3]["X-Arena-Account-Id"] == explicit_hash
+    wire_body = json.loads(gzip.decompress(captured[-1][2]).decode("utf-8"))
+    assert wire_body["arena_account_id"] == explicit_hash

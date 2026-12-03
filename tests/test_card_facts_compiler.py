@@ -394,10 +394,12 @@ def test_model_calls_use_background_lane_and_registered_call_class(tmp_path):
     backend = FakeBackend([fury_answer()])
     compile_cards(["Fury"], tmp_path, backend=backend, scryfall=FakeScryfall())
 
+    from arenamcp.card_facts.compiler import _CARD_FACTS_PRIORITY
+
     kwargs = backend.last_kwargs
     assert kwargs["call_class"] == CALL_CLASS == "background.card_facts"
     assert kwargs["background"] is True
-    assert kwargs["priority"] == BACKGROUND_PRIORITY
+    assert kwargs["priority"] == _CARD_FACTS_PRIORITY > BACKGROUND_PRIORITY
     assert kwargs["reasoning_effort"] == "high"
     assert kwargs["response_format"] == {"type": "json_object"}
     assert backend.requests[0]["system"].startswith("You compile structured facts")

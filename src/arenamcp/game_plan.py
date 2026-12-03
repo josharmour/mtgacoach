@@ -282,26 +282,26 @@ When an ability can spend an attacker, compare using it now with attacking first
 Name the attacker in attack. For a postcombat loyalty sacrifice, add postcombat_sacrifice to that turn with the exact walker and attacker names and signed loyalty cost, e.g. {"source":"walker name","attacker":"creature name","cost":-2}. Omit this field for other lines. Compare removing a visible mana engine with pumping, using the actual combat forecast.
 Use the playbook's conditional decision rules, not just its archetype or finishers. Evaluate commander deployment/recovery from its actual rules and current tax. Do not treat a desirable library card as an available plan.
 The MATCH LEDGER (when present) is the record of this match: each turn's planned step, what we actually did, and how life and board moved. Learn from it: keep the prior plan's win condition while the ledger shows progress toward it; change it when the ledger shows it failing (two of our turns without damage or board gain while pursuing it, a planned cast repeatedly not made, a large life loss). Carry forward the prior plan's lessons that still hold and add new ones from the ledger; a lesson is a short observation about this match, not a general principle.
-Keep any internal reasoning concise and concrete (verify exact hand/board cards, clocks, and win path in <=300 words, then emit the JSON promptly).
+Keep any internal reasoning concise and concrete (verify exact hand/board cards, clocks, and win path, then emit compact single-line JSON promptly with crisp short phrases, <=240 JSON tokens total; omit filler prose and redundant empty arrays).
 
-Respond with ONLY a JSON object, no prose, no markdown:
+Respond with ONLY a compact JSON object, no prose, no markdown:
 {
   "role": "aggressor | defender | race | control/stabilize | undetermined",
-  "role_reason": "<=20 words; required when role differs from the assessed role",
+  "role_reason": "<=14 words; required only when role differs from the assessed role",
   "turns": [
-    {"turn": "T", "land": "land from hand to play or ''", "cast": ["exact card names from hand"], "attack": "who attacks, or 'none'", "hold": "mana/cards held back and why, or ''"},
+    {"turn": "T", "land": "land from hand or ''", "cast": ["exact card names from hand"], "attack": "attackers or 'none'", "hold": "brief hold reason (<=10 words) or ''"},
     {"turn": "T+1", "land": "", "cast": [], "attack": "", "hold": ""},
     {"turn": "T+2", "land": "", "cast": [], "attack": "", "hold": ""}
   ],
   "win_conditions": ["primary win con realistic now (<=8 words)", "optional backup"],
-  "path": "concrete path to the primary win con in turn shorthand (<=25 words)",
-  "threat": "the opponent's biggest threat / what beats us (<=15 words)",
-  "develop_next": "the single most important thing to develop next (<=12 words)",
-  "switch_if": ["board change that flips the role or plan, e.g. 'opponent below 8 life -> switch to burn'"],
-  "active_mechanisms": ["relevant deck playbook mechanism ID and current applicability"],
-  "resource_priorities": ["what to preserve versus spend/recover, with a reason"],
-  "assumptions": ["mana, timing, survival or availability condition to recheck"],
-  "lessons": ["what has worked or failed so far THIS match, from the ledger (<=12 words each, up to 4)"]
+  "path": "concrete path to primary win con in turn shorthand (<=20 words)",
+  "threat": "opponent's biggest threat / what beats us (<=12 words)",
+  "develop_next": "single most important thing to develop next (<=10 words)",
+  "switch_if": ["specific board flip (<=12 words, up to 2)"],
+  "active_mechanisms": ["relevant playbook mechanism ID (up to 2)"],
+  "resource_priorities": ["preserve vs spend (<=10 words, up to 2)"],
+  "assumptions": ["key condition to recheck (<=10 words, up to 2)"],
+  "lessons": ["what worked/failed THIS match from ledger (<=10 words, up to 2)"]
 }"""
 )
 GAME_PLAN_PROMPT = STRATEGIC_POLICY_CORE + "\n" + GAME_PLAN_INSTRUCTIONS
@@ -6915,17 +6915,29 @@ class GamePlanManager:
             )
         ) or (isolated_hosted and (self._consecutive_supersedes >= 2 or prior_failed_no_plan))
         plan_instructions = LIVE_PLAN_INSTRUCTIONS if compact else GAME_PLAN_INSTRUCTIONS
-        user_message = "\n\n".join(
-            block
-            for block in (
+        # On dedicated hosted strategic lanes (`current` / `current-strategic`),
+        # GamePlan has its own KV cache separate from tactical ActionPlanner calls.
+        # Placing match-immutable instructions and playbook tail BEFORE growing
+        # `rules` keeps ~7k+ Brawl/Standard tokens 100% prefix-cached across turns
+        # even as new cards enter play. Shared single-GPU backends keep `rules` first
+        # to share prefix with ActionPlanner.
+        if isolated_hosted:
+            ordered_blocks = (
+                plan_instructions,
+                plan_playbook_tail,
+                rules,
+                candidate_rules,
+                "\n".join(user_parts),
+            )
+        else:
+            ordered_blocks = (
                 rules,
                 plan_playbook_tail,
                 candidate_rules,
                 plan_instructions,
                 "\n".join(user_parts),
             )
-            if block
-        )
+        user_message = "\n\n".join(block for block in ordered_blocks if block)
         budget = min(self._timeout, self._INITIAL_HOSTED_PLAN_TIMEOUT_S) if compact else self._timeout
         # Parsing repair is part of this reform, not a second full occupation
         # of the background lane (#141/#223). Share one wall-clock deadline.

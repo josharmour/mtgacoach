@@ -925,7 +925,14 @@ def test_nn1_decision_and_game_plan_share_system_and_leading_user_prefix(monkeyp
     assert "RULES OF THE CARDS SEEN THIS GAME" in rules
     for c in calls:
         assert c["system"] == expected_system, f"system mismatch for {c['class']}"
+    for c in (typed_be.calls[-1], plan_be.calls[-1], pay_be.calls[-1], full_gp_be.calls[-1]):
         assert c["user"].startswith(rules), f"user prefix mismatch for {c['class']}"
+    # Dedicated hosted strategic lane (`current` -> current-strategic) has its own KV cache
+    # separate from tactical ActionPlanner, so static instructions + playbook tail precede
+    # growing `rules` to preserve 90%+ prefix caching across turns.
+    isolated_user = compact_gp_be.calls[-1]["user"]
+    assert rules in isolated_user
+    assert isolated_user.find("PERSISTENT GAME PLAN") < isolated_user.find(rules)
 
 
 def test_nn1_opponent_vehicle_and_strixhaven_keep_rules_without_breaking_prefix(monkeypatch):

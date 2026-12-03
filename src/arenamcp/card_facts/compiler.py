@@ -27,7 +27,7 @@ from typing import Any
 from arenamcp.card_facts.schema import CardFacts, card_facts_from_dict, to_json
 from arenamcp.card_facts.source_identity import executable_source_hash, single_face_source, supported_layout
 from arenamcp.card_facts.validate import PrintedCard, validate
-from arenamcp.game_plan import BACKGROUND_PRIORITY, accepted_call_kwargs
+from arenamcp.game_plan import accepted_call_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,8 @@ logger = logging.getLogger(__name__)
 CALL_CLASS = "background.card_facts"
 
 # The facts JSON is small; leave enough headroom for thinking + JSON on complex cards.
-_MAX_TOKENS = 3500
+_MAX_TOKENS = 5000
+_CARD_FACTS_PRIORITY = 100  # Lower vLLM priority than live GamePlan (BACKGROUND_PRIORITY=10)
 _TIMEOUT_S = 90.0
 _EFFORT = "high"
 _TEMPERATURE = 0.0
@@ -786,7 +787,7 @@ def _call_backend(backend: Any, system: str, user: str) -> str:
     labels = accepted_call_kwargs(
         backend,
         call_class=CALL_CLASS,
-        priority=BACKGROUND_PRIORITY,
+        priority=_CARD_FACTS_PRIORITY,
         response_format={"type": "json_object"},
         lane_wait_s=_TIMEOUT_S,
     )
