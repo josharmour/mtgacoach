@@ -782,3 +782,68 @@ def test_decks_tab_hides_starter_precons_placeholder_dates_and_no_commander_nois
     assert [d["deck_id"] for d in tab._decks] == ["d-real", "d-precon"]
     assert tab.starter_toggle_btn.text() == "Hide starter decks (1)"
     tab.close()
+
+
+def test_unknown_deck_and_brand_new_deck_never_blame_current_deck_for_all_history():
+    """Reported Crucias screenshot: missing deck id or brand-new deck must not claim 'Your current deck is struggling'."""
+    now = datetime(2026, 12, 2, 18, 0, tzinfo=timezone.utc)
+    # 20 older losses on unrelated decks (40% overall)
+    older = [
+        _rec(
+            i,
+            "win" if i < 8 else "loss",
+            deck_id="id-old",
+            deck_name="Old Deck",
+            hours_ago=24 - i * 0.5,
+            now=now,
+        )
+        for i in range(20)
+    ]
+
+    # Case 1: latest match had no deck_identity/deck_name -> must NOT say "Your current deck is struggling"
+    unidentified = _rec(99, "loss", deck_id="", deck_name="", hours_ago=0.1, now=now)
+    brief_unk = summarize_between_matches(older + [unidentified], unidentified, consecutive_losses=1, now=now)
+    assert brief_unk is not None
+    assert brief_unk.action == "small_sample"
+    assert brief_unk.suggest_deck_building is False
+    assert "current deck is struggling" not in brief_unk.headline.lower()
+    assert "unidentified" in brief_unk.headline.lower()
+
+    # Case 2: brand-new deck (known name, 1 game not yet in older history) -> small_sample with 0W-1L, not 8W-13L
+    # Also must include brand_new in session_losses!
+    brand_new = _rec(100, "loss", deck_id="id-crucias", deck_name="Crucias", hours_ago=0.05, now=now)
+    brief_new = summarize_between_matches(older, brand_new, consecutive_losses=1, now=now)
+    assert brief_new is not None
+    assert brief_new.action == "small_sample"
+    assert brief_new.current_deck.wins == 0 and brief_new.current_deck.losses == 1
+    assert "Crucias" in brief_new.headline
+    # Verify brand_new counted in session_losses (older has losses within 6h, plus brand_new)
+    brief_only_new = summarize_between_matches([], brand_new, consecutive_losses=1, now=now)
+    assert brief_only_new is not None
+    assert brief_only_new.action == "small_sample"
+    assert brief_only_new.session_losses == 1
+
+    # Case 3: prior-deck loss streak (2 losses on Old Deck + 1 loss on brand-new Crucias -> consecutive_losses=3)
+    # even with a proven alternative deck present, must NOT tell player to abandon Crucias after 0W-1L!
+    proven_alt = [
+        _rec(
+            200 + i,
+            "win" if i < 9 else "loss",
+            deck_id="id-proven",
+            deck_name="Proven Deck",
+            hours_ago=30 - i,
+            now=now,
+        )
+        for i in range(12)
+    ]
+    prior_losses = [
+        _rec(300, "loss", deck_id="id-old", deck_name="Old Deck", hours_ago=0.5, now=now),
+        _rec(301, "loss", deck_id="id-old", deck_name="Old Deck", hours_ago=0.3, now=now),
+    ]
+    brief_streak = summarize_between_matches(
+        proven_alt + prior_losses, brand_new, consecutive_losses=3, now=now
+    )
+    assert brief_streak is not None
+    assert brief_streak.action == "small_sample"
+    assert brief_streak.session_losses == 3
+    assert brief_streak.current_deck.wins == 0 and brief_streak.current_deck.losses == 1

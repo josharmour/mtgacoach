@@ -315,8 +315,11 @@ class MainWindow(QMainWindow):
         aoa_act = tools_menu.addAction("Speech & voices…")
         aoa_act.triggered.connect(self._configure_commentary)
         tools_menu.addSeparator()
+        mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
         debug_act = tools_menu.addAction("Save Debug Report\tF12")
-        debug_act.triggered.connect(self._session.trigger_debug_report)
+        debug_act.triggered.connect(self.coach_panel.trigger_save_debug_report)
+        copy_debug_act = tools_menu.addAction(f"Copy Debug Report to Clipboard\t{mod}+Shift+C")
+        copy_debug_act.triggered.connect(self.coach_panel.trigger_copy_debug_report_to_clipboard)
         discord_bug_act = tools_menu.addAction("Send Bug Report to Discord…")
         discord_bug_act.triggered.connect(self.coach_panel._on_bug_report_clicked)
 
@@ -367,10 +370,12 @@ class MainWindow(QMainWindow):
         docs_act.triggered.connect(lambda: open_url("https://mtgacoach.com"))
 
     def _shortcut_rows(self) -> list[tuple[str, str]]:
+        mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
         rows = [
             ("F5", "Get advice now"),
             ("F10", "Repeat the last advice"),
-            ("F12 or Ctrl+Shift+D", "Report a bug (snapshot + link on the clipboard)"),
+            (f"F12 or {mod}+Shift+D", "Save debug report (file link on the clipboard)"),
+            (f"{mod}+Shift+C", "Copy redacted debug report text to clipboard (for chat)"),
         ]
         if sys.platform == "darwin":
             rows.insert(2, ("F11", "Stop autoplay"))
@@ -513,8 +518,9 @@ class MainWindow(QMainWindow):
         self._hotkeys = HotkeyManager(self)
         self._hotkeys.register("F5", lambda: self._session.send_command("force_advice"))
         self._hotkeys.register("F10", lambda: self._session.send_command("replay_advice"))
-        self._hotkeys.register("F12", self._session.trigger_debug_report)
-        self._hotkeys.register("Ctrl+Shift+D", self._session.trigger_debug_report)
+        self._hotkeys.register("F12", self.coach_panel.trigger_save_debug_report)
+        self._hotkeys.register("Ctrl+Shift+D", self.coach_panel.trigger_save_debug_report)
+        self._hotkeys.register("Ctrl+Shift+C", self.coach_panel.trigger_copy_debug_report_to_clipboard)
         if sys.platform == "darwin":
             self._hotkeys.register("F11", lambda: self._session.send_command("force_stop"))
         from arenamcp.settings import is_developer_mode

@@ -389,6 +389,7 @@ class CompactCoachPanel(QWidget):
         self._session = session or CoachSession(self)
         self._bug_report_dialog_open = False
         self._pending_discord_bug_dialog = False
+        self._pending_clipboard_debug_report = False
         self._last_bug_report_path = ""
         self._dot_values: dict[str, str] = {}
         self._auto_queue_enabled = bool(self._settings.get("auto_queue_enabled", False))
@@ -1319,7 +1320,22 @@ class CompactCoachPanel(QWidget):
 
     def _on_bug_report_clicked(self) -> None:
         self.voice_style_popover.hide()
+        self._pending_clipboard_debug_report = False
         self._pending_discord_bug_dialog = True
+        self._session.trigger_debug_report()
+
+    def trigger_save_debug_report(self) -> None:
+        """Save a local debug snapshot and copy its file link to the clipboard."""
+        self.voice_style_popover.hide()
+        self._pending_discord_bug_dialog = False
+        self._pending_clipboard_debug_report = False
+        self._session.trigger_debug_report()
+
+    def trigger_copy_debug_report_to_clipboard(self) -> None:
+        """Save a local debug snapshot and copy its redacted text summary straight to clipboard."""
+        self.voice_style_popover.hide()
+        self._pending_discord_bug_dialog = False
+        self._pending_clipboard_debug_report = True
         self._session.trigger_debug_report()
 
     def _configure_auto_quest(self) -> None:
@@ -2259,7 +2275,9 @@ class CompactCoachPanel(QWidget):
     # ------------------------------------------------------------------
     def _on_bug_report_saved(self, path: str, error: str) -> None:
         open_discord = self._pending_discord_bug_dialog
+        copy_report_text = self._pending_clipboard_debug_report
         self._pending_discord_bug_dialog = False
+        self._pending_clipboard_debug_report = False
         if error or not path:
             self.append_log(f"Failed to save bug report: {error or 'no path'}", role="error")
             if open_discord:
@@ -2276,15 +2294,26 @@ class CompactCoachPanel(QWidget):
 
         try:
             clipboard = QApplication.clipboard()
-            if clipboard is not None:
-                clipboard.setText(file_url)
-            self.append_log(f"Bug report saved — link copied to clipboard:\n{file_url}", role="status")
+            if copy_report_text:
+                from arenamcp.bug_report_upload import format_clipboard_debug_report
+
+                report_text = format_clipboard_debug_report(p)
+                if clipboard is not None:
+                    clipboard.setText(report_text)
+                self.append_log(
+                    f"Redacted debug report copied to clipboard (saved to {p.name}).",
+                    role="status",
+                )
+            else:
+                if clipboard is not None:
+                    clipboard.setText(file_url)
+                self.append_log(f"Bug report saved — link copied to clipboard:\n{file_url}", role="status")
         except Exception as exc:
             self.append_log(f"Bug report saved to: {path} (clipboard copy failed: {exc})", role="status")
 
         # Keep transient confirmation within the recovery row's compact label budget.
         # The full saved path and clipboard result remain in Activity.
-        self.bug_report_btn.setText("Saved")
+        self.bug_report_btn.setText("Copied" if copy_report_text else "Saved")
         QTimer.singleShot(3000, lambda: self.bug_report_btn.setText(_BUG_REPORT_LABEL))
 
         if open_discord:

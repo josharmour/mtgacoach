@@ -34,10 +34,16 @@ def test_mac_bridge_launch_option_round_trips_through_steam_config(tmp_path):
     assert pi.mac_bridge_launch_options_ok(install_with_launch_options(tmp_path, escaped)) is True
     assert pi.mac_bridge_launch_option().endswith("%command%")
     assert str(pi.MAC_BRIDGE_LIBRARY) in pi.mac_bridge_launch_option()
+    assert "${STEAM_DYLD_INSERT_LIBRARIES:+$STEAM_DYLD_INSERT_LIBRARIES:}" in pi.mac_bridge_launch_option()
 
 
 def test_mac_bridge_launch_option_missing(tmp_path):
-    assert pi.mac_bridge_launch_options_ok(install_with_launch_options(tmp_path, "%command%")) is False
+    assert (
+        pi.mac_bridge_launch_options_ok(install_with_launch_options(tmp_path / "plain", "%command%")) is False
+    )
+    # Legacy launch option that omitted STEAM_DYLD_INSERT_LIBRARIES must be flagged so Repair updates it.
+    legacy = f'DYLD_INSERT_LIBRARIES="{pi.MAC_BRIDGE_LIBRARY}" %command%'.replace('"', '\\"')
+    assert pi.mac_bridge_launch_options_ok(install_with_launch_options(tmp_path / "legacy", legacy)) is False
 
 
 @pytest.mark.parametrize(

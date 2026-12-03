@@ -14,6 +14,7 @@ import contextlib
 import gzip
 import json
 import platform
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -99,7 +100,8 @@ def load_local_report(report_path: str | Path | None) -> tuple[dict[str, Any], l
 
 def prepare_report_gz(report_data: dict[str, Any]) -> str:
     """Redact and gzip-compress *report_data* into a base64 string."""
-    scrubbed = redact(report_data if isinstance(report_data, dict) else {})
+    raw = report_data if isinstance(report_data, dict) else {}
+    scrubbed = redact(raw, names=_extract_report_names(raw))
     if not isinstance(scrubbed, dict):
         scrubbed = {}
     encoded = json.dumps(scrubbed, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
@@ -285,3 +287,229 @@ def submit_bug_report(
             "invite_url": "",
         }
     return _parse_response_payload(status, raw_body)
+
+
+_ARENA_TAG_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{2,32}#\d{4,6}\b")
+_WIN_HOME_SLASH_RE = re.compile(r"(?i)[A-Za-z]:[/\\]+Users[/\\]+[^/\\\s\"'<>`]+")
+_PLAYER_NAME_KEYS = frozenset(
+    {
+        "screen_name",
+        "player_name",
+        "screenName",
+        "playerName",
+        "opponent_name",
+        "opponent_screen_name",
+        "local_player_name",
+    }
+)
+_ACCOUNT_ID_KEYS = frozenset(
+    {
+        "account_id",
+        "local_account_id",
+        "user_id",
+        "userId",
+        "player_id",
+        "sessionId",
+        "clientId",
+        "machineId",
+    }
+)
+
+
+def _extract_report_names(raw: Any) -> dict[str, str]:
+    """Collect player handles and account/user IDs from a local bug report dict."""
+    names: dict[str, str] = {}
+
+    def _add_name(val: Any, label: str) -> None:
+        if not isinstance(val, str):
+            return
+        s = val.strip()
+        if not s:
+            return
+        names[s] = label
+        if "#" in s:
+            stem = s.split("#", 1)[0].strip()
+            if len(stem) >= 4:
+                names.setdefault(stem, label)
+
+    def _walk(obj: Any, *, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(obj, dict):
+            is_local = obj.get("is_local")
+            role_label = "you" if is_local is True else ("opponent" if is_local is False else None)
+            for k, v in obj.items():
+                if not isinstance(k, str):
+                    continue
+                if k in _ACCOUNT_ID_KEYS:
+                    _add_name(v, "[account]")
+                elif k in _PLAYER_NAME_KEYS:
+                    lbl = (
+                        "you"
+                        if k == "local_player_name"
+                        else ("opponent" if "opponent" in k else (role_label or "player"))
+                    )
+                    _add_name(v, lbl)
+                elif k == "name" and role_label is not None:
+                    _add_name(v, role_label)
+                elif k in (
+                    "players",
+                    "reservedPlayers",
+                    "game_state",
+                    "match_context",
+                    "post_match_feedback",
+                    "post_match_snapshot",
+                    "settings",
+                ):
+                    _walk(v, depth=depth + 1)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item, depth=depth + 1)
+
+    _walk(raw)
+    return names
+
+
+def _scrub_clipboard_text(text: str) -> str:
+    """Apply extra clipboard-safe scrubs (Arena Name#12345 tags and forward-slash Windows paths)."""
+    text = _WIN_HOME_SLASH_RE.sub("~", text)
+    text = _ARENA_TAG_RE.sub("[player]", text)
+    return text
+
+
+def format_clipboard_debug_report(report_path: str | Path, *, max_chars: int = 14000) -> str:
+    """Format a redacted, chat-friendly local debug report summary for clipboard pasting.
+
+    Scrubs PII/secrets/paths with :func:`arenamcp.match_bundle.redact` (plus Arena
+    ``Name#12345`` handles and forward-slash Windows home paths) and omits raw
+    screenshot binaries so users can press ``Ctrl+Shift+C`` (``Cmd+Shift+C`` on macOS)
+    and paste directly into chat without opening the Discord bug-report dialog.
+    """
+    p = Path(report_path)
+    raw, _shots = load_local_report(p)
+    empty_report = not raw
+    discovered_names = _extract_report_names(raw) if isinstance(raw, dict) else {}
+    scrubbed = redact(raw if isinstance(raw, dict) else {}, names=discovered_names)
+    if not isinstance(scrubbed, dict):
+        scrubbed = {}
+
+    version = str(scrubbed.get("version") or __version__)
+    ts = str(scrubbed.get("timestamp") or p.stem)
+    sys_info = scrubbed.get("system") if isinstance(scrubbed.get("system"), dict) else {}
+    plat = str(sys_info.get("platform") or f"{platform.system()} {platform.release()}").strip()
+
+    lines: list[str] = [
+        f"### MTGA Coach Debug Report (`{p.name}`)",
+        f"- **Version:** `{version}` | **Platform:** `{plat}` | **Time:** `{ts}`",
+    ]
+    if empty_report:
+        lines.append("- **Note:** Local report file could not be read or was empty.")
+    if scrubbed.get("reason"):
+        lines.append(f"- **Reason:** {scrubbed['reason']}")
+
+    gs = scrubbed.get("game_state") if isinstance(scrubbed.get("game_state"), dict) else {}
+    if gs:
+        turn = gs.get("turn") or gs.get("turn_info") or {}
+        if isinstance(turn, dict) and turn:
+            lines.append(
+                f"- **Turn:** {turn.get('turn_number', '?')} | **Phase/Step:** "
+                f"{turn.get('phase', '?')} / {turn.get('step', '?')}"
+            )
+        players = gs.get("players")
+        if isinstance(players, list) and players:
+            life_parts = [
+                f"{'You' if pl.get('is_local') else 'Opp'}={pl.get('life_total', '?')}"
+                for pl in players
+                if isinstance(pl, dict)
+            ]
+            if life_parts:
+                lines.append(f"- **Life:** {', '.join(life_parts)}")
+        hand = gs.get("hand")
+        if isinstance(hand, list):
+            hand_names = [str(c.get("name") or "") for c in hand if isinstance(c, dict) and c.get("name")]
+            if hand_names:
+                lines.append(f"- **Hand ({len(hand_names)}):** {', '.join(hand_names[:12])}")
+        cmd = gs.get("command")
+        if isinstance(cmd, list) and cmd:
+            cmd_names = [str(c.get("name") or "") for c in cmd if isinstance(c, dict) and c.get("name")]
+            if cmd_names:
+                lines.append(f"- **Command:** {', '.join(cmd_names[:4])}")
+        bf = gs.get("battlefield")
+        if isinstance(bf, list) and bf:
+            bf_names = [str(c.get("name") or "") for c in bf if isinstance(c, dict) and c.get("name")]
+            if bf_names:
+                lines.append(f"- **Battlefield ({len(bf_names)}):** {', '.join(bf_names[:20])}")
+        dctx = gs.get("decision_context")
+        if isinstance(dctx, dict) and dctx:
+            lines.append(f"- **Decision:** `{dctx.get('type', '?')}`")
+        legal = gs.get("legal_actions")
+        if isinstance(legal, list) and legal:
+            lines.append(f"- **Legal Actions ({len(legal)}):** {', '.join(str(x) for x in legal[:10])}")
+
+    summary_payload: dict[str, Any] = {}
+    for key in (
+        "config",
+        "match_context",
+        "bridge_state",
+        "autopilot",
+        "statuses",
+        "post_match_feedback",
+        "auto_fallback_bug",
+        "auto_user_takeover",
+        "manual_recovery",
+    ):
+        val = scrubbed.get(key)
+        if val:
+            summary_payload[key] = val
+    errors = scrubbed.get("errors")
+    if isinstance(errors, list) and errors:
+        summary_payload["recent_errors"] = errors[-5:]
+    log_errors = scrubbed.get("recent_log_errors")
+    if isinstance(log_errors, list) and log_errors:
+        summary_payload["recent_log_errors"] = log_errors[-5:]
+    transcript = scrubbed.get("speech_transcript")
+    if isinstance(transcript, list) and transcript:
+        summary_payload["speech_transcript"] = transcript[-10:]
+
+    recent_logs = scrubbed.get("recent_logs") or scrubbed.get("log_tail")
+    has_logs = isinstance(recent_logs, list) and bool(recent_logs)
+
+    out = _scrub_clipboard_text("\n".join(lines))
+    trunc_suffix = "\n... (truncated)"
+    if len(out) > max_chars:
+        if max_chars <= len(trunc_suffix):
+            return out[:max_chars]
+        return out[: max_chars - len(trunc_suffix)] + trunc_suffix
+
+    if summary_payload:
+        blob = _scrub_clipboard_text(json.dumps(summary_payload, indent=2, ensure_ascii=False, default=str))
+        fence_open = "\n\n```json\n"
+        fence_close = "\n```"
+        overhead = len(fence_open) + len(fence_close)
+        avail = max_chars - len(out) - overhead
+        if has_logs:
+            # Reserve space so the log tail section still fits cleanly alongside JSON.
+            json_budget = min(avail, max(200, (max_chars - len(out)) // 2))
+        else:
+            json_budget = avail
+        if json_budget >= 40:
+            if len(blob) > json_budget:
+                keep = max(0, json_budget - len(trunc_suffix))
+                blob = blob[:keep] + trunc_suffix
+            out += fence_open + blob + fence_close
+
+    if has_logs:
+        tail_lines = [str(line) for line in recent_logs[-35:]]
+        log_text = _scrub_clipboard_text("\n".join(tail_lines))
+        fence_open = "\n\n```text\n"
+        fence_close = "\n```"
+        overhead = len(fence_open) + len(fence_close)
+        rem = max_chars - len(out) - overhead
+        if rem >= 40:
+            if len(log_text) > rem:
+                prefix = "... (truncated)\n"
+                keep = max(0, rem - len(prefix))
+                log_text = prefix + (log_text[-keep:] if keep > 0 else "")
+            out += fence_open + log_text + fence_close
+
+    return out

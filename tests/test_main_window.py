@@ -111,3 +111,36 @@ def test_update_button_tracks_download_and_requests_approval(qapp, monkeypatch, 
         assert not button.isEnabled()
     finally:
         win.close()
+
+
+def test_shortcut_rows_and_darwin_chord_registration(qapp, monkeypatch):
+    from unittest.mock import Mock
+
+    from arenamcp.desktop.hotkeys import HotkeyManager
+
+    win = MainWindow()
+    try:
+        monkeypatch.setattr("arenamcp.desktop.main_window.sys.platform", "darwin")
+        darwin_keys = [k for k, _ in win._shortcut_rows()]
+        assert "Cmd+Shift+C" in darwin_keys
+        assert any("Cmd+Shift+D" in k for k in darwin_keys)
+
+        monkeypatch.setattr("arenamcp.desktop.main_window.sys.platform", "win32")
+        win_keys = [k for k, _ in win._shortcut_rows()]
+        assert "Ctrl+Shift+C" in win_keys
+        assert any("Ctrl+Shift+D" in k for k in win_keys)
+
+        # Modifier chords must not be forwarded to DarwinHotkeyListener
+        monkeypatch.setattr("arenamcp.desktop.hotkeys.sys.platform", "darwin")
+        hm = HotkeyManager(win)
+        fake_listener = Mock()
+        fake_listener.register.return_value = True
+        hm._darwin_listener = fake_listener
+        hm.register("Ctrl+Shift+C", lambda: None)
+        fake_listener.register.assert_not_called()
+        assert "Ctrl+Shift+C" in hm._shortcuts
+        hm.register("F12", lambda: None)
+        fake_listener.register.assert_called_once()
+        hm.unregister_all()
+    finally:
+        win.close()

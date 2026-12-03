@@ -154,6 +154,68 @@ def test_mac_bridge_launch_executes_game_directly(monkeypatch, tmp_path):
     assert kwargs["start_new_session"] is True
 
 
+def test_mac_bridge_launch_injects_steam_overlay_for_steam_install(monkeypatch, tmp_path):
+    """Launching Steam MTGA.app via Coach preserves Steam's overlay dylibs so gem purchases work."""
+    _patch_home(monkeypatch, tmp_path)
+    steam_macos = (
+        tmp_path
+        / "Library"
+        / "Application Support"
+        / "Steam"
+        / "Steam.AppBundle"
+        / "Steam"
+        / "Contents"
+        / "MacOS"
+    )
+    steam_macos.mkdir(parents=True)
+    loader = steam_macos / "steamloader.dylib"
+    overlay = steam_macos / "gameoverlayrenderer.dylib"
+    loader.touch()
+    overlay.touch()
+
+    bundle = tmp_path / "Steam" / "steamapps" / "common" / "MTGA" / "MTGA.app"
+    executable = bundle / "Contents" / "MacOS" / "MTGA"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+
+    calls = []
+    monkeypatch.delenv("MTGACOACH_DISABLE_STEAM_OVERLAY", raising=False)
+    monkeypatch.setattr(runtime.sys, "platform", "darwin")
+    monkeypatch.setattr(platform_integration, "mac_bridge_installed", lambda: True)
+    monkeypatch.setattr(runtime, "is_mtga_running", lambda: False)
+    monkeypatch.setattr(runtime, "get_runtime_root", lambda: str(tmp_path / "runtime"))
+    monkeypatch.setattr(runtime.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda args, **kwargs: calls.append((args, kwargs)))
+
+    assert runtime.launch_mtga(str(bundle)) == str(bundle)
+    _, kwargs = calls[0]
+    env = kwargs["env"]
+    inserted = env["DYLD_INSERT_LIBRARIES"].split(":")
+    assert inserted == [str(loader), str(overlay), str(platform_integration.MAC_BRIDGE_LIBRARY)]
+    assert env["STEAM_DYLD_INSERT_LIBRARIES"] == f"{loader}:{overlay}"
+    assert env["SteamOverlayGameId"] == "2141910"
+    assert env["SteamClientLaunch"] == "1"
+    assert env["SteamEnv"] == "1"
+    assert str(steam_macos) in env["DYLD_FALLBACK_LIBRARY_PATH"].split(":")
+
+    # Opposite control 1: non-Steam bundle (e.g. Epic Games) does not inject Steam overlay.
+    epic_bundle = tmp_path / "Epic Games" / "MagicTheGathering" / "MTGA.app"
+    epic_exec = epic_bundle / "Contents" / "MacOS" / "MTGA"
+    epic_exec.parent.mkdir(parents=True)
+    epic_exec.touch()
+    calls.clear()
+    assert runtime.launch_mtga(str(epic_bundle)) == str(epic_bundle)
+    assert calls[0][1]["env"]["DYLD_INSERT_LIBRARIES"] == str(platform_integration.MAC_BRIDGE_LIBRARY)
+    assert "SteamOverlayGameId" not in calls[0][1]["env"]
+
+    # Opposite control 2: explicit opt-out env var skips Steam overlay on a Steam bundle.
+    monkeypatch.setenv("MTGACOACH_DISABLE_STEAM_OVERLAY", "1")
+    calls.clear()
+    assert runtime.launch_mtga(str(bundle)) == str(bundle)
+    assert calls[0][1]["env"]["DYLD_INSERT_LIBRARIES"] == str(platform_integration.MAC_BRIDGE_LIBRARY)
+    assert "SteamOverlayGameId" not in calls[0][1]["env"]
+
+
 def test_mac_bridge_launch_leaves_running_match_alone(monkeypatch, tmp_path):
     bundle = tmp_path / "MTGA.app"
     bundle.mkdir()

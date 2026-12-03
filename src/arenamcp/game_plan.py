@@ -561,9 +561,58 @@ _OPPONENT_LIBRARY = re.compile(
     r"\b(?:opponent|opp|their)(?:'s)? (?:library|deck)\b|\bmill (?:the )?(?:opponent|them)\b", re.I
 )
 _DRAW_LABEL = re.compile(
-    r"\bif drawn\b|\bdraw(?:s|ing)? into\b|\bdrawn\b|\btop-?deck|\bdig\b|\bfind\b|\btutor|\bsearch|\bredraw",
+    r"\bif drawn\b|\bdraw(?:s|ing)? into\b|\bdrawn\b|\btop-?deck|\bdig\b|\bfind\b|\btutor|\bsearch|\bredraw"
+    r"|\bseek(?:s|ing)?\b|\bcascade\b|\bdiscover\b",
     re.I,
 )
+_LIBRARY_FINDER_ORACLE = re.compile(
+    r"\bseek (?:a|an|two|three)\b(?![^.,;\n]*\b(?:basic\s+)?(?:land|plains|island|swamp|mountain|forest|gate|desert)\b)"
+    r"|\bsearch your library for (?:a|an|up to \w+) (?:nonland |creature |artifact |enchantment |instant |sorcery |planeswalker |legendary )?card\b"
+    r"|\bcascade\b|\bdiscover \d+\b",
+    re.I,
+)
+_REPEATABLE_FINDER_LINE = re.compile(
+    r":|\bat the beginning of\b|\bwhenever\b|\bwhen [^.:\n]*\bdies\b",
+    re.I,
+)
+_SPENT_ETB_OR_CAST_LINE = re.compile(r"\bwhen [^.:\n]*\benters\b|\bcascade\b", re.I)
+
+
+def _has_accessible_library_finder(state: dict) -> bool:
+    """True when a commander or repeatable permanent we control can seek/tutor nonland cards from the library."""
+    local = _local_seat(state)
+    # 1. Our commanders in the command zone (cast, ETB, or repeatable finders are all live).
+    for cmd in _our_commanders(state):
+        card = getattr(cmd, "card", None)
+        if not isinstance(card, dict):
+            continue
+        if "land" in str(card.get("type_line") or "").lower():
+            continue
+        if _LIBRARY_FINDER_ORACLE.search(str(card.get("oracle_text") or "")):
+            return True
+
+    # 2. Repeatable/activatable nonland finders we control on the battlefield (ignore spent ETB/cascade).
+    for card in state.get("battlefield") or ():
+        if not isinstance(card, dict) or card.get("is_phased_out"):
+            continue
+        owner = card.get("controller_seat_id")
+        if owner is None:
+            owner = card.get("owner_seat_id")
+        if local is not None and owner != local:
+            continue
+        if "land" in str(card.get("type_line") or "").lower():
+            continue
+        oracle = str(card.get("oracle_text") or "")
+        if not _LIBRARY_FINDER_ORACLE.search(oracle):
+            continue
+        for line in oracle.splitlines():
+            if not _LIBRARY_FINDER_ORACLE.search(line):
+                continue
+            if _REPEATABLE_FINDER_LINE.search(line) and not _SPENT_ETB_OR_CAST_LINE.search(line):
+                return True
+    return False
+
+
 # A library this small can realistically run out within the plan's horizon.
 _SMALL_LIBRARY = 5
 
@@ -1297,6 +1346,7 @@ def validate_plan(plan: GamePlan, assessment: Any, state: dict) -> GamePlan:
 
     library = assessment.library_count
     library_only = _library_only_names(state)
+    can_seek_library = _has_accessible_library_finder(state)
     kept: list[str] = []
     for win in plan.win_conditions:
         if _LIBRARY_WIN.search(win) and not _OPPONENT_LIBRARY.search(win):
@@ -1304,7 +1354,7 @@ def validate_plan(plan: GamePlan, assessment: Any, state: dict) -> GamePlan:
                 issues.append(f"win condition '{win}' rejected: our library still has {library} cards")
                 continue
         needed = library_dependencies(win, state, library_only, win_condition=True)
-        if needed and not _DRAW_LABEL.search(win):
+        if needed and not _DRAW_LABEL.search(win) and not can_seek_library:
             issues.append(f"win condition '{win}' rejected: needs {', '.join(needed)} (still in the library)")
             continue
         kept.append(win)
@@ -4717,11 +4767,11 @@ class GamePlanManager:
     # prior plan keeps serving decisions while a slow reform runs, so this is
     # the one call that gets to think. Watch background.game_plan metrics
     # (reasoning_tokens, total_ms, status) after the change.
-    # 2026-10-10 15:28: at high effort a stabilise-or-die board spent all
-    # 3000 tokens reasoning (finish_reason=length, no plan). With MTP +
-    # concise reasoning steering, 2800 tokens leaves room for ~1500 reasoning
-    # tokens plus ~900 JSON tokens while preventing 60s+ unbounded rambles.
-    _PLAN_MAX_TOKENS = 2800
+    # 2026-12-02: Gemma-4-31B's enable_thinking=True is binary ON/OFF (no native
+    # low token cap), so mid-game boards regularly spend 2,000-3,500 tokens
+    # reasoning before emitting ~350 JSON tokens. 2800 clipped 11/96 live calls
+    # at finish_reason=length (0 chars); 5000 prevents truncation cleanly.
+    _PLAN_MAX_TOKENS = 5000
     _PLAN_TIMEOUT_S = 75.0
     _PLAN_REASONING_EFFORT = "high"
     # #141/#223, 650ae555: even hosted "low" spent 45s reasoning without

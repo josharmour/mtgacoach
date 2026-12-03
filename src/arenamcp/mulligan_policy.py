@@ -596,10 +596,14 @@ def best_keep(cards: list[HandCard], keep: int) -> tuple[list[HandCard], list[Ha
         kept = opening_fetches.after_bottom(
             kept, {card.instance_id for i, card in enumerate(cards) if i not in chosen}
         )
+        kept_color_count = len({color for card in kept if card.is_land for color in _mulligan_produces(card)})
+        direct_color_count = len({color for card in kept if card.is_land for color in card.produces})
         key = (
             round(hand_score(kept, _keep_land_values(keep)), 6),
             sum(card.role for card in kept),
             -sum(card.mana_value for card in kept),
+            kept_color_count,
+            direct_color_count,
             [-i for i in chosen],
         )
         if best_key is None or key > best_key:
@@ -657,6 +661,8 @@ class MulliganSituation:
     on_play: bool | None
     free_mulligans: int = 0
     exile_enabler: str = ""
+    land_heavy_deck: bool = False
+    deck_land_fraction: float = 0.0
 
     @property
     def bottom_count(self) -> int | None:
@@ -769,18 +775,54 @@ def _laelia_enabler(state: dict, hand: list[dict]) -> str:
     return ""
 
 
+def _is_front_face_land_meta(meta: dict) -> bool:
+    tline = str(meta.get("type_line") or "").lower()
+    if tline:
+        front = tline.split("//", 1)[0].split("—", 1)[0].split("-", 1)[0]
+        return bool(re.search(r"\bland\b", front))
+    ctypes = meta.get("card_types")
+    if isinstance(ctypes, list):
+        return any("land" in str(ct).lower() for ct in ctypes)
+    return "land" in str(ctypes or "").lower()
+
+
+def _deck_land_fraction(state: dict, hand: list[dict]) -> float:
+    """Conservative lower-bound land fraction from ``deck_cards`` / ``deck_catalog``."""
+    deck = state.get("deck_cards") or []
+    if not isinstance(deck, list) or len(deck) < 35:
+        return 0.0
+    catalog = state.get("deck_catalog") if isinstance(state.get("deck_catalog"), dict) else {}
+    hand_land_keys: set[str] = {
+        str(c.get("grp_id"))
+        for c in hand
+        if isinstance(c, dict) and hand_card(c).is_land and c.get("grp_id") is not None
+    }
+    confirmed_lands = 0
+    for gid in deck:
+        meta = catalog.get(gid) or catalog.get(str(gid))
+        if isinstance(meta, dict):
+            if _is_front_face_land_meta(meta):
+                confirmed_lands += 1
+        elif gid is not None and str(gid) in hand_land_keys:
+            confirmed_lands += 1
+    return confirmed_lands / len(deck)
+
+
 def _opening_cards(state, hand):
     return opening_fetches.opening_cards(state, hand, [hand_card(card) for card in hand])
 
 
 def situation(state: dict, mulligans: int | None = None) -> MulliganSituation:
     hand = [card for card in state.get("hand") or [] if isinstance(card, dict)]
+    land_frac = _deck_land_fraction(state, hand)
     return MulliganSituation(
         cards=_opening_cards(state, hand),
         mulligans=mulligans if mulligans is not None else mulligans_from_state(state),
         on_play=on_the_play(state),
         free_mulligans=free_mulligans_from_state(state),
         exile_enabler=_laelia_enabler(state, hand),
+        land_heavy_deck=land_frac >= 0.60,
+        deck_land_fraction=land_frac,
     )
 
 
@@ -843,8 +885,14 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
         if lands <= 1:
             return "mulligan", f"{lands} land(s) in 7 cards; a {next_keep}-card hand is better"
         if lands >= 6:
+            if found.land_heavy_deck:
+                return (
+                    None  # High-land combo/commander deck: let deck-aware LLM check commander colors/combo.
+                )
             return "mulligan", f"{lands} lands in 7 cards; a {next_keep}-card hand is better"
     if keep_size == 6 and lands in (0, 7):
+        if lands == 7 and found.land_heavy_deck:
+            return None
         return "mulligan", f"{lands} lands in the 7 shown: unkeepable even at 6"
 
     has_early_carrier = any(card.makes_carrier for card in early)
@@ -982,6 +1030,8 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
     if lands == 0:
         return "mulligan", "0 lands: unplayable even at 5"
     if lands >= 6:
+        if found.land_heavy_deck:
+            return None
         return "mulligan", f"{lands} lands of 7: keeping 5 leaves at most one spell"
     if len(kept_lands) == 1 and not cheap:
         return "mulligan", f"1 land and no cheap plays among {_names(kept)}"
@@ -1001,7 +1051,11 @@ def mulligan_fallback_choice(found: MulliganSituation) -> tuple[str, str]:
             if not card.is_land
         )
         if not kept_lands or (
-            not early and len(covered) <= 1 and not has_affordable_landcycler and not has_basic_fetch
+            not found.land_heavy_deck
+            and not early
+            and len(covered) <= 1
+            and not has_affordable_landcycler
+            and not has_basic_fetch
         ):
             return "mulligan", "no early plays or color coverage in 7 cards; a 6-card hand is better"
     elif found.keep_size == 6 and len(found.cards) == 7:
@@ -1147,6 +1201,50 @@ def describe(
         f"{len(found.cards) - len(lands)} spells; land-ish total {len(lands) + 0.5 * len(cyclers):g} "
         "(each landcycling card counts as half a land)."
     )
+    if found.land_heavy_deck:
+        lines.append(
+            f"LAND-HEAVY DECK (~{found.deck_land_fraction:.0%} lands in library): do NOT mulligan solely "
+            "for high land count — evaluate whether this hand produces the colors/pieces needed to cast your "
+            "commander and execute the deck playbook."
+        )
+        try:
+            from arenamcp.board_model import our_commanders
+
+            for cmd in our_commanders(state):
+                cmd_hc = hand_card(cmd.card)
+                if not cmd_hc.pips:
+                    continue
+                if castable_with(cmd_hc, lands):
+                    lines.append(
+                        f"COMMANDER MANA: {cmd.name} ({cmd.cost}) — all required colors COVERED by this hand "
+                        f"({', '.join(sources)}). Preserve at least one source of each color if bottoming."
+                    )
+                else:
+                    src_set = (
+                        frozenset().union(*(_mulligan_produces(land) for land in lands))
+                        if lands
+                        else frozenset()
+                    )
+                    missing_pips: list[str] = []
+                    for _mv, opt_pips in _card_cost_options(cmd_hc):
+                        unsat = [
+                            "/".join(sorted(pip, key=COLORS.find)) for pip in opt_pips if not (pip & src_set)
+                        ]
+                        if not missing_pips or len(unsat) < len(missing_pips):
+                            missing_pips = unsat
+                    dedup_missing = list(dict.fromkeys(missing_pips))
+                    if dedup_missing:
+                        reason = ", ".join(dedup_missing)
+                    elif len(lands) < max(1, cmd_hc.mana_value):
+                        reason = "enough lands"
+                    else:
+                        reason = "enough color sources"
+                    lines.append(
+                        f"COMMANDER MANA: {cmd.name} ({cmd.cost}) — NOT castable from this hand "
+                        f"(missing {reason})."
+                    )
+        except Exception:
+            pass
     # Exact hypergeometric draw odds (remaining library) + fleet-trained Mulligan EV.
     try:
         from arenamcp.flywheel_runtime import get_value_model, hypergeom_at_least_one

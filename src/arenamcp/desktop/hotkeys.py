@@ -30,7 +30,7 @@ class HotkeyManager(QObject):
 
     def register(self, key: str, callback: Callable):
         self._callbacks[key] = callback
-        if sys.platform == "darwin" and self._darwin_listener:
+        if sys.platform == "darwin" and self._darwin_listener and "+" not in key:
             try:
                 if self._darwin_listener.register(key, callback):
                     return

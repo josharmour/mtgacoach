@@ -570,3 +570,65 @@ def test_bug_report_rejects_gzip_bomb_and_handles_non_dict_game_state(tmp_path, 
         },
     )
     assert bomb_resp.status_code == 413
+
+
+def test_format_clipboard_debug_report_redacts_secrets_and_omits_screenshot_blobs(tmp_path):
+    """Ctrl+Shift+C clipboard formatter produces redacted, bounded chat text without secrets or screenshot blobs."""
+    from arenamcp.bug_report_upload import format_clipboard_debug_report
+
+    report_path = tmp_path / "bug_20261202_174500.json"
+    report = {
+        "timestamp": "2026-12-02T17:45:00",
+        "version": "4.0.244",
+        "reason": "Manual clipboard capture",
+        "config": {"license_key": "sk-secret-do-not-leak-12345", "model": "current"},
+        "match_context": {
+            "local_account_id": "ACCT-SECRET-9999",
+            "opponent_name": "OppPlayer#99999",
+            "deck_name": "Crucias",
+        },
+        "game_state": {
+            "turn": {"turn_number": 3, "phase": "Phase_Main1", "step": ""},
+            "players": [
+                {"seat_id": 1, "is_local": True, "life_total": 25, "screen_name": "LocalHero#12345"},
+                {"seat_id": 2, "is_local": False, "life_total": 25, "screen_name": "OppPlayer#99999"},
+            ],
+            "hand": [{"name": "Swamp"}, {"name": "Mountain"}],
+            "command": [{"name": "Crucias, Titan of the Waves"}],
+            "decision_context": {"type": "mulligan"},
+            "legal_actions": ["Keep", "Mulligan"],
+        },
+        "statuses": {"last_screenshot": "C:/Users/secretuser/pic.png"},
+        "screenshots": {"arena": "C:/Users/secretuser/pic.png"},
+        "recent_log_errors": ["ERROR | timeout for C:/Users/secretuser/logs/out.txt"],
+        "recent_logs": [
+            "INFO | matched LocalHero#12345 vs OppPlayer#99999 and RandomTag#54321",
+            "INFO | OppPlayer played Swamp",
+            "INFO | Bearer sk-another-secret-token",
+        ],
+    }
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    text = format_clipboard_debug_report(report_path, max_chars=4000)
+    assert "### MTGA Coach Debug Report" in text
+    assert "Crucias, Titan of the Waves" in text
+    assert "Swamp, Mountain" in text
+    assert "recent_log_errors" in text
+    assert "sk-secret-do-not-leak-12345" not in text
+    assert "sk-another-secret-token" not in text
+    assert "OppPlayer" not in text
+    assert "LocalHero" not in text
+    assert "RandomTag#54321" not in text
+    assert "ACCT-SECRET-9999" not in text
+    assert "secretuser" not in text
+    assert len(text) <= 4000
+    assert text.count("```") % 2 == 0
+
+    # Tight max_chars must keep all markdown fences balanced and stay within budget
+    tight = format_clipboard_debug_report(report_path, max_chars=650)
+    assert len(tight) <= 650
+    assert tight.count("```") % 2 == 0
+
+    # Missing/unreadable file emits an explicit note instead of silently returning only header
+    missing = format_clipboard_debug_report(tmp_path / "does_not_exist.json")
+    assert "could not be read or was empty" in missing.lower()

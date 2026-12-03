@@ -193,19 +193,36 @@ def mac_bridge_installed() -> bool:
 def mac_bridge_launch_option() -> str:
     """The Steam launch option that loads the native-Mac bridge into MTGA.
 
-    Steam runs launch options through a shell, which passes DYLD_* to the
-    game. Wrapping the game in a SIP-protected binary (nohup, env) would
-    strip it.
+    Steam runs launch options through ``/bin/sh``, which is SIP-protected and
+    strips incoming ``DYLD_*`` variables before expanding the command line;
+    Steam mirrors its overlay dylibs in ``STEAM_DYLD_INSERT_LIBRARIES`` so they
+    survive ``/bin/sh``. Preserving ``STEAM_DYLD_INSERT_LIBRARIES`` ahead of
+    the bridge keeps the Steam Overlay (and in-game gem purchases) working.
     """
-    return f'DYLD_INSERT_LIBRARIES="{MAC_BRIDGE_LIBRARY}" %command%'
+    escaped_bridge = (
+        str(MAC_BRIDGE_LIBRARY)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return (
+        f'DYLD_INSERT_LIBRARIES="${{STEAM_DYLD_INSERT_LIBRARIES:+$STEAM_DYLD_INSERT_LIBRARIES:}}'
+        f'{escaped_bridge}" %command%'
+    )
 
 
 def mac_bridge_launch_options_ok(install: MtgaInstall) -> bool | None:
-    """macOS: do MTGA's Steam launch options inject the bridge library?"""
+    """macOS: do MTGA's Steam launch options inject the bridge while preserving Steam Overlay?"""
     options = _mtga_steam_launch_options(install)
     if not options:
         return None
-    return any("DYLD_INSERT_LIBRARIES" in option and MAC_BRIDGE_LIBRARY.name in option for option in options)
+    return any(
+        "DYLD_INSERT_LIBRARIES" in option
+        and "STEAM_DYLD_INSERT_LIBRARIES" in option
+        and MAC_BRIDGE_LIBRARY.name in option
+        for option in options
+    )
 
 
 # ---------------------------------------------------------------------------

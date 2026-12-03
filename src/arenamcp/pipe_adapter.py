@@ -942,6 +942,14 @@ class PipeAdapter:
         """
         coach = self._coach
         if coach is None:
+            self.error("Cannot save debug report: coach engine is still starting")
+            self._emit(
+                {
+                    "type": "bug_report_saved",
+                    "path": "",
+                    "error": "Coach engine is still starting",
+                }
+            )
             return
         try:
             extra = {"screenshots": screenshots or {}}

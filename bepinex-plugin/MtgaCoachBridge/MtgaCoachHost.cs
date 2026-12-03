@@ -32,7 +32,7 @@ namespace MtgaCoachBridge
         public Action<PipeCommand> CommandExecutor;
 
         private GameManager _cachedGameManager;
-        private float _lastGameManagerLookup;
+        private float _lastGameManagerLookup = float.NegativeInfinity;
         private int _lastLoggedGameManagerId;
         private static volatile bool _shuttingDown;
 
@@ -104,26 +104,40 @@ namespace MtgaCoachBridge
                 }
             }
 
+            RefreshGameManagerIfDue();
+        }
+
+        private void RefreshGameManagerIfDue()
+        {
             float now = Time.unscaledTime;
-            if (now - _lastGameManagerLookup >= 1f)
+            if (now - _lastGameManagerLookup < 1f)
+                return;
+
+            _lastGameManagerLookup = now;
+            var gm = FindObjectOfType<GameManager>();
+            int gmId = gm != null ? gm.GetInstanceID() : 0;
+            if (gmId != _lastLoggedGameManagerId)
             {
-                _lastGameManagerLookup = now;
-                var gm = FindObjectOfType<GameManager>();
-                int gmId = gm != null ? gm.GetInstanceID() : 0;
-                if (gmId != _lastLoggedGameManagerId)
-                {
-                    if (gm != null)
-                        Log?.LogInfo($"MtgaCoachHost: GameManager acquired (id={gmId})");
-                    else if (_lastLoggedGameManagerId != 0)
-                        Log?.LogInfo("MtgaCoachHost: GameManager lost");
-                    _lastLoggedGameManagerId = gmId;
-                }
-                _cachedGameManager = gm;
+                if (gm != null)
+                    Log?.LogInfo($"MtgaCoachHost: GameManager acquired (id={gmId})");
+                else if (_lastLoggedGameManagerId != 0)
+                    Log?.LogInfo("MtgaCoachHost: GameManager lost");
+                _lastLoggedGameManagerId = gmId;
             }
+            _cachedGameManager = gm;
         }
 
         public GameManager GetGameManager()
         {
+            // Fast path: cached GameManager is still alive (Unity's == null
+            // operator returns true once the underlying MonoBehaviour is destroyed).
+            if (_cachedGameManager != null)
+                return _cachedGameManager;
+
+            // Outside a match (AssetPrep / Home / Menus), respect the 1-second
+            // lookup cooldown so bridge polling does not hammer FindObjectOfType
+            // on Unity's main thread during startup or lobby idle.
+            RefreshGameManagerIfDue();
             return _cachedGameManager;
         }
     }

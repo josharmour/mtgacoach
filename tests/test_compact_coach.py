@@ -229,6 +229,8 @@ def test_voice_style_settings_live_in_popover(panel, qapp):
 
 
 def test_compact_coach_debug_report_triggers(panel, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
     called = []
     opened = []
     monkeypatch.setattr(panel.session, "trigger_debug_report", lambda: called.append(True))
@@ -239,10 +241,43 @@ def test_compact_coach_debug_report_triggers(panel, tmp_path, monkeypatch):
     assert panel._pending_discord_bug_dialog is True
 
     report_file = tmp_path / "bug_snapshot.json"
-    report_file.write_text("{}", encoding="utf-8")
+    report_file.write_text(
+        '{"reason": "Clipboard check", "config": {"license_key": "sk-secret-999"}}',
+        encoding="utf-8",
+    )
     panel.session.bugReportSaved.emit(str(report_file), "")
     assert opened == [str(report_file.resolve())]
     assert panel._pending_discord_bug_dialog is False
+
+    # Ctrl+Shift+C copies redacted markdown summary without opening Discord dialog
+    panel.trigger_copy_debug_report_to_clipboard()
+    assert panel._pending_clipboard_debug_report is True
+    assert panel._pending_discord_bug_dialog is False
+    panel.session.bugReportSaved.emit(str(report_file), "")
+    assert panel._pending_clipboard_debug_report is False
+    assert len(opened) == 1  # Still only 1 Discord open
+    clip_text = QApplication.clipboard().text()
+    assert "### MTGA Coach Debug Report" in clip_text
+    assert "sk-secret-999" not in clip_text
+
+    # Triggering F12 / Save Debug Report clears any pending clipboard or Discord mode
+    panel.trigger_copy_debug_report_to_clipboard()
+    assert panel._pending_clipboard_debug_report is True
+    panel.trigger_save_debug_report()
+    assert panel._pending_clipboard_debug_report is False
+    assert panel._pending_discord_bug_dialog is False
+    panel.session.bugReportSaved.emit(str(report_file), "")
+    assert QApplication.clipboard().text().startswith("file://")
+
+    # PipeAdapter._handle_debug_report emits an error when _coach is None so UI flags clear
+    from arenamcp.pipe_adapter import PipeAdapter
+
+    adapter = PipeAdapter()
+    emitted: list[dict] = []
+    adapter._emit = lambda payload: emitted.append(payload)
+    adapter._handle_debug_report()
+    assert emitted and emitted[-1]["type"] == "bug_report_saved"
+    assert emitted[-1]["error"]
 
 
 @pytest.mark.parametrize("theme_name", ["dark", "light", "high-contrast"])

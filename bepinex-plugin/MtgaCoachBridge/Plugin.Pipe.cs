@@ -244,17 +244,15 @@ namespace MtgaCoachBridge
 
         private GameManager GetGameManager()
         {
-            // Host's Update() refreshes this every second. The host lives on
-            // its own DDOL'd GameObject so it survives MTGA scene transitions
-            // even when this Plugin's MonoBehaviour is destroyed.
+            // Host's Update() and GetGameManager() share a 1-second lookup
+            // cooldown. Trust a null result from an active host instead of
+            // falling back to FindObjectOfType on every bridge poll while on
+            // the loading screen / AssetPrep / Home.
             var host = MtgaCoachHost.Instance;
             if (host != null)
-            {
-                var cached = host.GetGameManager();
-                if (cached != null)
-                    return cached;
-            }
-            // Fallback: direct lookup (e.g. before host's first Update tick).
+                return host.GetGameManager();
+
+            // Fallback only if the persistent host has not been created yet.
             return FindObjectOfType<GameManager>();
         }
 

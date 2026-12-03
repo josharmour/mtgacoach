@@ -105,8 +105,10 @@ def _mulligan_hand_call(game_state: dict[str, Any]) -> str:
 
     hand = game_state.get("hand", []) or []
     taken = _mulligans_taken(game_state)
+    sit = None
     try:
-        verdict = mulligan_policy.mulligan_verdict(mulligan_policy.situation(game_state, taken))
+        sit = mulligan_policy.situation(game_state, taken)
+        verdict = mulligan_policy.mulligan_verdict(sit)
     except Exception:
         verdict = None
     if verdict is not None:
@@ -116,7 +118,7 @@ def _mulligan_hand_call(game_state: dict[str, Any]) -> str:
     n_lands = len(lands)
     if taken is not None and len(hand) - taken <= 4:
         return "KEEP"  # never mulligan to three
-    if n_lands <= 1 or n_lands >= 6:
+    if n_lands <= 1 or (n_lands >= 6 and not getattr(sit, "land_heavy_deck", False)):
         return "MULLIGAN"
     # 2 lands and nothing to develop is a mulligan on 7; a smaller keep takes it.
     if n_lands == 2 and not creatures and not taken:

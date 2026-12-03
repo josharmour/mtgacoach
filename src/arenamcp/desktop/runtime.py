@@ -969,6 +969,33 @@ def stage_managed_mac_bridge() -> bool:
     return True
 
 
+def _is_steam_mac_bundle(app_bundle: Path) -> bool:
+    """True when *app_bundle* is a Steam-installed MTGA.app on macOS."""
+    lowered_parts = {part.lower() for part in app_bundle.parts}
+    if "steam" in lowered_parts or "steamapps" in lowered_parts:
+        return True
+    return (app_bundle.parent / "steam_appid.txt").is_file()
+
+
+def _steam_mac_overlay_libraries() -> list[Path]:
+    """Return Steam's macOS overlay libraries when installed alongside Steam.AppBundle."""
+    steam_macos = (
+        Path.home()
+        / "Library"
+        / "Application Support"
+        / "Steam"
+        / "Steam.AppBundle"
+        / "Steam"
+        / "Contents"
+        / "MacOS"
+    )
+    overlay = steam_macos / "gameoverlayrenderer.dylib"
+    if not overlay.is_file():
+        return []
+    loader = steam_macos / "steamloader.dylib"
+    return [p for p in (loader, overlay) if p.is_file()]
+
+
 def _launch_mtga(mtga_dir: str, *, on_status: Callable[[str], None] | None = None) -> str:
     """Start MTGA.app with the native bridge library injected (DYLD_INSERT_LIBRARIES)."""
     global _native_mtga_process
@@ -1000,7 +1027,46 @@ def _launch_mtga(mtga_dir: str, *, on_status: Callable[[str], None] | None = Non
     env = os.environ.copy()
     env["SteamAppId"] = "2141910"
     env["SteamGameId"] = "2141910"
-    env["DYLD_INSERT_LIBRARIES"] = str(MAC_BRIDGE_LIBRARY)
+    dyld_libs: list[str] = []
+    disable_overlay = os.environ.get("MTGACOACH_DISABLE_STEAM_OVERLAY", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    steam_overlay_vars = (
+        "STEAM_DYLD_INSERT_LIBRARIES",
+        "SteamOverlayGameId",
+        "SteamClientLaunch",
+        "SteamEnv",
+        "ENABLE_VK_LAYER_VALVE_steam_overlay_1",
+    )
+    steam_libs: list[Path] = []
+    if not disable_overlay and _is_steam_mac_bundle(app_bundle):
+        steam_libs = _steam_mac_overlay_libraries()
+    if steam_libs:
+        # Put Steam's overlay dylibs first so their constructors initialize
+        # before libmtgacoach_probe's constructor unsets DYLD_INSERT_LIBRARIES.
+        steam_lib_strs = [str(p) for p in steam_libs]
+        dyld_libs.extend(steam_lib_strs)
+        env["STEAM_DYLD_INSERT_LIBRARIES"] = ":".join(steam_lib_strs)
+        env["SteamOverlayGameId"] = "2141910"
+        env["SteamClientLaunch"] = "1"
+        env["SteamEnv"] = "1"
+        env["ENABLE_VK_LAYER_VALVE_steam_overlay_1"] = "1"
+        steam_macos_dir = str(steam_libs[0].parent)
+        existing_fallback = env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
+        fallback_parts = [p for p in existing_fallback.split(":") if p]
+        if steam_macos_dir not in fallback_parts:
+            fallback_parts.insert(0, steam_macos_dir)
+            env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(fallback_parts)
+    else:
+        for var in steam_overlay_vars:
+            env.pop(var, None)
+    for existing_lib in env.get("DYLD_INSERT_LIBRARIES", "").split(":"):
+        if existing_lib and existing_lib not in dyld_libs and existing_lib != str(MAC_BRIDGE_LIBRARY):
+            dyld_libs.append(existing_lib)
+    dyld_libs.append(str(MAC_BRIDGE_LIBRARY))
+    env["DYLD_INSERT_LIBRARIES"] = ":".join(dyld_libs)
     log_path = Path(get_runtime_root()) / "mtga-launch.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if on_status:

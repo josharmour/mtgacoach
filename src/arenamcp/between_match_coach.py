@@ -125,6 +125,17 @@ def summarize_between_matches(
 ) -> BetweenMatchBrief | None:
     """Build an evidence-backed between-match coaching brief from recent MatchRecords."""
     all_recs = [r for r in records if isinstance(r, MatchRecord) and r.result in ("win", "loss")]
+    valid_latest = (
+        latest
+        if (latest is not None and isinstance(latest, MatchRecord) and latest.result in ("win", "loss"))
+        else None
+    )
+    if valid_latest is not None:
+        if valid_latest.match_id:
+            if not any(r.match_id == valid_latest.match_id for r in all_recs):
+                all_recs.append(valid_latest)
+        elif not any(r is valid_latest or r == valid_latest for r in all_recs):
+            all_recs.append(valid_latest)
     if not all_recs:
         return None
 
@@ -180,13 +191,21 @@ def summarize_between_matches(
             continue
         by_deck.setdefault(key, []).append(rec)
 
+    unknown_deck = False
     if cur_key and cur_key in by_deck:
         cur_recs = by_deck[cur_key]
         cur_name = next((r.deck_name for r in reversed(cur_recs) if r.deck_name), target.deck_name)
+    elif cur_key:
+        # Known deck identity/name with no prior matches in the window (brand-new deck):
+        # never aggregate unrelated decks into its record.
+        cur_recs = [target]
+        cur_name = target.deck_name or "this deck"
     else:
-        # No deck identity/name available: aggregate across all recent matches.
+        # Latest match has no deck identity/name: aggregate for summary only and never
+        # falsely attribute all-deck history to "your current deck".
+        unknown_deck = True
         cur_recs = [rec for rec, _ts in recent]
-        cur_name = target.deck_name or "your current deck"
+        cur_name = "all recent decks"
 
     cur_wins = sum(1 for r in cur_recs if r.result == "win")
     cur_losses = len(cur_recs) - cur_wins
@@ -220,6 +239,23 @@ def summarize_between_matches(
             best_alt = max(candidates, key=lambda s: (s.rate, s.total))
 
     sw, sl = session_wins, session_losses
+
+    if unknown_deck:
+        return BetweenMatchBrief(
+            action="small_sample",
+            headline=(
+                f"Session {sw}W-{sl}L (current deck unidentified — "
+                f"{window_days}d across all decks: {current.wins}W-{current.losses}L, {current.rate:.0%})."
+            ),
+            detail=(
+                "Deck identity was not recorded for this match, so per-deck win rate is not available yet."
+            ),
+            current_deck=current,
+            session_wins=sw,
+            session_losses=sl,
+            consecutive_losses=eff_losses,
+            best_alternative=None,
+        )
 
     # 1. Clear underperformance on current deck while a proven existing deck is available -> switch back
     if (
@@ -305,7 +341,7 @@ def summarize_between_matches(
         )
 
     # 4. Small sample (< 6 games, or 6-7 games near 50%)
-    if eff_losses >= 3 and best_alt is not None:
+    if trailing_losses >= 3 and best_alt is not None:
         return BetweenMatchBrief(
             action="switch_deck",
             headline=(
