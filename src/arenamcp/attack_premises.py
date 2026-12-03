@@ -87,8 +87,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from arenamcp.board_assessment import _body, _life
-from arenamcp.combat_keywords import has_combat_keyword
+from arenamcp.board_assessment import _body, _life, _side_rules
+from arenamcp.combat_keywords import attachments_by_host, has_combat_keyword, is_creature_now
 from arenamcp.combat_solver import _can_block, _resolve_attacker_damage, optimal_blocks
 from arenamcp.combat_strategy import loyalty
 
@@ -140,6 +140,37 @@ _CORRECTED_MARKERS = (
     "Tapped now is not tapped next combat",
     "reverses this turn's hold-back",
     "reverses that commitment",
+)
+
+# Dedicated idempotency marker for false_blocker_hold_correction so it never
+# suppresses tapped_crackback_correction on another sentence of the same plan.
+_HOLD_CORRECTED_MARKER = "Hold attackers without expecting to block"
+
+# Hold-back-to-block intent in declare-attackers reasoning (e.g. "Hold Crucias
+# to block Mischievous Mystic 2/1 flying"). Excludes passive "blocked by",
+# opponent-as-blocker ("Mystic can block it"), and negated block clauses
+# ("without expecting to block", "unable to block", "not holding to block").
+_HOLD_VERB = re.compile(
+    r"\b(?:hold(?:ing|s)?|keep(?:ing|s)?|sav(?:e|es|ing)|leav(?:e|es|ing)"
+    r"|stay(?:ing|s)?|reserv(?:e|es|ing)|no\s+attacks?|don'?t\s+attack)\b",
+    re.IGNORECASE,
+)
+_BLOCK_INTENT = re.compile(
+    r"\b(?:to\s+block|as\s+(?:a\s+)?blockers?|for\s+block(?:ing|ers?))\b",
+    re.IGNORECASE,
+)
+_NEGATED_BLOCK_INTENT = re.compile(
+    r"\b(?:without|not(?!\s+attack(?:ing|s)?\b)|never|unable|can'?t|cannot|no\s+way|don'?t(?!\s+attack\b))\b"
+    r"[^.!?;—–]{0,40}\b(?:expecting\s+)?(?:to\s+block|as\s+(?:a\s+)?blockers?|for\s+block(?:ing|ers?))\b",
+    re.IGNORECASE,
+)
+_PASSIVE_BLOCKED = re.compile(
+    r"\b(?:be(?:ing)?|get(?:ting)?|avoid(?:ing)?)\s+blocked\b|\bblocked\s+by\b",
+    re.IGNORECASE,
+)
+_FLYING_WORD = re.compile(
+    r"(?<!\bnon-)(?<!\bnon\s)(?<!\bno\s)(?<!\bwithout\s)\bfly(?:ing|ers?)\b",
+    re.IGNORECASE,
 )
 
 _HELD_NOTE = re.compile(r"attack held by guard: (.+?) not attacking")
@@ -684,6 +715,159 @@ def _commitment_snippet(reasoning: str, name: str) -> str:
         if re.search(rf"\b{re.escape(name.casefold())}\b", sentence.casefold()):
             return " ".join(sentence.split())[:120]
     return " ".join(str(reasoning).split())[:120]
+
+
+def _local_seat(state: dict) -> int | None:
+    local = state.get("local_seat_id")
+    if local is None:
+        for player in state.get("players") or []:
+            if player.get("is_local"):
+                local = player.get("seat_id")
+                break
+    return local
+
+
+def _our_creatures(state: dict) -> list[dict]:
+    seat = _local_seat(state)
+    if seat is None:
+        return []
+    creatures = []
+    for card in state.get("battlefield") or []:
+        if not isinstance(card, dict) or card.get("controller_seat_id") != seat:
+            continue
+        if not is_creature_now(card):
+            continue
+        creatures.append(card)
+    return creatures
+
+
+def _mentions_card(sentence_low: str, card: dict) -> bool:
+    """Whether ``sentence_low`` mentions ``card`` by full name or pre-comma legendary name."""
+    name = str(card.get("name") or "").strip().casefold()
+    if not name:
+        return False
+    if re.search(rf"\b{re.escape(name)}\b", sentence_low):
+        return True
+    short = name.split(",", 1)[0].strip()
+    if short != name and len(short) >= 4 and re.search(rf"\b{re.escape(short)}\b", sentence_low):
+        return True
+    return False
+
+
+def _evasion_reason(attacker_body: dict, blocker_body: dict) -> str:
+    if not blocker_body.get("_can_block", True):
+        return "cannot block"
+    if attacker_body.get("_unblockable"):
+        return "unblockable"
+    if has_combat_keyword(attacker_body, "flying") and not (
+        has_combat_keyword(blocker_body, "flying") or has_combat_keyword(blocker_body, "reach")
+    ):
+        return "flying"
+    return "blocking restriction"
+
+
+def false_blocker_hold_correction(
+    state: dict,
+    reasoning: str,
+    *,
+    held_creatures: list[dict] | None = None,
+) -> CrackbackCorrection:
+    """Correct a hold-back claim whose held creature(s) cannot legally block the named threat.
+
+    2026-12-03 (Crucias vs Lady Octopus, T10): the plan held Crucias (3/1,
+    ground) saying "Hold Crucias to block Mischievous Mystic 2/1 flying".
+    Uses :func:`board_assessment._body` and :func:`combat_solver._can_block`
+    — never invents rules of its own. Narration-only: never overrides the pick.
+    """
+    text = str(reasoning or "").strip()
+    if not text or _HOLD_CORRECTED_MARKER in text:
+        return CrackbackCorrection()
+    premise_sentence = next(
+        (
+            s
+            for s in _sentences(text)
+            if _HOLD_VERB.search(s)
+            and _BLOCK_INTENT.search(s)
+            and not _NEGATED_BLOCK_INTENT.search(s)
+            and not _PASSIVE_BLOCKED.search(s)
+        ),
+        "",
+    )
+    if not premise_sentence:
+        return CrackbackCorrection()
+
+    sent_low = premise_sentence.casefold()
+    ours_pool = (
+        list(held_creatures)
+        if held_creatures is not None
+        else [c for c in _our_creatures(state) if not c.get("is_tapped")]
+    )
+    if not ours_pool:
+        return CrackbackCorrection()
+    opp_seat = _opponent_seat(state)
+    battlefield = state.get("battlefield") or []
+    theirs_pool = [
+        card
+        for card in battlefield
+        if isinstance(card, dict) and card.get("controller_seat_id") == opp_seat and is_creature_now(card)
+    ]
+    if not theirs_pool:
+        return CrackbackCorrection()
+
+    attached = attachments_by_host(battlefield)
+    our_rules = _side_rules(battlefield, _local_seat(state))
+    opp_rules = _side_rules(battlefield, opp_seat)
+
+    named_ours = [c for c in ours_pool if _mentions_card(sent_low, c)]
+    blockers_raw = named_ours or ours_pool
+
+    blocker_bodies: list[dict] = []
+    for card in blockers_raw:
+        body = _body(card, _PROBE_TURN, our_rules, attached=attached)
+        if body is None:
+            return CrackbackCorrection()
+        blocker_bodies.append(body)
+
+    named_theirs = [c for c in theirs_pool if _mentions_card(sent_low, c)]
+    all_threat_bodies: list[dict] = []
+    for card in named_theirs or theirs_pool:
+        body = _body(card, _PROBE_TURN, opp_rules, attached=attached)
+        if body is None:
+            return CrackbackCorrection()
+        if named_theirs or (body.get("power", 0) > 0 and body.get("_can_attack", True)):
+            all_threat_bodies.append(body)
+
+    if named_theirs:
+        threat_bodies = all_threat_bodies
+    elif _FLYING_WORD.search(premise_sentence):
+        threat_bodies = [b for b in all_threat_bodies if has_combat_keyword(b, "flying")]
+    else:
+        threat_bodies = all_threat_bodies
+    if not threat_bodies:
+        return CrackbackCorrection()
+
+    # If ANY referenced held creature can legally block ANY referenced threat,
+    # the blocking premise is legal (no false positive).
+    for threat in threat_bodies:
+        for blocker in blocker_bodies:
+            if (
+                blocker.get("_can_block", True)
+                and not threat.get("_unblockable")
+                and _can_block(threat, blocker)
+            ):
+                return CrackbackCorrection()
+
+    reasons = sorted({_evasion_reason(t, b) for t in threat_bodies for b in blocker_bodies})
+    why = f" ({', '.join(reasons)})" if reasons else ""
+    who = (
+        ", ".join(dict.fromkeys(str(b.get("name") or "creature") for b in blocker_bodies))
+        if named_ours
+        else "None of our held creatures"
+    )
+    verb = "cannot legally block" if named_ours else "can legally block"
+    targets = ", ".join(dict.fromkeys(str(t.get("name") or "their creature") for t in threat_bodies))
+    replacement = f"{_HOLD_CORRECTED_MARKER} — {who} {verb} {targets}{why}."
+    return CrackbackCorrection(sentence=premise_sentence, text=replacement, mode="replace")
 
 
 def held_blocker_reconciliation(records: list[Any], attacker_names: list[str], outcome: str = "") -> str:

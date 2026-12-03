@@ -2742,6 +2742,7 @@ class ActionPlanner(_ActionLegalityMixin):
         if str(context.get("type") or "").lower() != "declare_attackers":
             return
         declared = next((a for a in plan.actions if a.action_type == ActionType.DECLARE_ATTACKERS), None)
+        self._check_false_blocker_hold(plan, state, context, declared)
         if declared is None or not declared.attacker_names:
             return
         original = _model_reasoning(plan, declared)
@@ -2806,6 +2807,77 @@ class ActionPlanner(_ActionLegalityMixin):
                 )
             ),
         )
+
+    def _check_false_blocker_hold(
+        self,
+        plan: ActionPlan,
+        state: dict,
+        context: dict,
+        declared: GameAction | None,
+    ) -> None:
+        """Correct a declare-attackers hold reason that expects a creature to block an unblockable threat."""
+        from arenamcp.attack_premises import false_blocker_hold_correction
+        from arenamcp.combat_identity import resolve_combatants
+        from arenamcp.combat_keywords import has_combat_keyword, is_creature_now
+
+        eligible = [int(i) for i in context.get("legal_attacker_ids") or [] if str(i).isdigit()] or [
+            int(entry.get("attackerInstanceId") or 0)
+            for entry in context.get("raw_attackers") or []
+            if isinstance(entry, dict)
+        ]
+        attacking_ids: set[int] = set()
+        if declared is not None and declared.attacker_names:
+            identities = list(declared.attacker_instance_ids)
+            if len(identities) != len(declared.attacker_names):
+                try:
+                    identities = resolve_combatants(declared.attacker_names, state, eligible, local_side=True)
+                except (KeyError, TypeError, ValueError):
+                    identities = []
+            attacking_ids = set(identities)
+
+        local_seat = state.get("local_seat_id")
+        if local_seat is None:
+            local_seat = next(
+                (p.get("seat_id") for p in state.get("players") or [] if p.get("is_local")),
+                None,
+            )
+        battlefield = state.get("battlefield") or []
+        # Include all untapped creatures that will be available to block next turn:
+        # held attackers, summoning-sick Main 1 plays, defenders, and vigilant attackers.
+        held = [
+            card
+            for card in battlefield
+            if isinstance(card, dict)
+            and card.get("controller_seat_id") == local_seat
+            and is_creature_now(card)
+            and not card.get("is_tapped")
+            and (card.get("instance_id") not in attacking_ids or has_combat_keyword(card, "vigilance"))
+        ]
+        if not held:
+            return
+
+        target_action = declared or (plan.actions[0] if plan.actions else None)
+        changed = False
+        if target_action is not None and target_action.reasoning:
+            corr = false_blocker_hold_correction(state, target_action.reasoning, held_creatures=held)
+            if corr.text and corr.sentence in target_action.reasoning:
+                target_action.reasoning = target_action.reasoning.replace(corr.sentence, corr.text)
+                changed = True
+        if plan.overall_strategy:
+            corr = false_blocker_hold_correction(state, plan.overall_strategy, held_creatures=held)
+            if corr.text and corr.sentence in plan.overall_strategy:
+                plan.overall_strategy = plan.overall_strategy.replace(corr.sentence, corr.text)
+                changed = True
+        if plan.voice_advice:
+            corr = false_blocker_hold_correction(state, plan.voice_advice, held_creatures=held)
+            if corr.text and corr.sentence in plan.voice_advice:
+                plan.voice_advice = plan.voice_advice.replace(corr.sentence, corr.text)
+                changed = True
+        if changed:
+            logger.warning(
+                "attack hold reasoning rested on an illegal block premise; corrected to: %s",
+                (plan.overall_strategy or (target_action.reasoning if target_action else ""))[:120],
+            )
 
     def _check_attack_line(self, plan: ActionPlan, state: dict, context: dict) -> None:
         """Hold declared attackers the searched lines keep home when attacking dies sooner (ledger #152).
@@ -9733,6 +9805,7 @@ class ActionPlanner(_ActionLegalityMixin):
         if not reasoning:
             return
         from arenamcp.attack_premises import (
+            false_blocker_hold_correction,
             held_blocker_reconciliation,
             tapped_crackback_correction,
             validated_attack_outcome,
@@ -9742,6 +9815,11 @@ class ActionPlanner(_ActionLegalityMixin):
         # Names collide across sides (their Boo vs our Boo): prefer our own
         # permanent when resolving an attacker by name.
         local_seat = game_state.get("local_seat_id")
+        if local_seat is None:
+            local_seat = next(
+                (p.get("seat_id") for p in game_state.get("players") or [] if p.get("is_local")),
+                None,
+            )
         cards_by_name: dict[str, dict[str, Any]] = {}
         for card in game_state.get("battlefield") or []:
             name = str(card.get("name") or "")
@@ -9752,7 +9830,34 @@ class ActionPlanner(_ActionLegalityMixin):
                 ours and cards_by_name[name].get("controller_seat_id") != local_seat
             ):
                 cards_by_name[name] = card
+        from arenamcp.combat_keywords import has_combat_keyword, is_creature_now
+
         attacker_cards = [cards_by_name[name] for name in attacker_names if name in cards_by_name] or None
+        attacker_ids = {card.get("instance_id") for card in attacker_cards or []}
+        held_creatures = [
+            card
+            for card in game_state.get("battlefield") or []
+            if isinstance(card, dict)
+            and card.get("controller_seat_id") == local_seat
+            and is_creature_now(card)
+            and not card.get("is_tapped")
+            and (card.get("instance_id") not in attacker_ids or has_combat_keyword(card, "vigilance"))
+        ]
+        if held_creatures:
+            hold_corr = false_blocker_hold_correction(game_state, reasoning, held_creatures=held_creatures)
+            if hold_corr.text and hold_corr.sentence in reasoning:
+                reasoning = reasoning.replace(hold_corr.sentence, hold_corr.text)
+                self._last_decision_reasoning = reasoning
+                if isinstance(self._last_decision_trace, dict):
+                    self._last_decision_trace["false_blocker_hold_claim"] = {
+                        "mode": hold_corr.mode,
+                        "premise": hold_corr.sentence,
+                        "correction": hold_corr.text,
+                    }
+                logger.warning(
+                    "attack hold reasoning rested on an illegal block premise; corrected to: %s",
+                    hold_corr.text[:120],
+                )
         target = next(
             (
                 str(value)

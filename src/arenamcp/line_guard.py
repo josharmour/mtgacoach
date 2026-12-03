@@ -918,6 +918,30 @@ def _attack_push(result, declared_ids, state, *, eligible, lethal_now, all_in, u
     )
 
 
+def _unblockable_threat_names(model: Any) -> list[str]:
+    """Sorted names of their attacking threats when NO creature of ours can legally block any of them."""
+    from arenamcp.combat_keywords import has_combat_keyword
+    from arenamcp.combat_solver import _can_block
+
+    ours = getattr(model, "ours", ()) or ()
+    threats = [
+        b for b in getattr(model, "theirs", ()) or () if (b.get("power") or 0) > 0 and b.get("_can_attack")
+    ]
+    if not threats or not ours:
+        return []
+    first_blockers = getattr(model, "our_first_blockers", None)
+    pool = first_blockers if first_blockers is not None else [b for b in ours if not b.get("_tapped")]
+    blockers = [b for b in pool if b.get("_can_block")]
+    for attacker in threats:
+        if attacker.get("_unblockable"):
+            continue
+        needed = 2 if has_combat_keyword(attacker, "menace") else 1
+        legal = sum(1 for blocker in blockers if _can_block(attacker, blocker))
+        if legal >= needed:
+            return []
+    return sorted({str(a.get("name") or "creature") for a in threats})
+
+
 def attack_line_note(result: LineSearchResult | None, state: dict) -> str:
     """The line search's attack-vs-hold verdict for a declare-attackers prompt, or '' (ledger #152).
 
@@ -943,6 +967,15 @@ def attack_line_note(result: LineSearchResult | None, state: dict) -> str:
             f"{result.posture_reason}. Verdict: {result.posture.upper()}"
         )
         if result.posture == "hold":
+            unblockable = _unblockable_threat_names(model)
+            if unblockable:
+                names = ", ".join(unblockable)
+                return (
+                    f"{head}. Not lethal this turn. None of our creatures can legally block their "
+                    f"{names} — do not hold expecting to block them; keep the attackers the search "
+                    "keeps home only to avoid losing them to their blockers unless you can name what "
+                    "it is missing."
+                )
             return (
                 f"{head}. Not lethal this turn. Their creatures being tapped now does not make an attack "
                 "free: an attacker without vigilance stays tapped through their next turn and cannot "

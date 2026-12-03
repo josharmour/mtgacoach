@@ -737,6 +737,15 @@ class MTGADatabase:
                     "WHERE p.Id = ? ORDER BY l.Formatted = 1 DESC LIMIT 1",
                     (prompt_id,),
                 ).fetchone()
+                if row is None:
+                    # Some IdType_PromptParameterIndex choices (e.g. Crucias's
+                    # ambitious/expedient: 704023/704024, Khans/Dragons:
+                    # 927521/927522) carry Prompts.LocId directly in promptId.
+                    row = self._conn.execute(
+                        "SELECT l.Loc FROM Prompts p JOIN Localizations_enUS l ON l.LocId = p.LocId "
+                        "WHERE p.LocId = ? ORDER BY l.Formatted = 1 DESC LIMIT 1",
+                        (prompt_id,),
+                    ).fetchone()
             except Exception as e:  # older builds without a Prompts table
                 logger.debug(f"Prompt lookup failed for id {prompt_id}: {e}")
                 return None

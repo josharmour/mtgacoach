@@ -576,18 +576,28 @@ def prompt_choice_ids(request: Any) -> dict[int, int]:
     """{selection id: prompt id} for a SelectN whose ids index its prompt parameters, else {}.
 
     ``request`` is the log's selectNReq or the bridge's reflected request
-    payload (UnfilteredIds / ReqPrompt).
+    payload (UnfilteredIds / Ids / ReqPrompt). When Arena omits ``unfilteredIds``
+    because every choice is legal (e.g. Crucias's ambitious/expedient), ``ids``
+    pairs 1-to-1 with the prompt's ``ParameterType_PromptId`` entries.
     """
     if not isinstance(request, dict):
         return {}
-    unfiltered = request.get("unfilteredIds") or request.get("UnfilteredIds") or []
+    option_ids = (
+        request.get("unfilteredIds")
+        or request.get("UnfilteredIds")
+        or request.get("select_n_unfiltered_ids")
+        or request.get("ids")
+        or request.get("Ids")
+        or request.get("select_n_ids")
+        or []
+    )
     for key in ("reqPrompt", "ReqPrompt", "prompt", "Prompt"):
         prompt = request.get(key)
         params = (prompt.get("parameters") or prompt.get("Parameters")) if isinstance(prompt, dict) else None
         prompt_ids = [_param_prompt_id(param) for param in params or []]
-        if prompt_ids and all(prompt_ids) and len(prompt_ids) == len(unfiltered):
+        if prompt_ids and all(prompt_ids) and len(prompt_ids) == len(option_ids):
             try:
-                return {int(oid): pid for oid, pid in zip(unfiltered, prompt_ids, strict=True)}
+                return {int(oid): pid for oid, pid in zip(option_ids, prompt_ids, strict=True)}
             except (TypeError, ValueError):
                 return {}
     return {}
