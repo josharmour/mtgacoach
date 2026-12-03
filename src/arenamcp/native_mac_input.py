@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import fcntl
 import io
 import logging
 import math
@@ -18,6 +17,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # Windows does not provide POSIX fcntl
+    fcntl = None  # type: ignore[assignment]
 
 from PIL import Image, ImageChops, ImageStat
 
@@ -232,6 +236,9 @@ class NativeMacInput:
     @contextlib.contextmanager
     def _input_lock():
         """Serialize real HID clicks across concurrent Mac Coach instances."""
+        if fcntl is None:
+            yield
+            return
         lock_path = Path(tempfile.gettempdir()) / "mtgacoach-mac-input.lock"
         fh = open(lock_path, "a+")  # noqa: SIM115
         try:

@@ -1,13 +1,18 @@
 """Native macOS screen input (auto-queue's clicks) refuses stale, covered or unverifiable input."""
 
 import ctypes
+import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from PIL import Image, ImageDraw
 from tests.mac_fakes import InstantEvent, command, fake_native_controller, make_frame
 
+import arenamcp.native_mac_input as native_mac_input
 from arenamcp.native_mac_input import (
     DesktopAction,
     DesktopFrame,
@@ -228,3 +233,47 @@ def test_hover_glow_and_sparkles_are_not_an_effect():
     assert not click_changed_screen(before, before, CLAIM_CLICK)
     moved = DesktopFrame(GameWindow(42, 123, (0, 0, 800, 467)), before.image, time.monotonic())
     assert click_changed_screen(before, moved, CLAIM_CLICK)
+
+
+def test_auto_queue_imports_and_constructs_without_fcntl():
+    """Windows lacks POSIX fcntl; importing auto_queue must not stop auto-queue."""
+    src_dir = str(Path(native_mac_input.__file__).resolve().parents[1])
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else src_dir
+    script = (
+        "import sys\n"
+        "sys.modules['fcntl'] = None\n"
+        "import arenamcp.native_mac_input as nmi\n"
+        "assert nmi.fcntl is None\n"
+        "with nmi.NativeMacInput._input_lock():\n"
+        "    pass\n"
+        "from arenamcp.auto_queue import AutoQueueNavigator\n"
+        "nav = AutoQueueNavigator(backend=object(), get_game_state=lambda: {})\n"
+        "nav.set_enabled(True)\n"
+        "assert nav.process_tick({}) is False\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_input_lock_serializes_concurrent_posix_instances(monkeypatch, tmp_path):
+    """Control: on POSIX with fcntl present, a held lock still blocks concurrent clicks."""
+    posix_fcntl = pytest.importorskip("fcntl")
+    monkeypatch.setattr(native_mac_input.tempfile, "gettempdir", lambda: str(tmp_path))
+    lock_file = tmp_path / "mtgacoach-mac-input.lock"
+
+    with open(lock_file, "a+") as holder:
+        posix_fcntl.flock(holder.fileno(), posix_fcntl.LOCK_EX | posix_fcntl.LOCK_NB)
+        try:
+            with pytest.raises(DesktopUnavailable, match="Another Coach instance is clicking Arena"):
+                with NativeMacInput._input_lock():
+                    pass
+        finally:
+            posix_fcntl.flock(holder.fileno(), posix_fcntl.LOCK_UN)
+
+    # Once released, acquiring the lock succeeds and releases cleanly afterward.
+    with NativeMacInput._input_lock():
+        pass
+    with NativeMacInput._input_lock():
+        pass
