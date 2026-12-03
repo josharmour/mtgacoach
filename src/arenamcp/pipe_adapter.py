@@ -84,7 +84,6 @@ _GAME_PLAN_REFORM_MARKER = "Game plan reform ("
 _TELEMETRY_CALL_PREFIXES = (
     "background.game_plan",
     "background.deck_playbook",
-    "background.deck_study",
     "background.commentary",
     "decision.",
 )

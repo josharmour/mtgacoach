@@ -12139,7 +12139,8 @@ class ActionPlanner(_ActionLegalityMixin):
                 non_pass_playable = [
                     o
                     for o in decision.options
-                    if (o.meta or {}).get("actionType") != "ActionType_Pass"
+                    if o.option_id != "pass"
+                    and (o.meta or {}).get("actionType") != "ActionType_Pass"
                     and o.payable is not False
                 ]
                 is_non_trivial_choice = (

@@ -1280,7 +1280,7 @@ class CompactCoachPanel(QWidget):
         finish = str(metrics.get("finish_reason") or "").lower()
         error = str(metrics.get("error") or "")
 
-        if call_class in ("background.game_plan", "background.deck_playbook", "background.deck_study"):
+        if call_class in ("background.game_plan", "background.deck_playbook"):
             st = self._strategy_telemetry
             if status == "in_flight":
                 st["state"] = "thinking"
