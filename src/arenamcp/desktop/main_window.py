@@ -5,8 +5,10 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
+import time
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QGuiApplication, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,7 +37,7 @@ from .leaderboard_tab import LeaderboardTab
 from .performance_tab import PerformanceTab
 from .repair_tab import RepairTab
 from .runtime import open_url, read_version
-from .theme import apply_theme, available_themes, load_saved_theme, save_theme, span
+from .theme import apply_theme, available_themes, load_saved_theme, repolish, save_theme, span
 from .ui_watchdog import UiAnrWatchdog, WatchdogPingBridge
 
 logger = logging.getLogger(__name__)
@@ -71,6 +73,7 @@ class MainWindow(QMainWindow):
     """Top-level application window for the MTGA Coach desktop HUD."""
 
     _WINDOW_GEOMETRY_KEY = "desktop_window_geometry"
+    _remoteReleaseFound = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -78,6 +81,19 @@ class MainWindow(QMainWindow):
         self._current_theme = load_saved_theme()
         self._theme_actions: dict[str, QAction] = {}
         self._debug_logging_action: QAction | None = None
+        self._in_match = False
+        self._remote_release_version: str | None = None
+        self._remote_check_in_flight = False
+        self._update_reminder_dialog: QMessageBox | None = None
+        self._update_snoozed_version: str | None = None
+        self._update_snoozed_until: float = 0.0
+        self._matches_since_update_snooze: int = 0
+        self._update_paused_auto_queue_version: str | None = None
+        self._update_btn_variant: str = ""
+        self._update_action: QAction | None = None
+        self._update_timer: QTimer | None = None
+        self._remote_update_timer: QTimer | None = None
+        self._startup_update_timer: QTimer | None = None
 
         from .build_info import window_title
 
@@ -87,6 +103,8 @@ class MainWindow(QMainWindow):
         self._session = CoachSession(self)
         # The engine's own between-matches request takes the button's path.
         self._session.engineReloadRequested.connect(self._safe_engine_reload)
+        self._session.gameStateChanged.connect(self._on_game_state_for_updates)
+        self._remoteReleaseFound.connect(self._on_remote_release_found)
 
         # Setup & Repair sub-interface
         self.repair_tab = RepairTab()
@@ -352,17 +370,27 @@ class MainWindow(QMainWindow):
         from arenamcp.support import contact_support
 
         help_menu = menu_bar.addMenu("Help")
-        from .release_updates import PENDING_ENV
+        from .release_updates import PENDING_ENV, REMOTE_CHECK_INTERVAL_MS, is_dev_checkout
 
+        self.coach_panel.update_btn.clicked.connect(self._on_update_button_clicked)
         if os.environ.get(PENDING_ENV):
             self._update_action = help_menu.addAction("No Coach update staged")
-            self._update_action.triggered.connect(self._approve_release)
-            self.coach_panel.update_btn.clicked.connect(self._update_action.trigger)
+            self._update_action.triggered.connect(self._on_update_button_clicked)
             self.coach_panel.update_btn.show()
             self._update_timer = QTimer(self)
             self._update_timer.timeout.connect(self._show_pending_release)
             self._update_timer.start(3000)
-            self._show_pending_release()
+            # Sync button label/state without popping a dialog inside __init__().
+            self._show_pending_release(allow_prompt=False)
+        if not is_dev_checkout():
+            self._remote_update_timer = QTimer(self)
+            self._remote_update_timer.timeout.connect(self._start_remote_release_check)
+            self._remote_update_timer.start(REMOTE_CHECK_INTERVAL_MS)
+        if os.environ.get(PENDING_ENV) or not is_dev_checkout():
+            self._startup_update_timer = QTimer(self)
+            self._startup_update_timer.setSingleShot(True)
+            self._startup_update_timer.timeout.connect(self._on_startup_update_check)
+            self._startup_update_timer.start(5000)
         contact_act = help_menu.addAction("Contact support…")
         contact_act.triggered.connect(lambda: contact_support(self))
         keys_act = help_menu.addAction("Keyboard Shortcuts")
@@ -409,6 +437,8 @@ class MainWindow(QMainWindow):
             gear_menu.addAction(stop_autoplay_act)
         gear_menu.addAction(reload_act)
         gear_menu.addAction(restart_act)
+        if self._update_action is not None:
+            gear_menu.addAction(self._update_action)
         # Share QActions (Qt-safe), never share QMenu widget instances across parents.
         gear_guards_menu = gear_menu.addMenu("Autopilot Guards")
         gear_guards_menu.setToolTipsVisible(True)
@@ -711,25 +741,87 @@ class MainWindow(QMainWindow):
         dialog.setModal(False)
         dialog.show()
 
-    def _show_pending_release(self):
-        from .release_updates import update_status
+    def _on_game_state_for_updates(self, state: dict) -> None:
+        from .release_updates import state_is_in_match
+
+        now_in_match = state_is_in_match(state)
+        was_in_match = self._in_match
+        self._in_match = now_in_match
+        if was_in_match and not now_in_match:
+            if self._update_snoozed_version is not None:
+                self._matches_since_update_snooze += 1
+            self._maybe_prompt_update_reminder()
+
+    def _on_startup_update_check(self) -> None:
+        if self._closed:
+            return
+        self._start_remote_release_check()
+        self._maybe_prompt_update_reminder()
+
+    def _start_remote_release_check(self) -> None:
+        from .release_updates import fetch_latest_published_version, is_dev_checkout
+
+        if self._closed or self._remote_check_in_flight or is_dev_checkout():
+            return
+        self._remote_check_in_flight = True
+
+        def _worker() -> None:
+            try:
+                latest = fetch_latest_published_version()
+                if latest and not self._closed:
+                    try:
+                        self._remoteReleaseFound.emit(latest)
+                    except RuntimeError:
+                        pass
+            finally:
+                self._remote_check_in_flight = False
+
+        threading.Thread(target=_worker, name="mtgacoach-release-check", daemon=True).start()
+
+    def _on_remote_release_found(self, latest_version: str) -> None:
+        if self._closed or not latest_version:
+            return
+        self._remote_release_version = latest_version
+        self._show_pending_release()
+
+    def _current_update_reminder(self):
+        from .release_updates import build_update_reminder, is_downloading_update, pending_update
+
+        return build_update_reminder(
+            read_version(),
+            staged_update=pending_update(),
+            remote_version=self._remote_release_version,
+            downloading=is_downloading_update(),
+        )
+
+    def _set_update_button_variant(self, button, variant: str) -> None:
+        if variant == self._update_btn_variant:
+            return
+        self._update_btn_variant = variant
+        button.setProperty("variant", variant)
+        repolish(button)
+
+    def _show_pending_release(self, *, allow_prompt: bool = True):
+        from .release_updates import is_outdated, update_status
 
         update = update_status()
-        ready = bool(update and update[1] is not None)
-        self._update_action.setEnabled(ready)
+        downloading = bool(update and update[1] is None)
+        staged_ready = bool(update and update[1] is not None)
+        remote_ver = self._remote_release_version
+        remote_outdated = bool(not downloading and remote_ver and is_outdated(read_version(), remote_ver))
+        actionable = staged_ready or remote_outdated
+
+        if self._update_action is not None:
+            self._update_action.setEnabled(actionable)
         button = self.coach_panel.update_btn
-        button.setEnabled(ready)
-        if not ready:
-            self._update_action.setText("No Coach update staged")
-            button.setText(f"Downloading {update[0]}…" if update else "Update")
-            button.setToolTip(
-                "Coach is downloading an update." if update else "No update is ready to install."
-            )
-        else:
+        button.setEnabled(actionable)
+
+        if staged_ready and update is not None:
             text = f"Restart to install Coach {update[0]}…"
             button.setText(f"Update to {update[0]}")
             button.setToolTip(text)
-            if self._update_action.text() != text:
+            self._set_update_button_variant(button, "primary")
+            if self._update_action is not None and self._update_action.text() != text:
                 self._update_action.setText(text)
                 message = (
                     "Coach will restart between matches."
@@ -737,6 +829,145 @@ class MainWindow(QMainWindow):
                     else "A runtime or bridge update is ready. Click Update to install it."
                 )
                 self.statusBar().showMessage(message)
+        elif downloading and update is not None:
+            if self._update_action is not None:
+                self._update_action.setText("No Coach update staged")
+            button.setText(f"Downloading {update[0]}…")
+            button.setToolTip("Coach is downloading an update.")
+            self._set_update_button_variant(button, "")
+        elif remote_outdated and remote_ver is not None:
+            text = f"Update available: Coach {remote_ver}…"
+            if self._update_action is not None:
+                self._update_action.setText(text)
+            button.setText(f"Update to {remote_ver}")
+            button.setToolTip(text)
+            button.show()
+            self._set_update_button_variant(button, "primary")
+        else:
+            if self._update_action is not None:
+                self._update_action.setText("No Coach update staged")
+            button.setText("Update")
+            button.setToolTip("No update is ready to install.")
+            self._set_update_button_variant(button, "")
+
+        if allow_prompt and actionable:
+            self._maybe_prompt_update_reminder()
+
+    def _on_update_button_clicked(self) -> None:
+        from .release_updates import pending_update
+
+        if pending_update() is not None:
+            if self._update_reminder_dialog is not None:
+                self._update_reminder_dialog.close()
+                self._update_reminder_dialog = None
+            self._approve_release()
+            return
+        self._maybe_prompt_update_reminder(force=True)
+
+    def _maybe_prompt_update_reminder(self, *, force: bool = False) -> bool:
+        from .release_updates import (
+            PENDING_ENV,
+            SNOOZE_SECONDS,
+            download_url,
+            format_reminder_copy,
+            should_prompt_reminder,
+        )
+
+        if self._closed:
+            return False
+        reminder = self._current_update_reminder()
+        if reminder is None:
+            return False
+        current_dialog = self._update_reminder_dialog
+        if current_dialog is not None and current_dialog.isVisible():
+            if force:
+                current_dialog.raise_()
+                current_dialog.activateWindow()
+            return False
+
+        now = time.monotonic()
+        if not force and not should_prompt_reminder(
+            reminder,
+            in_match=self._in_match,
+            snoozed_version=self._update_snoozed_version,
+            snoozed_until=self._update_snoozed_until,
+            matches_since_snooze=self._matches_since_update_snooze,
+            now=now,
+        ):
+            return False
+
+        # If a player is urgently behind (>= 10 builds or major/minor jump) on Auto-queue,
+        # pause Auto-queue once for this session without modifying saved settings.
+        paused_auto_queue = False
+        if (
+            not force
+            and reminder.urgent
+            and not (reminder.staged and reminder.automatic)
+            and self._update_paused_auto_queue_version != reminder.target_version
+            and getattr(self.coach_panel, "_auto_queue_enabled", False)
+        ):
+            self._update_paused_auto_queue_version = reminder.target_version
+            paused_auto_queue = self.coach_panel.pause_auto_queue(
+                f"Paused: MTGA Coach {reminder.target_version} update waiting."
+            )
+
+        managed_host = bool(os.environ.get(PENDING_ENV))
+        title, main_text, info_text = format_reminder_copy(
+            reminder,
+            managed_host=managed_host,
+            paused_auto_queue=paused_auto_queue,
+        )
+
+        # Record prompt immediately so repeated 3s polls never stack dialogs.
+        self._update_snoozed_version = reminder.target_version
+        self._update_snoozed_until = now + SNOOZE_SECONDS
+        self._matches_since_update_snooze = 0
+
+        dialog = QMessageBox(self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        dialog.setWindowTitle(title)
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(main_text)
+        dialog.setInformativeText(info_text)
+
+        download_btn = None
+        if reminder.staged:
+            primary_btn = dialog.addButton("Update & Restart Now", QMessageBox.AcceptRole)
+        elif managed_host:
+            primary_btn = dialog.addButton("Quit to Update", QMessageBox.AcceptRole)
+            download_btn = dialog.addButton("Download Page", QMessageBox.ActionRole)
+        else:
+            primary_btn = dialog.addButton("Open Download Page", QMessageBox.AcceptRole)
+        later_btn = dialog.addButton("Later", QMessageBox.RejectRole)
+        dialog.setDefaultButton(primary_btn)
+
+        def _chosen(button) -> None:
+            if button is primary_btn:
+                if reminder.staged:
+                    self._apply_release(approved=True)
+                elif managed_host:
+                    # Exit cleanly (code 0) so reopening from the shortcut triggers
+                    # Velopack's startup CheckForUpdatesAsync() (exit 42 keeps the old host).
+                    self.close()
+                else:
+                    open_url(download_url())
+            elif download_btn is not None and button is download_btn:
+                open_url(download_url())
+            elif button is later_btn:
+                self._update_snoozed_version = reminder.target_version
+                self._update_snoozed_until = time.monotonic() + SNOOZE_SECONDS
+                self._matches_since_update_snooze = 0
+
+        def _clear_dialog(_result: int = 0) -> None:
+            if self._update_reminder_dialog is dialog:
+                self._update_reminder_dialog = None
+
+        dialog.buttonClicked.connect(_chosen)
+        dialog.finished.connect(_clear_dialog)
+        self._update_reminder_dialog = dialog
+        dialog.setModal(False)
+        dialog.show()
+        return True
 
     def _approve_release(self):
         from .release_updates import pending_update
@@ -795,6 +1026,16 @@ class MainWindow(QMainWindow):
                     "height": self.height(),
                 },
             )
+
+        if self._update_timer is not None:
+            self._update_timer.stop()
+        if self._remote_update_timer is not None:
+            self._remote_update_timer.stop()
+        if self._startup_update_timer is not None:
+            self._startup_update_timer.stop()
+        if self._update_reminder_dialog is not None:
+            self._update_reminder_dialog.close()
+            self._update_reminder_dialog = None
 
         if hasattr(self, "_ui_watchdog") and self._ui_watchdog:
             self._ui_watchdog.stop()
@@ -902,6 +1143,16 @@ class MainWindow(QMainWindow):
                     "height": self.height(),
                 },
             )
+
+        if self._update_timer is not None:
+            self._update_timer.stop()
+        if self._remote_update_timer is not None:
+            self._remote_update_timer.stop()
+        if self._startup_update_timer is not None:
+            self._startup_update_timer.stop()
+        if self._update_reminder_dialog is not None:
+            self._update_reminder_dialog.close()
+            self._update_reminder_dialog = None
 
         if hasattr(self, "_ui_watchdog") and self._ui_watchdog:
             self._ui_watchdog.stop()

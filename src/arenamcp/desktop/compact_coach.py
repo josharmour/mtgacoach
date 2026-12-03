@@ -1786,6 +1786,16 @@ class CompactCoachPanel(QWidget):
         except Exception:
             pass
 
+    def pause_auto_queue(self, reason: str = "") -> bool:
+        """Pause Auto-queue for the running session without overwriting saved settings."""
+        if not self._auto_queue_enabled:
+            return False
+        self._auto_queue_enabled = False
+        self._auto_queue_detail = reason
+        self._render_auto_queue_status()
+        self._session.set_auto_queue(False)
+        return True
+
     def _toggle_auto_queue(self) -> None:
         """Master Auto-queue on/off toggle (uses the currently selected queue mode)."""
         mode = self._current_auto_queue_mode()

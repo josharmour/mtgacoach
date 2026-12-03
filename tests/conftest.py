@@ -482,6 +482,16 @@ def _cloud_sync_hooks_are_inert(monkeypatch):
     monkeypatch.setattr("arenamcp.cloud_sync._default_opener", forbidden_sync_http)
 
 
+@pytest.fixture(autouse=True)
+def _release_update_checks_are_inert(monkeypatch):
+    """Prevent desktop tests from making live GitHub manifest requests."""
+
+    def forbidden_release_http(*args, **kwargs):
+        raise AssertionError("release_updates HTTP transport must be explicitly faked in tests")
+
+    monkeypatch.setattr("arenamcp.desktop.release_updates._default_opener", forbidden_release_http)
+
+
 @pytest.fixture(scope="session")
 def qapp_args():
     """Arguments passed to QApplication when created for testing."""
