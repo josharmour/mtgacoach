@@ -662,8 +662,7 @@ def fetch_for_missing_color(
 
     # Never override Pass in Main 2 if we still have a castable spell we chose not to cast.
     if is_own_main2 and any(
-        (o.meta or {}).get("actionType") == "ActionType_Cast" and o.payable is True
-        for o in decision.options
+        (o.meta or {}).get("actionType") == "ActionType_Cast" and o.payable is True for o in decision.options
     ):
         return None
 
@@ -772,7 +771,9 @@ def _controlled_landfall_permanents(state: dict[str, Any], local: Any) -> list[d
     ]
 
 
-def _playable_free_fetch_options(decision: Any, game_state: dict[str, Any], local: Any) -> list[tuple[Any, str]]:
+def _playable_free_fetch_options(
+    decision: Any, game_state: dict[str, Any], local: Any
+) -> list[tuple[Any, str]]:
     life = _local_life(game_state, local)
     options = getattr(decision, "options", ()) or ()
     # Count playable ActionType_Activate options per source instance so multi-ability
@@ -820,7 +821,9 @@ def landfall_fetch_notes(decision: Any, game_state: dict[str, Any]) -> list[str]
     if not fetches:
         return []
     fetch_name = fetches[0][1]
-    lf_names = ", ".join(dict.fromkeys(str(c.get("name") or "Landfall permanent") for c in landfall_cards[:3]))
+    lf_names = ", ".join(
+        dict.fromkeys(str(c.get("name") or "Landfall permanent") for c in landfall_cards[:3])
+    )
     return [
         f"LANDFALL FETCH: Activating {fetch_name} puts a basic land onto the battlefield and triggers "
         f"{lf_names} (Landfall) immediately — even if the fetched land enters tapped. Crack it before "
@@ -857,8 +860,7 @@ def fetch_for_landfall_combat(
         return None
     # If the player still has a castable spell in hand, leave sequencing to the model.
     if any(
-        (o.meta or {}).get("actionType") == "ActionType_Cast" and o.payable is True
-        for o in decision.options
+        (o.meta or {}).get("actionType") == "ActionType_Cast" and o.payable is True for o in decision.options
     ):
         return None
 

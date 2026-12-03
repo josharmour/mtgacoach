@@ -1518,9 +1518,7 @@ def test_linked_arena_account_replays_and_profile_routing_preserve_anonymous_han
     assert up2.status_code == 200
     share_new = up2.json()["share_id"]
     with db.get_db() as conn:
-        row_new = conn.execute(
-            "SELECT owner FROM match_replays WHERE share_id = ?", (share_new,)
-        ).fetchone()
+        row_new = conn.execute("SELECT owner FROM match_replays WHERE share_id = ?", (share_new,)).fetchone()
     assert row_new["owner"] == prof2["owner"]
 
     # 5. Legacy replay uploaded under root_owner (no arena_account_id) STILL attaches to Account 2's match list.

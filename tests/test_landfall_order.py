@@ -301,7 +301,12 @@ def test_fetch_for_missing_color_cracks_fabled_passage_on_opp_end_step_with_zero
         state,
         battlefield=[
             fabled,
-            {"instance_id": 503, "name": "Forest", "controller_seat_id": 1, "type_line": "Basic Land — Forest"},
+            {
+                "instance_id": 503,
+                "name": "Forest",
+                "controller_seat_id": 1,
+                "type_line": "Basic Land — Forest",
+            },
         ],
     )
     assert fetch_for_missing_color(decision, with_forest, "pass") is None
@@ -381,7 +386,12 @@ def test_colored_land_over_colorless_prefers_green_or_fetch_on_t1_with_elves():
     with_forest = dict(
         state,
         battlefield=[
-            {"instance_id": 604, "name": "Forest", "controller_seat_id": 1, "type_line": "Basic Land — Forest"}
+            {
+                "instance_id": 604,
+                "name": "Forest",
+                "controller_seat_id": 1,
+                "type_line": "Basic Land — Forest",
+            }
         ],
     )
     assert colored_land_over_colorless(decision, with_forest, "idx:0") is None
@@ -627,7 +637,9 @@ def test_non_trivial_own_turn_choice_uses_96_token_bounded_thinking(monkeypatch)
         "ActionsAvailable",
         (
             DecisionOption("idx:0", "Play Forest", payable=True, meta={"actionType": "ActionType_Play"}),
-            DecisionOption("idx:1", "Cast Llanowar Elves", payable=True, meta={"actionType": "ActionType_Cast"}),
+            DecisionOption(
+                "idx:1", "Cast Llanowar Elves", payable=True, meta={"actionType": "ActionType_Cast"}
+            ),
             DecisionOption("pass", "Pass", payable=True, meta={"actionType": "ActionType_Pass"}),
         ),
     )

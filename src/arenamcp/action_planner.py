@@ -5121,12 +5121,9 @@ class ActionPlanner(_ActionLegalityMixin):
             or ((accept.meta or {}).get("promptText") if accept is not None else "")
             or ""
         ).lower()
-        log_context_authoritative = (
-            context.get("type") == "optional_action"
-            and (
-                not all(value > 0 for value in decision.request_id)
-                or (raw.get("gameStateId"), raw.get("msgId")) == decision.request_id
-            )
+        log_context_authoritative = context.get("type") == "optional_action" and (
+            not all(value > 0 for value in decision.request_id)
+            or (raw.get("gameStateId"), raw.get("msgId")) == decision.request_id
         )
         prompt_card_ids = set((accept.meta or {}).get("promptCardIds") or ()) if accept is not None else set()
         local_seat = game_state.get("local_seat_id")
@@ -5162,8 +5159,7 @@ class ActionPlanner(_ActionLegalityMixin):
             )
         )
         if (log_commander_return or bridge_commander_return) and (
-            self._committed_commander_return(game_state, context)
-            or not self._has_deck_rule("commander_zone")
+            self._committed_commander_return(game_state, context) or not self._has_deck_rule("commander_zone")
         ):
             # The log parser verifies prompt 144, ZoneTransfer, and ownership,
             # and the bridge prompt_text ("Move your commander to the command
@@ -12129,7 +12125,9 @@ class ActionPlanner(_ActionLegalityMixin):
             extra_reasons: list[str] = []
             if lf_fetch:
                 extra_reasons.append("landfall fetchland trigger available")
-            e4_reasons = tuple(dict.fromkeys((*([critical] if critical else ()), *ev_reasons, *extra_reasons)))
+            e4_reasons = tuple(
+                dict.fromkeys((*([critical] if critical else ()), *ev_reasons, *extra_reasons))
+            )
             # Keep bounded thinking ON (96 tokens, ~1.2s on Dual TP=2 + MTP) for
             # every non-trivial own-turn choice (2+ distinct non-pass playable options,
             # or non-trivial targeting/modal/search/optional prompts) so Gemma-4-31B
@@ -12144,11 +12142,10 @@ class ActionPlanner(_ActionLegalityMixin):
                     and o.payable is not False
                 ]
                 is_non_trivial_choice = (
-                    (decision.request_type == "ActionsAvailable" and len(non_pass_playable) >= 2)
-                    or (
-                        decision.request_type in {"SelectTargets", "OptionalAction", "Search", "SelectN"}
-                        and len(decision.options) >= 2
-                    )
+                    decision.request_type == "ActionsAvailable" and len(non_pass_playable) >= 2
+                ) or (
+                    decision.request_type in {"SelectTargets", "OptionalAction", "Search", "SelectN"}
+                    and len(decision.options) >= 2
                 )
                 if is_non_trivial_choice:
                     e4_reasons = ("non-trivial own-turn choice",)
@@ -12495,7 +12492,9 @@ class ActionPlanner(_ActionLegalityMixin):
         if remaining_budget <= 0:
             raise concurrent.futures.TimeoutError("Arena clock reserved for safe default")
         normal_budget = min(normal_budget, remaining_budget)
-        e4_token_budget = opponent_turn_bounded_cap if opponent_turn_bounded_cap is not None else non_trivial_cap
+        e4_token_budget = (
+            opponent_turn_bounded_cap if opponent_turn_bounded_cap is not None else non_trivial_cap
+        )
         e4_budget = (
             PivotalCallBudget(
                 deadline=decision_deadline,

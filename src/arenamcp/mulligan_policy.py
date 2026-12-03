@@ -866,11 +866,7 @@ def situation(state: dict, mulligans: int | None = None) -> MulliganSituation:
     opening = _opening_cards(state, hand)
     mull_val = mulligans if mulligans is not None else mulligans_from_state(state)
     free_mulls = free_mulligans_from_state(state)
-    keep_size = (
-        None
-        if mull_val is None
-        else max(0, len(opening) - max(0, mull_val - max(0, free_mulls)))
-    )
+    keep_size = None if mull_val is None else max(0, len(opening) - max(0, mull_val - max(0, free_mulls)))
     is_land_heavy = land_frac >= 0.60
     cmd_status = _land_heavy_commander_status(state, opening, keep_size) if is_land_heavy else ""
     return MulliganSituation(
@@ -936,7 +932,11 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                 "keep",
                 f"land-heavy commander deck (~{found.deck_land_fraction:.0%} lands): hand covers {detail}",
             )
-        if found.land_heavy_commander_status.startswith("missing:") and keep_size is not None and keep_size >= 5:
+        if (
+            found.land_heavy_commander_status.startswith("missing:")
+            and keep_size is not None
+            and keep_size >= 5
+        ):
             missing = found.land_heavy_commander_status.split(":", 1)[1]
             return (
                 "mulligan",

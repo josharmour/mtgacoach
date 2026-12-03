@@ -1310,9 +1310,8 @@ class AutoQueueNavigator:
                         "Automatic post-match navigation currently requires native macOS Arena (or the MTGA bridge on Windows)"
                     )
                     return
-                multi_arena = (
-                    os.environ.get("MTGACOACH_ALLOW_MULTI_ARENA", "").strip() == "1"
-                    or bool(os.environ.get("MTGACOACH_ARENA_PID", "").strip())
+                multi_arena = os.environ.get("MTGACOACH_ALLOW_MULTI_ARENA", "").strip() == "1" or bool(
+                    os.environ.get("MTGACOACH_ARENA_PID", "").strip()
                 )
                 kwargs: dict[str, Any] = {"raise_when_idle_s": FOCUS_WHEN_IDLE_S}
                 if multi_arena:

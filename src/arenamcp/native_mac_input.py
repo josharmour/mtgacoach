@@ -290,9 +290,7 @@ class NativeMacInput:
                     (float(bounds["X"]), float(bounds["Y"]), width, height),
                 )
         if target_pid is not None:
-            raise DesktopUnavailable(
-                f"Waiting for MTGA window (pid {target_pid}) to be visible on screen."
-            )
+            raise DesktopUnavailable(f"Waiting for MTGA window (pid {target_pid}) to be visible on screen.")
         raise DesktopUnavailable("Open the native Steam Arena client and keep its game window visible.")
 
     def _check_focus(self, window: GameWindow) -> None:

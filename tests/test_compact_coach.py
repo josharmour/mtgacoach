@@ -991,9 +991,7 @@ def test_command_deck_inference_telemetry_and_health_pills(panel, qapp):
     assert panel.tactical_health_pill.property("tone") == "good"
 
     # Tactical intentional cancel must NOT flip tactical pill to degraded.
-    panel._on_inference_metrics(
-        {"call_class": "decision.typed", "status": "cancelled", "total_ms": 500.0}
-    )
+    panel._on_inference_metrics({"call_class": "decision.typed", "status": "cancelled", "total_ms": 500.0})
     assert panel.tactical_health_pill.property("tone") == "good"
 
 

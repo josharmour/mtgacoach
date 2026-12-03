@@ -1346,7 +1346,9 @@ class CompactCoachPanel(QWidget):
             s_tone = "accent"
             s_tip = f"Strategic GamePlan thinking ON ({st.get('last_reason') or 'updating'})."
         elif s_state == "warn":
-            reason = "truncated" if st.get("last_finish") == "length" else (st.get("last_error") or "degraded")
+            reason = (
+                "truncated" if st.get("last_finish") == "length" else (st.get("last_error") or "degraded")
+            )
             s_text = f"▲ Strategy · {reason[:22]}"
             s_tone = "warn"
             s_tip = f"Last strategic call issue: {reason} (landed {st['landed']}, failed {st['failed']})."
@@ -2373,9 +2375,7 @@ class CompactCoachPanel(QWidget):
             self._strategy_thinking_timer.stop()
             if self._strategy_telemetry.get("state") == "thinking":
                 self._strategy_telemetry["in_flight_since"] = 0.0
-                self._strategy_telemetry["state"] = (
-                    "ok" if self._strategy_telemetry.get("landed") else "idle"
-                )
+                self._strategy_telemetry["state"] = "ok" if self._strategy_telemetry.get("landed") else "idle"
                 self._render_inference_health()
             self._sync_now_divider()
         self._settle_geometry()

@@ -366,7 +366,9 @@ def test_api_call_and_upload_replay_send_hashed_arena_account_header(monkeypatch
         captured.append((method, url, body, dict(headers)))
         return 200, json.dumps({"ok": True, "profile": {"display_name": "armour.tv", "replay_mode": "all"}})
 
-    prof = cloud_sync.fetch_profile_me(license_key="sk-test", base_url="https://example.test", opener=fake_opener)
+    prof = cloud_sync.fetch_profile_me(
+        license_key="sk-test", base_url="https://example.test", opener=fake_opener
+    )
     assert prof["ok"] is True
     assert captured[-1][3]["X-Arena-Account-Id"] == expected_hash
 
