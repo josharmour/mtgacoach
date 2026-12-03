@@ -1,5 +1,7 @@
 name: Managed desktop releases
 on:
+  push:
+    branches: [master]
   release:
     types: [published]
   workflow_run:
@@ -25,7 +27,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   select:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')) || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')) || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -56,7 +58,9 @@ jobs:
           else
             version=$(python scripts/release_version.py master "$GITHUB_RUN_NUMBER")
           fi
-          if [[ "$GITHUB_EVENT_NAME" != workflow_run ]]; then
+          # On push to master, platform builds start immediately in parallel with tests.yml
+          # and managed-platform.yml blocks publish on scripts/wait_for_tests.py before upload.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_run && "$GITHUB_EVENT_NAME" != push ]]; then
             passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?head_sha=$COMMIT&event=push" --jq 'any(.workflow_runs[]; .conclusion == "success" and .head_branch == "master")')
             [[ "$passed" == true ]] || { echo "No successful master test run for $COMMIT"; exit 1; }
           fi
@@ -98,6 +102,7 @@ jobs:
       cache_epoch: ${{ needs.select.outputs.cache_epoch }}
   publish:
     needs: [select, build]
+    if: needs.select.outputs.build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write

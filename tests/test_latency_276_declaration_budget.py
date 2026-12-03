@@ -8,6 +8,7 @@ mechanism on current master -- not live-service latency measurements.
 """
 
 import json
+import threading
 import time
 from types import SimpleNamespace as NS
 
@@ -53,6 +54,7 @@ class LegClient:
         self.delay = delay
         self.efforts = []
         self.first_call_at = None
+        self.high_first_token = threading.Event()
         self.chat = NS(completions=NS(create=self._create))
 
     def with_options(self, **options):
@@ -65,6 +67,9 @@ class LegClient:
         self.efforts.append(effort)
         if effort == "high":
             return self._streaming()
+        # Ensure the high leg has started streaming its first token before low wins,
+        # avoiding thread-scheduling races where low cancels high before it starts.
+        self.high_first_token.wait(timeout=0.5)
         return iter([chunk(self.low_text, finish="stop")])
 
     def _streaming(self):
@@ -72,6 +77,7 @@ class LegClient:
 
         def generate():
             yield chunk("thinking", reasoning="weighing the attack")
+            self.high_first_token.set()
             for _ in range(self.chunks):
                 time.sleep(self.delay)
                 yield chunk(" more")

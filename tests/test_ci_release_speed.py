@@ -1,0 +1,156 @@
+"""Regression tests for CI test sharding, parallel test gating, and fast packaging."""
+
+from __future__ import annotations
+
+import importlib.util
+import zipfile
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_module(name: str, rel_path: str):
+    path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_ci_shard_tests_partitions_every_file_once_and_balances_size(tmp_path):
+    sharder = _load_module("ci_shard_tests", "scripts/ci_shard_tests.py")
+    sub = tmp_path / "aoa"
+    sub.mkdir()
+    expected = set()
+    for i in range(20):
+        target = (sub if i % 5 == 0 else tmp_path) / f"test_mod_{i:02d}.py"
+        target.write_text("x" * ((i + 1) * 100), encoding="utf-8")
+        expected.add(target)
+    # Non-test helper files must be excluded; *_test.py files must be included.
+    (tmp_path / "conftest.py").write_text("# helper", encoding="utf-8")
+    alt = tmp_path / "extra_test.py"
+    alt.write_text("y" * 500, encoding="utf-8")
+    expected.add(alt)
+
+    discovered = sharder.discover_test_files(tmp_path)
+    assert set(discovered) == expected
+
+    shards = sharder.assign_shards(discovered, 4)
+    flattened = [p for bucket in shards for p in bucket]
+    assert len(flattened) == len(expected)
+    assert set(flattened) == expected
+
+    weights = [sum(p.stat().st_size for p in bucket) for bucket in shards]
+    assert max(weights) - min(weights) <= 600
+
+
+def test_ci_shard_tests_covers_real_repo_tests():
+    sharder = _load_module("ci_shard_tests_real", "scripts/ci_shard_tests.py")
+    discovered = sharder.discover_test_files(REPO_ROOT / "tests")
+    assert len(discovered) > 500
+    shards = sharder.assign_shards(discovered, 8)
+    assert all(len(bucket) > 0 for bucket in shards)
+    assert sum(len(bucket) for bucket in shards) == len(discovered)
+
+
+def test_wait_for_tests_waits_then_publishes_on_success():
+    gate = _load_module("wait_for_tests", "scripts/wait_for_tests.py")
+    now = [0.0]
+    responses = [
+        [],
+        [{"status": "in_progress", "conclusion": None}],
+        [{"status": "completed", "conclusion": "success"}],
+    ]
+
+    def clock():
+        return now[0]
+
+    def sleeper(dt):
+        now[0] += dt
+
+    outcome = gate.wait_for_tests(
+        repo="owner/repo",
+        sha="abc12345",
+        lane="master",
+        poll_seconds=5.0,
+        clock=clock,
+        sleeper=sleeper,
+        fetch_runs=lambda _repo, _sha: responses.pop(0),
+        fetch_master_head=lambda _repo: "abc12345",
+    )
+    assert outcome == "publish"
+    assert now[0] == 10.0
+
+
+def test_wait_for_tests_fails_closed_when_tests_fail():
+    gate = _load_module("wait_for_tests_fail", "scripts/wait_for_tests.py")
+    with pytest.raises(RuntimeError, match="did not pass"):
+        gate.wait_for_tests(
+            repo="owner/repo",
+            sha="abc12345",
+            lane="master",
+            fetch_runs=lambda _repo, _sha: [
+                {"status": "completed", "conclusion": "failure", "html_url": "https://example.test/1"}
+            ],
+            fetch_master_head=lambda _repo: "abc12345",
+        )
+
+
+def test_wait_for_tests_returns_superseded_when_master_moved():
+    gate = _load_module("wait_for_tests_superseded", "scripts/wait_for_tests.py")
+    outcome = gate.wait_for_tests(
+        repo="owner/repo",
+        sha="oldsha11",
+        lane="master",
+        fetch_runs=lambda _repo, _sha: [{"status": "in_progress", "conclusion": None}],
+        fetch_master_head=lambda _repo: "newsha22",
+    )
+    assert outcome == "superseded"
+
+
+def test_package_extract_compat_from_notes_and_verify_nupkg(tmp_path, monkeypatch):
+    package = _load_module("coach_package_fast", "installer/velopack/package.py")
+    assert package._extract_compat_from_notes("coach-runtime-abc123def456\n") == "abc123def456"
+    assert package._extract_compat_from_notes("unrelated notes") is None
+
+    # Verify Windows launcher check validates STAGE + full.nupkg without needing Portable.zip.
+    stage = tmp_path / "stage"
+    releases = tmp_path / "releases"
+    stage.mkdir()
+    releases.mkdir()
+    icon_bytes = b"fake-ico-bytes"
+    exe_bytes = b"fake-exe-bytes"
+    (tmp_path / "mtga_coach.ico").write_bytes(icon_bytes)
+    (stage / "mtga_coach.ico").write_bytes(icon_bytes)
+    (stage / "MTGACoach.exe").write_bytes(exe_bytes)
+    (releases / "MTGACoachMaster-master-win-x64-Setup.exe").write_bytes(b"setup")
+    prev_name = "MTGACoachMaster-4.0.257-master-win-x64-full.nupkg"
+    with zipfile.ZipFile(releases / prev_name, "w") as archive:
+        archive.writestr("lib/net45/MTGACoach.exe", b"old-exe")
+        archive.writestr("lib/net45/mtga_coach.ico", b"old-ico")
+    nupkg = releases / "MTGACoachMaster-4.0.258-master-win-x64-full.nupkg"
+    with zipfile.ZipFile(nupkg, "w") as archive:
+        archive.writestr("lib/net45/MTGACoach.exe", exe_bytes)
+        archive.writestr("lib/net45/mtga_coach.ico", icon_bytes)
+
+    monkeypatch.setattr(package, "ROOT", tmp_path)
+    monkeypatch.setattr(package, "STAGE", stage)
+    monkeypatch.setattr(package, "RELEASES", releases)
+    mock_run = Mock()
+    monkeypatch.setattr(package, "run", mock_run)
+
+    package.verify_launcher("win-x64", version="4.0.258", previous=prev_name, expect_installer=True)
+    mock_run.assert_called_once()
+    assert mock_run.call_args.args[0] == stage / "MTGACoach.exe"
+    assert mock_run.call_args.args[1] == "--version"
+
+    # Opposite control: tampered nupkg icon must fail verification.
+    with zipfile.ZipFile(nupkg, "w") as archive:
+        archive.writestr("lib/net45/MTGACoach.exe", exe_bytes)
+        archive.writestr("lib/net45/mtga_coach.ico", b"wrong-icon")
+    with pytest.raises(RuntimeError, match="icon in full.nupkg differs"):
+        package.verify_launcher("win-x64", version="4.0.258", previous=prev_name, expect_installer=True)

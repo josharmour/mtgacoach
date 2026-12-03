@@ -1,14 +1,7 @@
 name: tests
 
-# The single CI workflow: one pytest run, one ruff run, per push/PR.
-#
-# 2026-07-24 consolidation: this ran alongside ci.yml, and BOTH executed the
-# full ~700-test suite on every push to master with divergent configs
-# (ci.yml: Python 3.11 + .[dev,full]; tests.yml: Python 3.12 + .[dev]).
-# That doubled CI cost and, worse, meant a change could be green in one
-# environment and red in the other. ci.yml has been removed; its
-# dev+full extras (which match the local dev environment the test baseline
-# is measured in) were folded in here.
+# The single CI workflow: sharded pytest, isolated search-latency timing checks,
+# hosted trial/Patreon checks, and ruff, per push/PR.
 #
 # Platform-specific tests (Windows/macOS-only) rely on their own skip guards.
 on:
@@ -33,23 +26,62 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            website/requirements.txt
       - name: Install website test dependencies
-        run: python -m pip install -e . -r website/requirements.txt pytest
+        run: uv pip install --python "$(which python)" -e . -r website/requirements.txt pytest
       - name: Check trial enforcement and key lifecycle
         env:
           PYTHONPATH: src
         run: python -m pytest tests/test_arenaonair_trial.py tests/test_patreon_litellm.py tests/test_trial_endpoint.py tests/test_website_subscription.py -o addopts='' -q
 
+  search-latency:
+    name: Search latency checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            website/requirements.txt
+      - name: Install package with dev + full extras
+        run: uv pip install --python "$(which python)" -e ".[dev,full]" -r website/requirements.txt
+      - name: Run isolated search latency tests
+        env:
+          ARENAMCP_LOG_FILE: /tmp/arenamcp-pytest.log
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests/test_line_search.py tests/test_race_math_20261019.py tests/test_opponent_tricks.py -m search_latency -q --tb=short
+
   pytest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            website/requirements.txt
 
       # sounddevice -> portaudio, soundfile -> libsndfile, PySide6 offscreen -> GL/xkb
       - name: System dependencies (Qt offscreen + audio libs)
@@ -67,17 +99,13 @@ jobs:
           pactl set-default-sink coach_ci
 
       - name: Install package with dev + full extras
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,full]" -r website/requirements.txt
+        run: uv pip install --python "$(which python)" -e ".[dev,full]" -r website/requirements.txt
 
-      - name: Run tests
+      - name: Run tests (shard ${{ matrix.shard }}/8)
         env:
           ARENAMCP_LOG_FILE: /tmp/arenamcp-pytest.log
           QT_QPA_PLATFORM: offscreen
-        run: |
-          python -m pytest tests/test_line_search.py tests/test_race_math_20261019.py tests/test_opponent_tricks.py -m search_latency -q --tb=short
-          python -m pytest tests -m "not search_latency" -q --tb=short
+        run: python scripts/ci_shard_tests.py ${{ matrix.shard }} 8 -- -m "not search_latency" -q --tb=short
 
   ruff:
     runs-on: ubuntu-latest
