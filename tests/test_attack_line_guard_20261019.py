@@ -260,7 +260,9 @@ def test_no_verdict_line_outside_the_declaration_or_on_a_lethal_board():
 # --- the guard ----------------------------------------------------------------------------------
 
 
-def test_shadow_by_default_logs_the_hold_and_keeps_the_attack(caplog):
+def test_shadow_by_default_logs_the_hold_and_keeps_the_attack(monkeypatch, caplog):
+    assert attack_line_mode() == "on"
+    monkeypatch.setenv("ARENAMCP_ATTACK_LINE_GUARD", "shadow")
     assert attack_line_mode() == "shadow"
     with caplog.at_level(logging.INFO, logger="arenamcp.action_planner"):
         plan = _run_guards(_both(), _t11())
@@ -274,7 +276,8 @@ def test_shadow_by_default_logs_the_hold_and_keeps_the_attack(caplog):
     assert f"[model planned: {MODEL_REASON} | {MODEL_STRATEGY}]" in caplog.text
 
 
-def test_the_recorded_plan_end_to_end_in_shadow(caplog):
+def test_the_recorded_plan_end_to_end_in_shadow(monkeypatch, caplog):
+    monkeypatch.setenv("ARENAMCP_ATTACK_LINE_GUARD", "shadow")
     state = _t11()
     with caplog.at_level(logging.INFO, logger="arenamcp.action_planner"):
         plan = _model_planner([]).plan_actions(state, "decision_required", MENU, state["decision_context"])
@@ -368,7 +371,7 @@ def test_the_verdict_itself():
         "Slickshot Show-Off",
     ]
     assert verdict.attack_line.cls != verdict.hold_line.cls and verdict.attack_line.dead_turn == 16
-    assert verdict.applies is False and verdict.setting == "shadow"
+    assert verdict.applies is True and verdict.setting == "on"
     assert verdict.as_trace()["hold_ids"] == [336, 349]
     # The caller's lethal and all-in verdicts stand the guard down.
     assert attack_line_guard(facts.line_search, [336, 349], state, lethal_now=True, all_in=False) is None

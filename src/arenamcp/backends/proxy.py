@@ -1339,11 +1339,17 @@ class _BackgroundLane:
                     return handle.cancelled()
                 self._commentary_holder = handle
                 return "acquired"
-            to_cancel = [
-                other
-                for other in ([self._holder] if self._holder is not None else []) + self._waiting
-                if other.call_class == handle.call_class
-            ]
+            # Batch card-fact compilation runs distinct cards concurrently;
+            # queue behind an in-flight compile instead of superseding it.
+            to_cancel = (
+                []
+                if handle.call_class == "background.card_facts"
+                else [
+                    other
+                    for other in ([self._holder] if self._holder is not None else []) + self._waiting
+                    if other.call_class == handle.call_class
+                ]
+            )
         for other in to_cancel:
             logger.info("[PROXY] Background %s superseded by a newer call", other.call_class)
             other.cancel("superseded")
@@ -1552,6 +1558,7 @@ class ProxyBackend:
             model=resolved_model,
             base_url=resolved_url,
             api_key=license_key,
+            supports_priority=(resolved_model == "current"),
         )
         instance._is_online = True
         instance._settings_sig = _settings_file_signature()
@@ -1867,7 +1874,7 @@ class ProxyBackend:
                 active_trace=active_trace,
                 model_override=routed_model,
             )
-            call.priority = self._resolve_priority(priority, is_background)
+            call.priority = self._resolve_priority(priority, is_background, routed_model=routed_model)
             # Provenance binds to the alias actually in the request params,
             # captured here before any await/thread can observe a switch.
             call.request_alias = str(params.get("model") or "")
@@ -2258,8 +2265,15 @@ class ProxyBackend:
         model = str(getattr(self, "model", "") or "")
         return "glm" in model.lower() and not is_test_model(model)
 
-    def _resolve_priority(self, priority, is_background: bool) -> int | None:
+    def _resolve_priority(
+        self, priority, is_background: bool, *, routed_model: str | None = None
+    ) -> int | None:
         """The priority to send, or None to omit the field."""
+        if routed_model:
+            from arenamcp.gateway_models import is_test_model
+
+            if is_test_model(routed_model):
+                return None
         if not self._priority_supported() or not priority_enabled():
             return None
         if priority is not None:

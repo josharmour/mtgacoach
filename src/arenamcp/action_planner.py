@@ -533,6 +533,16 @@ class ActionPlanner(_ActionLegalityMixin):
         yield_fn = getattr(self, "_background_yield", None)
         if not callable(yield_fn):
             return True
+        owner = getattr(yield_fn, "__self__", None)
+        isolated_fn = getattr(owner, "_isolated_strategic_lane", None)
+        if callable(isolated_fn):
+            try:
+                if isolated_fn():
+                    # Isolated strategic lane (e.g. GPU 1) has no GPU 0 contention;
+                    # let it continue without marking live decisions as busy/downgraded.
+                    return True
+            except Exception as error:
+                logger.debug("isolated strategic lane probe failed: %s", error)
         try:
             return yield_fn() is not False
         except Exception as error:  # never block a decision on the hook
@@ -2518,7 +2528,10 @@ class ActionPlanner(_ActionLegalityMixin):
             remaining = [c for c in remaining if c is not card]
             held.append(card)
             after = life_after(remaining) if remaining else life_after([])
-        if not held or after <= initial_after:
+        # Do not abort an attack when holding back neither improves life nor
+        # turns a lethal crackback (<= 0) into survival (> 0) (e.g. trampler
+        # still deals lethal over the held chump blocker).
+        if not held or after <= initial_after or (initial_after <= 0 and after <= 0):
             return
         held_names = [str(card.get("name") or "") for card in held]
         if after <= self._CRACKBACK_DANGER_LIFE and not remaining:

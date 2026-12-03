@@ -34,9 +34,8 @@ logger = logging.getLogger(__name__)
 # Metrics/policy label for these calls (registered in proxy.CALL_CLASSES).
 CALL_CLASS = "background.card_facts"
 
-# The facts JSON is small; the budget bounds a long think, not the answer
-# (same reasoning as game_plan's compact-plan cap).
-_MAX_TOKENS = 2048
+# The facts JSON is small; leave enough headroom for thinking + JSON on complex cards.
+_MAX_TOKENS = 3500
 _TIMEOUT_S = 90.0
 _EFFORT = "high"
 _TEMPERATURE = 0.0
@@ -789,7 +788,7 @@ def _call_backend(backend: Any, system: str, user: str) -> str:
         call_class=CALL_CLASS,
         priority=BACKGROUND_PRIORITY,
         response_format={"type": "json_object"},
-        lane_wait_s=5.0,
+        lane_wait_s=_TIMEOUT_S,
     )
     return backend.complete(
         system,

@@ -254,6 +254,90 @@ def has_combat_keyword(card: dict, keyword: str) -> bool:
     return False
 
 
+_ATTACH_GRANT_KWS = (
+    "trample",
+    "flying",
+    "first strike",
+    "double strike",
+    "lifelink",
+    "deathtouch",
+    "vigilance",
+    "reach",
+    "menace",
+    "haste",
+    "indestructible",
+    "defender",
+)
+_ATTACH_GRANT_KW_PATTERNS = tuple((kw, re.compile(rf"\b{re.escape(kw)}\b")) for kw in _ATTACH_GRANT_KWS)
+_ATTACH_GRANT_RE = re.compile(
+    r"(?:^|(?<=[.\n]))\s*(?:enchanted|equipped)\s+creature\b[^.:\n]*?\bhas\s+([^.\n]+)",
+    re.IGNORECASE,
+)
+_ATTACH_TAG_RE = re.compile(r"<[^>]*>")
+_ATTACH_REMINDER_RE = re.compile(r"\([^()]*\)")
+_ATTACH_LOSES_ALL_RE = re.compile(r"\bloses all abilities\b", re.IGNORECASE)
+
+
+def _strip_attach_text(oracle: str) -> str:
+    cleaned = _ATTACH_TAG_RE.sub("", oracle)
+    return _ATTACH_REMINDER_RE.sub("", cleaned)
+
+
+def with_attached_keywords(cards: list[dict], battlefield: list[dict] | None) -> list[dict]:
+    """Return shallow copies of *cards* with static keywords granted by attached Auras/Equipment merged in.
+
+    Fixes crackback/combat evaluation when Arena GRE omits Aura-granted keywords
+    (e.g. trample/flying/first strike on an enchanted Optimistic Scavenger) from
+    the host's ``keywords`` array. Ignores activated/temporary ``gains`` clauses,
+    reminder text, and hosts suppressed by a ``loses all abilities`` attachment.
+    """
+    if not cards or not battlefield:
+        return list(cards)
+    by_host = attachments_by_host(battlefield)
+    if not by_host:
+        return list(cards)
+    out: list[dict] = []
+    for card in cards:
+        iid = _int_stat(card, "instance_id")
+        atts = by_host.get(iid) if iid is not None else None
+        if not atts:
+            out.append(card)
+            continue
+        live_atts = [att for att in atts if isinstance(att, dict) and not att.get("is_phased_out")]
+        if not live_atts:
+            out.append(card)
+            continue
+        if any(
+            _ATTACH_LOSES_ALL_RE.search(_strip_attach_text(str(att.get("oracle_text") or "")))
+            for att in live_atts
+        ):
+            out.append(card)
+            continue
+        existing = {str(k).lower() for k in (card.get("keywords") or ())}
+        extra: list[str] = []
+        for att in live_atts:
+            oracle = _strip_attach_text(str(att.get("oracle_text") or ""))
+            for match in _ATTACH_GRANT_RE.finditer(oracle):
+                clause = match.group(1).lower()
+                if (
+                    '"' in clause
+                    or "until end of turn" in clause
+                    or "as long as" in clause
+                    or "loses " in clause
+                ):
+                    continue
+                for kw, pat in _ATTACH_GRANT_KW_PATTERNS:
+                    if pat.search(clause) and kw not in existing and kw not in extra:
+                        extra.append(kw)
+        if not extra:
+            out.append(card)
+        else:
+            merged = dict(card)
+            merged["keywords"] = [*list(card.get("keywords") or ()), *extra]
+            out.append(merged)
+    return out
+
+
 # --- "Can't be blocked" -------------------------------------------------------
 #
 # bug_20261006_184540: Tetsuko Umezawa, Fugitive ("Creatures you control with

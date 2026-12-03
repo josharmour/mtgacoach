@@ -122,11 +122,13 @@ def test_repeated_cuts_with_no_plan_stay_in_the_fast_bounded_mode():
     for turn in (6, 7, 8):
         assert mgr._reform(board, turn) is None
 
-    # Every attempt while no plan exists is cheap and bounded; none escalates to
-    # another full-effort call that would outlive its turn and be cancelled again.
+    # On isolated "current" (Dual-GPU MTP), the first attempt uses thinking
+    # ("low") rather than starving Turn 1; after a cut with no plan, subsequent
+    # retries stay in the fast bounded mode rather than escalating again.
     assert len(backend.calls) == 3
-    assert [effort for effort, _ in backend.calls] == ["none", "none", "none"]
-    for _, timeout_s in backend.calls:
+    assert [effort for effort, _ in backend.calls] == ["low", "none", "none"]
+    assert backend.calls[0][1] == pytest.approx(mgr._PLAN_TIMEOUT_S, abs=0.5)
+    for _, timeout_s in backend.calls[1:]:
         assert timeout_s == pytest.approx(mgr._INITIAL_HOSTED_PLAN_TIMEOUT_S, abs=0.5)
         assert timeout_s < mgr._PLAN_TIMEOUT_S
 

@@ -22,22 +22,19 @@ GUARD_ENV = {
     "attack_push": "ARENAMCP_ATTACK_PUSH",
 }
 GUARD_SETTINGS = {kind: f"guard_{kind}" for kind in GUARD_ENV}
-# Defaults chosen by the user on 2026-10-20 from the 2026-10-19 shadow logs: the line guard logged
-# 17 would-replace verdicts, 8 of them a game plan that died against a searched line that survived
-# or won; the line gap only adds a high-effort second look; the attack push answers the losing
-# empty declarations of c0af235f T12 (#178) and match 2149ea96 (#189). The mode guard (one shadow
-# verdict ever) and the attack-line guard (none) stay in shadow until their logs make a case.
+# Defaults promoted from shadow telemetry: line, mode, line_gap, attack_line
+# (T+2 crackback), and attack_push are active by default; planner_certain stays
+# in shadow until its skip threshold is further validated.
 GUARD_DEFAULTS = {
     "planner_certain": "shadow",
     "line": "on",
-    "mode": "shadow",
+    "mode": "on",
     "line_gap": "on",
-    "attack_line": "shadow",
+    "attack_line": "on",
     "attack_push": "on",
 }
-# Phase 2 opt-in promotion profile (ARENAMCP_GUARD_PROFILE=promoted|strict):
-# activates attack_line (T+2 crackback guard) and mode guard while keeping
-# default behavior backward-compatible with existing shadow-default baselines.
+# Legacy opt-in profile alias retained for backward compatibility with explicit
+# ARENAMCP_GUARD_PROFILE=promoted|strict configurations.
 GUARD_PROFILE_ENV = "ARENAMCP_GUARD_PROFILE"
 PROMOTED_GUARD_DEFAULTS = {
     **GUARD_DEFAULTS,

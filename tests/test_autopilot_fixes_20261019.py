@@ -674,12 +674,17 @@ def test_reform_after_a_cancelled_reform_is_bounded_and_kept():
     mgr._supersede_stale_inflight_locked({"turn": {"turn_number": 7}})
     assert cancel.is_set() and mgr._consecutive_supersedes == 1
 
-    # The replacement is cheap and bounded instead of another full-budget call...
+    # First supersede on isolated "current" still keeps thinking on (low effort);
+    # a second consecutive supersede falls back to compact bounded mode ("none").
+    assert mgr._reform(board_t6, 6) is not None
+    assert calls[-1][0] == "low"
+    assert calls[-1][1] == pytest.approx(mgr._timeout, abs=0.5)
+    assert mgr._keep_late_after_supersede()
+
+    mgr._consecutive_supersedes = 2
     assert mgr._reform(board_t6, 6) is not None
     assert calls[-1][0] == "none"
     assert calls[-1][1] == pytest.approx(mgr._INITIAL_HOSTED_PLAN_TIMEOUT_S, abs=0.5)
-    # ...and its late answer is kept rather than discarded when the turn passes.
-    assert mgr._keep_late_after_supersede()
 
 
 def test_one_supersede_with_a_sparse_late_hand_keeps_the_late_plan():

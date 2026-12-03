@@ -1801,6 +1801,7 @@ def _signature(state: dict) -> tuple:
     return (
         offered,
         state.get("match_id"),
+        state.get("on_play"),
         turn.get("turn_number"),
         turn.get("active_player"),
         phase,
@@ -2534,6 +2535,37 @@ def _assess(state: dict) -> BoardAssessment | None:
         names = ", ".join(decking.engines[:2]) or "their mill engine"
         flags.append(f"DECKING IN ~{decking.turns} TURNS — remove {names} or win before it fires")
 
+    # Infer on-the-draw early-game posture + low-life shock-land preservation flag.
+    turn_num = int((state.get("turn") or {}).get("turn_number") or 0)
+    active_seat = (state.get("turn") or {}).get("active_player")
+    on_play_raw = state.get("on_play")
+    if isinstance(on_play_raw, bool):
+        on_draw = not on_play_raw
+    elif 1 <= turn_num <= 8 and model.local is not None and isinstance(active_seat, int):
+        # MTGA GRE turn numbers alternate odd (on-play player's turns 1, 3, 5, 7)
+        # and even (on-draw player's turns 2, 4, 6, 8).
+        on_draw = (active_seat != model.local) if (turn_num % 2 == 1) else (active_seat == model.local)
+    else:
+        on_draw = False
+
+    if our_life <= 12 and not lethal_now and model.our_turn and model.land_drop_available:
+        shock_re = re.compile(
+            r"you may pay 2 life\.?\s*if you don't,\s*[^.\n]*enters?(?: the battlefield)? tapped",
+            re.IGNORECASE,
+        )
+        shock_names = [
+            name
+            for c in (state.get("hand") or ())
+            if isinstance(c, dict)
+            and (name := str(c.get("name") or "").strip())
+            and "land" in str(c.get("type_line") or c.get("card_types") or "").lower()
+            and shock_re.search(str(c.get("oracle_text") or ""))
+        ]
+        if shock_names:
+            flags.append(
+                f"LOW LIFE ({our_life}): enter shock land ({shock_names[0]}) tapped unless paying 2 life unlocks lethal or survival."
+            )
+
     # --- role ----------------------------------------------------------------
     role, reason = _role(
         all_in=all_in,
@@ -2565,6 +2597,8 @@ def _assess(state: dict) -> BoardAssessment | None:
         only_first_attack_survivor=bool(found and found.only_first_attack_survivor),
         race_term=race_term,
         caveat=first_caveat,
+        on_draw=on_draw,
+        turn_number=turn_num,
     )
     posture = found.posture if found is not None else ""
     posture_reason = found.posture_reason if found is not None else ""
@@ -3697,6 +3731,8 @@ def _role(
     evasive_clock: bool = False,
     walkers: str = "",
     our_walkers: str = "",
+    on_draw: bool = False,
+    turn_number: int = 0,
 ) -> tuple[str, str]:
     """Who's the beatdown: lethal and survival first, then fast clocks, then board/cards/curve.
 
@@ -3807,6 +3843,11 @@ def _role(
                 f"their clock {their_clock} vs ours {text(our_clock)} ({board}) is evasive — our blockers stop "
                 f"none of it: {answer}, holding creatures back changes nothing"
             )
+        if on_draw and 1 <= turn_number <= 6 and their_power >= our_power + 2:
+            return ROLE_DEFENDER, (
+                f"STABILIZE on the draw (T{turn_number}, {board}): prioritize blockers and cheap removal "
+                f"over slow value or face burn before racing"
+            )
         return ROLE_DEFENDER, (
             f"their clock {their_clock} vs ours {text(our_clock)} ({board}) — behind: block, trade, deploy bodies"
         )
@@ -3872,6 +3913,11 @@ def _role(
     if race == "behind" or their_power > our_power:
         if evasive_clock and race == "behind":
             return ROLE_RACE, f"{slow} — their damage is evasive, blockers stop none of it: {answer}"
+        if on_draw and 1 <= turn_number <= 6 and their_power >= our_power + 2:
+            return (
+                ROLE_DEFENDER,
+                f"STABILIZE on the draw (T{turn_number}, {board}): prioritize blockers and cheap removal before racing",
+            )
         return ROLE_DEFENDER, f"{slow} — hold blockers, develop bigger threats"
     return ROLE_RACE, f"{slow} — find evasion or removal to break the stall"
 

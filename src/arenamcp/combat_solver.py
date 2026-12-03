@@ -3455,6 +3455,14 @@ def evaluate_attack(
     guard would refuse to (``combat_strategy.guarded_block_plan``).
     """
     eff_attacking = [_with_turn_indestructible(a) for a in attacking]
+    bf = state.get("battlefield") if isinstance(state, dict) else None
+    if bf:
+        from arenamcp.combat_keywords import with_attached_keywords
+
+        eff_attacking = with_attached_keywords(eff_attacking, bf)
+        our_defenders = with_attached_keywords(our_defenders, bf)
+        opponent_blockers = with_attached_keywords(opponent_blockers, bf)
+        opponent_attackers_next_turn = with_attached_keywords(opponent_attackers_next_turn, bf)
     opp_defender = loss_state(state, opponent=True)
     # Opponent blocks optimally — from THEIR perspective, lower
     # "damage_through" is good; we invert by using their life.

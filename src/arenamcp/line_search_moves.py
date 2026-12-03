@@ -3769,6 +3769,14 @@ class Moves:
         self._root_noncreature_triggers: tuple[int, ...] = ()
         self.opp_open_mana, self.opp_open_colors = _opponent_open_mana(model)
         self.opp_hand_count = int(model.their_hand) if isinstance(model.their_hand, int) else 0
+        try:
+            from arenamcp.flywheel_runtime import get_meta_ranges, get_value_model
+
+            self._flywheel_vm = get_value_model()
+            self._flywheel_meta = get_meta_ranges()
+        except Exception:
+            self._flywheel_vm = None
+            self._flywheel_meta = None
         self._has_draw_punisher = any(
             draw_punisher(c) is not None
             for c in model.battlefield
@@ -5036,9 +5044,7 @@ class Moves:
             return (DEAD, node.dead_at, -0.1 * node.overkill)
         # Same 1.5/card heuristic used for their unseen draws (PUNISH_CARD_VALUE).
         # This values a known discard count, never a guessed discarded card.
-        return (
-            ALIVE,
-            0,
+        base_v = (
             self.value(
                 node.our_life,
                 node.opp_life,
@@ -5050,8 +5056,107 @@ class Moves:
             )
             + PUNISH_CARD_VALUE * node.opponent_discards
             + DRAW_CARD_VALUE * node.draws
-            - node.risk_penalty,
+            - node.risk_penalty
         )
+        # Stage 3A fleet-trained V(s) bounded tie-breaker (ALIVE nodes only;
+        # never alters exact WIN/DEAD classification or large material swings).
+        v_bonus = self._flywheel_value_tiebreak(node)
+        return (ALIVE, 0, base_v + v_bonus)
+
+    def _flywheel_value_tiebreak(self, node: Node) -> float:
+        """Small calibrated tiebreak (±0.35 max) from the fleet-trained V(s) model."""
+        try:
+            if hasattr(self, "_flywheel_vm"):
+                vm = self._flywheel_vm
+            else:
+                from arenamcp.flywheel_runtime import get_value_model
+
+                vm = get_value_model()
+            if vm is None:
+                return 0.0
+            ours = node.ours
+            theirs = node.theirs + node.returning
+            our_pow = sum(float(b.get("power") or 0.0) for b in ours)
+            opp_pow = sum(float(b.get("power") or 0.0) for b in theirs)
+            our_tgh = sum(float(b.get("toughness") or 0.0) for b in ours)
+            opp_tgh = sum(float(b.get("toughness") or 0.0) for b in theirs)
+            hero_fliers = sum(1.0 for b in ours if has_combat_keyword(b, "flying"))
+            opp_fliers = sum(1.0 for b in theirs if has_combat_keyword(b, "flying"))
+            hero_evasion = sum(
+                float(b.get("power") or 0.0)
+                for b in ours
+                if (
+                    has_combat_keyword(b, "flying")
+                    or has_combat_keyword(b, "menace")
+                    or has_combat_keyword(b, "trample")
+                )
+            )
+            opp_evasion = sum(
+                float(b.get("power") or 0.0)
+                for b in theirs
+                if (
+                    has_combat_keyword(b, "flying")
+                    or has_combat_keyword(b, "menace")
+                    or has_combat_keyword(b, "trample")
+                )
+            )
+            start_life = float(getattr(self.model, "starting_life", 20) or 20)
+            turn_num = float(getattr(node, "abs_turn", 0) or getattr(self.model, "turn", 0) or 0)
+            their_hand_raw = getattr(self.model, "their_hand", None)
+            opp_hand_size = (
+                float(their_hand_raw)
+                if isinstance(their_hand_raw, int)
+                else float(getattr(self, "opp_hand_count", 3) or 3)
+            )
+            hero_hand_size = float(len(node.hand) + len(getattr(node, "lands", ()) or ()))
+            hero_lands = float(
+                int(getattr(self.model, "our_lands", 0) or 0) + len(getattr(node, "played", ()) or ())
+            )
+            opp_lands = float(int(getattr(self.model, "their_lands", 0) or 0))
+            hero_nonland = float(len(ours) + len(getattr(node, "persistent", ()) or ()))
+            opp_nonland = float(len(theirs) + len(getattr(node, "walkers", ()) or ()))
+            card_adv_delta = (hero_hand_size + hero_nonland + 0.4 * hero_lands) - (
+                opp_hand_size + opp_nonland + 0.4 * opp_lands
+            )
+            feats = {
+                "hero_life": float(node.our_life),
+                "opp_life": float(node.opp_life),
+                "life_delta": float(node.our_life - node.opp_life),
+                "hero_life_ratio": float(node.our_life) / max(1.0, start_life),
+                "opp_life_ratio": float(node.opp_life) / max(1.0, start_life),
+                "starting_life": start_life,
+                "turn_number": turn_num,
+                "is_hero_turn": 1.0 if self.our_turn else 0.0,
+                "on_play": 0.5,
+                "hero_creature_count": float(len(ours)),
+                "opp_creature_count": float(len(theirs)),
+                "creature_count_delta": float(len(ours) - len(theirs)),
+                "hero_total_power": our_pow,
+                "opp_total_power": opp_pow,
+                "power_delta": our_pow - opp_pow,
+                "hero_total_toughness": our_tgh,
+                "opp_total_toughness": opp_tgh,
+                "hero_flier_count": hero_fliers,
+                "opp_flier_count": opp_fliers,
+                "hero_evasion_power": hero_evasion,
+                "opp_evasion_power": opp_evasion,
+                "hero_nonland_permanents": hero_nonland,
+                "opp_nonland_permanents": opp_nonland,
+                "nonland_delta": hero_nonland - opp_nonland,
+                "hero_lands": hero_lands,
+                "opp_lands": opp_lands,
+                "land_delta": hero_lands - opp_lands,
+                "hero_mana_open": float(len(getattr(self.model, "sources_now", ()) or ())),
+                "opp_mana_open": float(getattr(self, "opp_open_mana", 0) or 0),
+                "hero_hand_size": hero_hand_size,
+                "opp_hand_size": opp_hand_size,
+                "card_advantage_delta": card_adv_delta,
+                "is_brawl": 1.0 if start_life >= 25.0 else 0.0,
+            }
+            prob = vm.predict_state_features(feats)
+            return max(-0.35, min(0.35, 0.70 * (prob - 0.5)))
+        except Exception:
+            return 0.0
 
     def sick(self, body, k, abs_turn, entered, haste_ids=()) -> bool:
         if self.haste or has_combat_keyword(body, "haste") or body["instance_id"] in haste_ids:
@@ -5590,6 +5695,65 @@ class Moves:
                 host_base += 0.9 * (len(invs) - 1)
             total_risk += host_base * mana_factor * hand_factor * color_factor * survival_factor * exposure
         return min(4.5, total_risk)
+
+    def _compute_adversarial_risk(self, mid: Mid, pre_turn_ours: list[dict] | tuple[dict, ...]) -> float:
+        """O(|ours|) 1-ply opponent sweeper-overcommitment and open-mana removal risk on turn T.
+
+        ``pre_turn_ours`` is our board at the start of turn T (``mid.node.ours``) before
+        this turn's casts. Never penalizes curving out onto an empty/1-creature board
+        (``len(pre_turn_ours) < 2``), never expands extra combat subtrees, and never
+        alters exact WIN/DEAD classification.
+        """
+        if mid.node.k != 0 or self.opp_open_mana <= 0 or self.opp_hand_count <= 0:
+            return 0.0
+        if len(pre_turn_ours) < 2:
+            return 0.0
+        pre_ids = {b["instance_id"] for b in pre_turn_ours}
+        added_bodies = [b for b in mid.ours if b["instance_id"] not in pre_ids]
+        if not added_bodies:
+            return 0.0
+        p_sweep = 0.0
+        p_rem = 0.0
+        try:
+            if hasattr(self, "_flywheel_meta"):
+                tbl = self._flywheel_meta
+            else:
+                from arenamcp.flywheel_runtime import get_meta_ranges
+
+                tbl = get_meta_ranges()
+            if tbl is not None and self.opp_open_colors:
+                default_fmt = "Brawl" if getattr(self.model, "starting_life", 20) >= 25 else "Ladder"
+                fmt = str(getattr(self.model, "format_name", "") or default_fmt)
+                hit = tbl.lookup(
+                    fmt,
+                    self.opp_open_colors,
+                    open_mana=self.opp_open_mana,
+                    turn=int(mid.node.abs_turn or getattr(self.model, "turn", 1) or 1),
+                )
+                if hit and int(hit.get("sample_games") or 0) >= 15:
+                    p_sweep = float(hit.get("p_sweeper") or 0.0)
+                    p_rem = float(hit.get("p_instant_removal") or 0.0)
+        except Exception:
+            pass
+        if p_sweep <= 0.0 and self.opp_open_mana >= 4 and self.opp_hand_count >= 2:
+            if self.opp_open_colors & {"W", "B", "R"}:
+                p_sweep = 0.28
+        risk = 0.0
+        # 1-ply sweeper overcommitment: we already have >=2 bodies on board and
+        # commit additional non-haste bodies into 4+ open sweeper mana.
+        if self.opp_open_mana >= 4 and p_sweep >= 0.20 and len(mid.ours) >= 3:
+            non_haste_added = [b for b in added_bodies if not has_combat_keyword(b, "haste")]
+            if non_haste_added:
+                extra_mat = sum(self.material(b) for b in non_haste_added)
+                risk += min(1.6, p_sweep * 0.40 * extra_mat)
+        # 1-ply open-mana removal: small exposure adjustment when committing an
+        # unprotected threat onto an already-developed board against high-removal meta.
+        if p_rem >= 0.30:
+            vuln = [b for b in added_bodies if not _untargetable(b)]
+            if vuln:
+                top_mat = max(self.material(b) for b in vuln)
+                risk += min(0.75, p_rem * 0.20 * top_mat)
+        return risk
 
     def sweep_value(self, var: Variant, theirs) -> float:
         """What a sweep (``Variant.sweep``) is worth: each creature of theirs it kills by itself."""
@@ -7559,9 +7723,14 @@ class Moves:
                 node, **carry, history=node.history + (Step(**step),), win_at=node.k + 1,
                 win_turn=node.abs_turn, overkill=max(0, -mid.opp_life),
             )  # fmt: skip
-        if node.k == 0 and mid.fragile_investments:
-            mid.risk_penalty = node.risk_penalty + self._compute_blowout_risk(mid, ids, pre_combat_ours)
-            carry["risk_penalty"] = mid.risk_penalty
+        if node.k == 0:
+            extra_risk = 0.0
+            if mid.fragile_investments:
+                extra_risk += self._compute_blowout_risk(mid, ids, pre_combat_ours)
+            extra_risk += self._compute_adversarial_risk(mid, mid.node.ours)
+            if extra_risk > 0.0:
+                mid.risk_penalty = node.risk_penalty + extra_risk
+                carry["risk_penalty"] = mid.risk_penalty
         # Our end step (Fleeting Effigy goes back to the hand), then their turn's life gains.
         self._end_step(mid)
         mid.fact_permanents = self._live_fact_permanents(mid.fact_permanents, mid.ours)

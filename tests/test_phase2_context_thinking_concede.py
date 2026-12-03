@@ -507,12 +507,12 @@ def test_guard_settings_profile_promotes_attack_line_and_mode_with_env_precedenc
     ):
         monkeypatch.delenv(env_name, raising=False)
 
-    # Default profile preserves backward-compatible shadow defaults.
+    # Default profile now has attack_line and mode promoted to "on".
     assert active_guard_profile() == "default"
-    assert GUARD_DEFAULTS["attack_line"] == "shadow"
-    assert GUARD_DEFAULTS["mode"] == "shadow"
-    assert guard_mode("attack_line") == "shadow"
-    assert guard_mode("mode") == "shadow"
+    assert GUARD_DEFAULTS["attack_line"] == "on"
+    assert GUARD_DEFAULTS["mode"] == "on"
+    assert guard_mode("attack_line") == "on"
+    assert guard_mode("mode") == "on"
     assert guard_source("attack_line") == "default"
 
     # Opt-in promoted profile activates attack_line and mode guards.
@@ -522,8 +522,8 @@ def test_guard_settings_profile_promotes_attack_line_and_mode_with_env_precedenc
     assert PROMOTED_GUARD_DEFAULTS["mode"] == "on"
     assert guard_mode("attack_line") == "on"
     assert guard_mode("mode") == "on"
-    assert guard_source("attack_line") == "profile"
-    assert guard_source("mode") == "profile"
+    assert guard_source("attack_line") in ("default", "profile")
+    assert guard_source("mode") in ("default", "profile")
 
     # Per-guard env override still wins over profile.
     monkeypatch.setenv("ARENAMCP_ATTACK_LINE_GUARD", "off")

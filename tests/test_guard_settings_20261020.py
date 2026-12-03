@@ -36,21 +36,21 @@ def test_the_recommended_defaults(fresh_settings):
     assert gs.GUARD_DEFAULTS == {
         "planner_certain": "shadow",
         "line": "on",
-        "mode": "shadow",
+        "mode": "on",
         "line_gap": "on",
-        "attack_line": "shadow",
+        "attack_line": "on",
         "attack_push": "on",
     }
     assert {kind: gs.guard_mode(kind) for kind in gs.GUARD_ENV} == gs.GUARD_DEFAULTS
     assert (line_guard.line_gap_mode(), line_guard.attack_line_mode(), line_guard.attack_push_mode()) == (
         "on",
-        "shadow",
+        "on",
         "on",
     )
     assert line_guard.guard_mode is gs.guard_mode  # one reader for every guard
     assert gs.describe_guard_modes() == (
-        "planner_certain=shadow (default), line=on (default), mode=shadow (default), line_gap=on (default), "
-        "attack_line=shadow (default), attack_push=on (default)"
+        "planner_certain=shadow (default), line=on (default), mode=on (default), line_gap=on (default), "
+        "attack_line=on (default), attack_push=on (default)"
     )
 
 
@@ -88,15 +88,15 @@ def _adapter(settings) -> tuple[PipeAdapter, list[dict]]:
 
 def test_the_pipe_command_applies_to_the_running_engine(fresh_settings, monkeypatch):
     adapter, events = _adapter(fresh_settings)
-    adapter._dispatch({"cmd": "set_guard_mode", "guard": "attack_line", "mode": "on"})
-    assert fresh_settings.get("guard_attack_line") == "on" and line_guard.attack_line_mode() == "on"
+    adapter._dispatch({"cmd": "set_guard_mode", "guard": "attack_line", "mode": "shadow"})
+    assert fresh_settings.get("guard_attack_line") == "shadow" and line_guard.attack_line_mode() == "shadow"
     adapter._dispatch({"cmd": "set_guard_mode", "guard": "attack_line", "mode": "default"})
-    assert fresh_settings.get("guard_attack_line") is None and line_guard.attack_line_mode() == "shadow"
+    assert fresh_settings.get("guard_attack_line") is None and line_guard.attack_line_mode() == "on"
     adapter._dispatch({"cmd": "set_guard_mode", "guard": "nonsense", "mode": "on"})
     adapter._dispatch({"cmd": "set_guard_mode", "guard": "line", "mode": "sometimes"})
     assert fresh_settings.get("guard_line") is None
     logs = [e["message"] for e in events if e.get("type") == "log"]
-    assert logs == ["Autopilot guard attack_line: on", "Autopilot guard attack_line: default (shadow)"]
+    assert logs == ["Autopilot guard attack_line: shadow", "Autopilot guard attack_line: default (on)"]
     monkeypatch.setenv("ARENAMCP_LINE_GUARD", "shadow")
     adapter._dispatch({"cmd": "set_guard_mode", "guard": "line", "mode": "off"})
     assert events[-1]["message"] == "Autopilot guard line: off (but ARENAMCP_LINE_GUARD=shadow overrides it)"

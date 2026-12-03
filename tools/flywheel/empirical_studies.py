@@ -242,16 +242,17 @@ def _build_addendum_block(study_entry: dict[str, Any], cfg: EmpiricalConfig) -> 
     keep_rows.sort(key=lambda r: (-float(r["win_rate"]), -int(r["games"])))
     if keep_rows:
         best = keep_rows[0]
-        crea_note = (
-            "w/ creature"
-            if best["has_creature"] is True
-            else ("no creature" if best["has_creature"] is False else "any hand")
-        )
-        bullets.append(
-            f"Strongest keep bucket: {best['land_count']} lands ({crea_note}, {best['play_or_draw']}, "
-            f"{best['policy']}) -> {100.0 * best['win_rate']:.1f}% WR "
-            f"(n={best['games']}, 95% CI [{100.0 * best['wilson_95_low']:.0f}-{100.0 * best['wilson_95_high']:.0f}%])."
-        )
+        if float(best["win_rate"]) >= float(overall["win_rate"]) + 0.03:
+            crea_note = (
+                "w/ creature"
+                if best["has_creature"] is True
+                else ("no creature" if best["has_creature"] is False else "any hand")
+            )
+            bullets.append(
+                f"Strongest keep bucket: {best['land_count']} lands ({crea_note}, {best['play_or_draw']}, "
+                f"{best['policy']}) -> {100.0 * best['win_rate']:.1f}% WR "
+                f"(n={best['games']}, 95% CI [{100.0 * best['wilson_95_low']:.0f}-{100.0 * best['wilson_95_high']:.0f}%])."
+            )
     if len(keep_rows) >= 2:
         worst = keep_rows[-1]
         if float(worst["win_rate"]) < float(overall["win_rate"]) - 0.05:

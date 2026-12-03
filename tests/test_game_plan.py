@@ -648,7 +648,7 @@ def test_compact_opening_uses_playbook_then_reuses_a_covered_turn():
     from arenamcp.match_context import shared_match_system_prompt
 
     class Capture(FakeBackend):
-        model = "current"
+        model = "deepseek-v4"
 
         def complete(self, system, user, max_tokens, **kwargs):
             self.caps.append(max_tokens)
@@ -723,7 +723,7 @@ def test_hosted_lethal_flip_still_requests_a_full_strategic_review(monkeypatch):
     from arenamcp.match_context import shared_match_system_prompt
 
     backend = FakeBackend([_plan_json("attack"), _plan_json("defend")])
-    backend.model = "current"
+    backend.model = "deepseek-v4"
     manager = GamePlanManager(backend, separate_strategy_planning=True)
     facts = [("aggressor", False, False, False)]
     monkeypatch.setattr(manager, "_strategic_key", lambda *args: (facts[0], (), (), frozenset()))

@@ -164,7 +164,7 @@ def test_guard_modes_read_the_env_else_the_default(monkeypatch, value, expected)
         else:
             monkeypatch.setenv(name, value)
     assert lg.guard_mode("line") == (expected or "on")
-    assert lg.guard_mode("mode") == (expected or "shadow")
+    assert lg.guard_mode("mode") == (expected or "on")
     assert lg.guard_mode("unknown") == "shadow"
 
 

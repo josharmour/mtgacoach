@@ -906,6 +906,45 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
             if found.on_play is False and not early_mv2:
                 return None
             return "keep", f"{lands} lands with early plays ({_names(meaningful_early)}) on 7, {where}"
+        if lands == 2 and found.on_play is True and cheap:
+            # Low-curve aggro/tempo 2-land hands on the play (e.g. 2 Mountains +
+            # Hired Claw + Slickshot + burn): keep when we have >=2 castable
+            # MV<=2 plays including >=1 proactive developing permanent/threat
+            # and a low nonland curve (avg MV <= 2.5). Zero-creature aura/burn-
+            # only hands and high-curve midrange hands still defer to the LLM.
+            castable_play = [
+                card
+                for card in kept
+                if not card.is_land
+                and (not card.needs_carrier or has_early_carrier)
+                and castable_with(card, kept_lands)
+            ]
+            proactive_play_mv2 = [
+                card
+                for card in castable_play
+                if card.mana_value <= 2
+                and (
+                    card.makes_carrier
+                    or (
+                        _is_permanent(card)
+                        and not card.is_reactive_permanent
+                        and ("equipment" not in card.type_line.lower() or has_early_carrier)
+                    )
+                )
+            ]
+            nonlands = [card for card in kept if not card.is_land]
+            avg_nonland_mv = (
+                sum(float(card.mana_value) for card in nonlands) / len(nonlands) if nonlands else 99.0
+            )
+            castable_mv2_count = sum(1 for card in castable_play if card.mana_value <= 2)
+            has_ramp_play = any(card.makes_mana_or_finds_land for card in castable_play)
+            if has_ramp_play and len(covered) >= 2:
+                return "keep", f"2 lands on the play with mana ramp/fixing ({_names(castable_play[:3])})"
+            if len(proactive_play_mv2) >= 1 and castable_mv2_count >= 2 and avg_nonland_mv <= 2.5:
+                return (
+                    "keep",
+                    f"2 lands on the play with low-curve proactive plays ({_names(castable_play[:3])})",
+                )
         if lands == 2 and found.on_play is False and cheap:
             # Q1 2026-11-08/09 (matches b55e160b, a4ca1d46): reactive burn alone
             # stalls on two lands (logged keeps won 38% vs 60% for comparable
@@ -1108,6 +1147,52 @@ def describe(
         f"{len(found.cards) - len(lands)} spells; land-ish total {len(lands) + 0.5 * len(cyclers):g} "
         "(each landcycling card counts as half a land)."
     )
+    # Exact hypergeometric draw odds (remaining library) + fleet-trained Mulligan EV.
+    try:
+        from arenamcp.flywheel_runtime import get_value_model, hypergeom_at_least_one
+
+        deck_cards = state.get("deck_cards") if isinstance(state.get("deck_cards"), list) else None
+        zones_dict = state.get("zones") if isinstance(state.get("zones"), dict) else {}
+        lib_raw = zones_dict.get("library_count")
+        if deck_cards and len(deck_cards) >= 35:
+            deck_size_total = len(deck_cards)
+        elif isinstance(lib_raw, int) and lib_raw >= 25:
+            deck_size_total = lib_raw + len(found.cards)
+        else:
+            deck_size_total = 100 if found.free_mulligans > 0 else 60
+        rem_lib = max(1, deck_size_total - len(found.cards))
+        draws_by_t3 = 3 if found.on_play is False else 2
+        if deck_size_total >= 90:
+            est_deck_lands = 40
+        elif deck_size_total <= 45:
+            est_deck_lands = 17
+        else:
+            est_deck_lands = 23
+        rem_lands = max(0, est_deck_lands - len(lands))
+        if len(lands) <= 3:
+            p_land = hypergeom_at_least_one(rem_lib, rem_lands, draws_by_t3)
+            lines.append(
+                f"DRAW ODDS (est. {rem_lib} left, {draws_by_t3} draws by T3): "
+                f"P(next land by T3) ≈ {p_land:.0%}."
+            )
+        vm = get_value_model()
+        if vm is not None:
+            raw_hand = [c for c in (state.get("hand") or []) if isinstance(c, dict)]
+            if raw_hand:
+                ev = vm.predict_mulligan_ev(
+                    raw_hand,
+                    mulligan_count=int(found.mulligans or 0),
+                    keep_size=max(1, len(found.cards) - int(found.bottom_count or 0)),
+                    on_play=found.on_play,
+                    is_brawl=(found.free_mulligans > 0),
+                )
+                if ev is not None:
+                    lines.append(
+                        f"FLEET MULLIGAN EV: calibrated fleet keep win-probability ≈ {ev:.0%} "
+                        "(compare against a random hand with one fewer card)."
+                    )
+    except Exception:
+        pass
     lines.extend(_deck_keep_guide(state, coach=coach, playbook_fn=playbook_fn))
     early, _, _ = _plays(found.cards)
     dependent = [c for c in found.cards if c.needs_carrier]

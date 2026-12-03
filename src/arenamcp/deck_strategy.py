@@ -713,6 +713,16 @@ class DeckPlaybook:
                     if isinstance(sw, dict):
                         lines.append(f"Switch ({sw_key} — {sw.get('posture', '')}): {sw.get('rule', '')}")
 
+            empirical = chapters.get("empirical_fleet_addendum")
+            if isinstance(empirical, dict):
+                emp_bullets = [
+                    str(b).strip()
+                    for b in (empirical.get("bullets") or ())
+                    if isinstance(b, str) and b.strip()
+                ]
+                for b in emp_bullets[:3]:
+                    lines.append(f"Fleet empirical note: {b}")
+
         lines.extend(tutor_missing_piece_hints(snap, state, request_type=request_type))
 
         relevant_gids = set(option_gids)

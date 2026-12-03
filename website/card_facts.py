@@ -30,8 +30,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -593,6 +595,140 @@ def upsert_stored_deck_study(*, deck_hash: str, study_version: int, model_id: st
     return now
 
 
+# ---------------------------------------------------------------------------
+# Flywheel live artifacts (value_model_v1, meta_ranges_v1, empirical_studies_v1)
+# ---------------------------------------------------------------------------
+
+_FLYWHEEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_FLYWHEEL_RATE: dict[str, list[float]] = {}
+_FLYWHEEL_MAX_PER_HOUR = 60
+
+
+def _enforce_flywheel_quota(owner: str) -> None:
+    """Lightweight hourly rate cap for in-memory cached flywheel reads (never collides with card_facts)."""
+    now = time.time()
+    cutoff = now - 3600.0
+    if len(_FLYWHEEL_RATE) > 512:
+        stale = [k for k, v in _FLYWHEEL_RATE.items() if not v or v[-1] <= cutoff]
+        for k in stale:
+            _FLYWHEEL_RATE.pop(k, None)
+    hits = [ts for ts in _FLYWHEEL_RATE.get(owner, []) if ts > cutoff]
+    if len(hits) >= _FLYWHEEL_MAX_PER_HOUR:
+        raise HTTPException(429, "Hourly flywheel read quota reached", headers={"Retry-After": "60"})
+    hits.append(now)
+    _FLYWHEEL_RATE[owner] = hits
+
+
+def _flywheel_dir() -> Path:
+    env_dir = (os.environ.get("ARENAMCP_FLYWHEEL_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir)
+    app_data = Path("/app/data/flywheel")
+    if app_data.is_dir():
+        return app_data
+    return Path(__file__).resolve().parent / "data" / "flywheel"
+
+
+def _load_flywheel_artifact(filename: str) -> dict[str, Any] | None:
+    path = _flywheel_dir() / filename
+    cache_key = str(path)
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    cached = _FLYWHEEL_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            return None
+        _check_strict_json(parsed)
+    except (OSError, ValueError, RecursionError) as exc:
+        logger.warning("flywheel artifact %s unreadable: %s", filename, exc)
+        return None
+    _FLYWHEEL_CACHE[cache_key] = (mtime, parsed)
+    return parsed
+
+
+def _empirical_addendum_for_deck(deck_hash: str) -> dict[str, Any] | None:
+    payload = _load_flywheel_artifact("empirical_studies_v1.json")
+    if not payload:
+        return None
+    studies = payload.get("studies")
+    if not isinstance(studies, dict):
+        return None
+    entry = studies.get(deck_hash)
+    if not isinstance(entry, dict) or not entry.get("addendum_emitted"):
+        return None
+    block = str(entry.get("addendum_block") or "").strip()
+    bullets = [str(b) for b in (entry.get("addendum_bullets") or []) if isinstance(b, str) and b.strip()]
+    if not block and not bullets:
+        return None
+    return {
+        "text": block,
+        "bullets": bullets,
+        "deck_name": str(entry.get("deck_name") or ""),
+        "format_name": str(entry.get("format_name") or ""),
+        "overall": entry.get("overall"),
+        "play_vs_draw": entry.get("play_vs_draw"),
+        "generated_at_utc": payload.get("generated_at_utc"),
+    }
+
+
+@router.get("/v1/flywheel/bundle")
+async def fetch_flywheel_bundle(
+    auth: dict = Depends(authorize_upload),
+) -> dict[str, Any]:
+    """Fetch both value_model_v1 and meta_ranges_v1 in one cached request."""
+    _enforce_flywheel_quota(owner_of(auth["license_key"]))
+    vm = _load_flywheel_artifact("value_model_v1.json")
+    mr = _load_flywheel_artifact("meta_ranges_v1.json")
+    return {
+        "available": bool(vm or mr),
+        "value_model": vm,
+        "meta_ranges": mr,
+    }
+
+
+@router.get("/v1/flywheel/meta-ranges")
+async def fetch_flywheel_meta_ranges(
+    auth: dict = Depends(authorize_upload),
+) -> dict[str, Any]:
+    """Serve the latest crowdsourced Bayesian opponent meta-range prior table."""
+    _enforce_flywheel_quota(owner_of(auth["license_key"]))
+    data = _load_flywheel_artifact("meta_ranges_v1.json")
+    if data is None:
+        return {"available": False}
+    return {"available": True, "meta_ranges": data}
+
+
+@router.get("/v1/flywheel/value-model")
+async def fetch_flywheel_value_model(
+    auth: dict = Depends(authorize_upload),
+) -> dict[str, Any]:
+    """Serve the latest fleet-trained V(s) board value and Mulligan EV model."""
+    _enforce_flywheel_quota(owner_of(auth["license_key"]))
+    data = _load_flywheel_artifact("value_model_v1.json")
+    if data is None:
+        return {"available": False}
+    return {"available": True, "value_model": data}
+
+
+@router.get("/v1/flywheel/empirical-study/{deck_hash}")
+async def fetch_flywheel_empirical_study(
+    deck_hash: str,
+    auth: dict = Depends(authorize_upload),
+) -> dict[str, Any]:
+    """Fetch the empirical fleet addendum for a deck identity hash, if available."""
+    _validated_hash(deck_hash)
+    _enforce_flywheel_quota(owner_of(auth["license_key"]))
+    addendum = _empirical_addendum_for_deck(deck_hash)
+    if addendum is None:
+        return {"found": False, "deck_hash": deck_hash}
+    return {"found": True, "deck_hash": deck_hash, "empirical_addendum": addendum}
+
+
 @router.get("/v1/deck-studies/{deck_hash}")
 async def fetch_deck_study(
     deck_hash: str,
@@ -605,9 +741,16 @@ async def fetch_deck_study(
     _enforce_lookup_quota(owner)
     _record_lookup(owner)
     stored = get_stored_deck_study(deck_hash, version)
+    addendum = _empirical_addendum_for_deck(deck_hash)
     if stored is None:
-        return {"found": False, "deck_hash": deck_hash, "study_version": int(version)}
-    return {"found": True, **stored}
+        resp: dict[str, Any] = {"found": False, "deck_hash": deck_hash, "study_version": int(version)}
+        if addendum is not None:
+            resp["empirical_addendum"] = addendum
+        return resp
+    resp = {"found": True, **stored}
+    if addendum is not None:
+        resp["empirical_addendum"] = addendum
+    return resp
 
 
 @router.post("/v1/deck-studies")

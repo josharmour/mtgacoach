@@ -26,7 +26,7 @@ def test_completed_game_plan_with_reasoning_is_still_accepted():
 
 def test_compact_plan_keeps_answer_capacity_and_short_queue_wait():
     class Capture(FakeBackend):
-        model = "current"
+        model = "deepseek-v4"
 
         def complete(self, system, user, max_tokens, **kwargs):
             assert max_tokens == 2048

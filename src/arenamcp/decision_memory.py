@@ -643,17 +643,33 @@ def _types(card: dict) -> str:
     return f"{types} {card.get('type_line') or ''}".lower()
 
 
-def _damage_may_kill(creature: dict, amount: int) -> bool:
+def _damage_may_kill(creature: dict, amount: int, *, pending_damage: int = 0) -> bool:
     """Whether ``amount`` damage may kill this creature now: unknown toughness and a combat in progress count."""
-    toughness = creature.get("toughness")
+    toughness = creature.get("modified_toughness")
+    if type(toughness) is not int:
+        toughness = creature.get("toughness")
     if type(toughness) is not int:
         return True
-    marked = creature.get("damage") if type(creature.get("damage")) is int else 0
-    if toughness - marked <= amount:
+    marked = 0
+    for key in ("damage", "marked_damage", "damage_taken"):
+        val = creature.get(key)
+        if type(val) is int and val > marked:
+            marked = val
+    if toughness - marked - max(0, int(pending_damage)) <= amount:
         return True
     return bool(
         creature.get("is_attacking") or creature.get("is_blocking") or creature.get("damaged_this_turn")
     )
+
+
+def _pending_our_stack_damage_map(state: dict, exclude_source: dict | None = None) -> dict:
+    """Damage our unresolved stack spells are about to deal per target instance_id."""
+    if not state.get("stack"):
+        return {}
+    from arenamcp.play_safety import our_stack_damage
+
+    excl = exclude_source.get("instance_id") if isinstance(exclude_source, dict) else None
+    return our_stack_damage(state, exclude=excl).by_target
 
 
 @dataclass(frozen=True, eq=False)
@@ -766,6 +782,7 @@ def burn_kills_nothing(
     from arenamcp.combat_strategy import loyalty
 
     doomed = _doomed(state, source)
+    pending_by_target = _pending_our_stack_damage_map(state, exclude_source=source)
     for card in _theirs(state):
         if card.get("instance_id") in doomed:
             continue
@@ -776,7 +793,11 @@ def burn_kills_nothing(
             if any(left is None or damage >= left for damage in _reachable(burn, card, state, mana)):
                 return False
         if burn.creatures and "creature" in types:
-            if any(_damage_may_kill(card, damage) for damage in _reachable(burn, card, state, mana)):
+            pending = pending_by_target.get(card.get("instance_id"), 0)
+            if any(
+                _damage_may_kill(card, damage, pending_damage=pending)
+                for damage in _reachable(burn, card, state, mana)
+            ):
                 return False
     return True
 

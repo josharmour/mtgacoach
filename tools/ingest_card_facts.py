@@ -625,6 +625,28 @@ def run_job(
 
 
 def default_backend_factory():
+    env_key = (os.environ.get("ARENAMCP_LICENSE_KEY") or os.environ.get("ARENAMCP_API_KEY") or "").strip()
+    env_url = (os.environ.get("ARENAMCP_GATEWAY_URL") or "").strip()
+    env_model = (
+        os.environ.get("ARENAMCP_CARD_FACTS_MODEL") or os.environ.get("ARENAMCP_MODEL") or ""
+    ).strip()
+    if env_key or env_url or env_model:
+        from arenamcp.backends.proxy import ProxyBackend, resolve_online_base_url
+        from arenamcp.gateway_models import is_test_model
+        from arenamcp.settings import get_settings
+
+        api_key = env_key or str(get_settings().get("license_key") or "").strip()
+        resolved_url = resolve_online_base_url(env_url or None)
+        resolved_model = env_model or "current"
+        return ProxyBackend(
+            model=resolved_model,
+            base_url=resolved_url,
+            api_key=api_key,
+            supports_priority=(
+                resolved_model in ("current", "current-strategic", "current-tactical")
+                and not is_test_model(resolved_model)
+            ),
+        )
     from arenamcp.coach import create_backend
 
     return create_backend("online")

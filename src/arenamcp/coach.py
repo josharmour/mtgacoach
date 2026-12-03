@@ -1249,7 +1249,12 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             updated = None
             try:
                 validate_study(hit["study"], playbook.catalog)
-                chapters = hit["chapters"]
+                chapters = dict(hit["chapters"])
+                if (
+                    isinstance(hit.get("empirical_addendum"), dict)
+                    and "empirical_fleet_addendum" not in chapters
+                ):
+                    chapters["empirical_fleet_addendum"] = hit["empirical_addendum"]
                 validate_study_chapters(chapters, playbook.catalog)
                 updated = playbook.with_current_study(hit["study"], chapters)
             except Exception as exc:

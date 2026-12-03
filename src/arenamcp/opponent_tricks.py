@@ -2361,9 +2361,45 @@ def opponent_posture(
             elif trick.p_any <= 0.0 and open_mana <= 1:
                 interaction_risk = "none"
 
+    meta_note = ""
+    if not trick_known and opp_hand > 0 and open_colors:
+        try:
+            from arenamcp.flywheel_runtime import get_meta_ranges
+
+            meta_tbl = get_meta_ranges()
+            if meta_tbl is not None:
+                fmt_name = str(state.get("format_name") or state.get("event_id") or "Ladder")
+                turn_num = int((state.get("turn") or {}).get("turn_number") or 1)
+                meta_hit = meta_tbl.lookup(fmt_name, open_colors, open_mana=open_mana, turn=turn_num)
+                if meta_hit and int(meta_hit.get("sample_games") or 0) >= 15:
+                    p_rem = float(meta_hit.get("p_instant_removal") or 0.0)
+                    p_cnt = float(meta_hit.get("p_counterspell") or 0.0)
+                    p_swp = float(meta_hit.get("p_sweeper") or 0.0)
+                    p_trk = float(meta_hit.get("p_combat_trick") or 0.0)
+                    if our_creatures >= 2 and open_mana >= 4:
+                        if p_swp >= 0.30:
+                            sweeper_risk = "high"
+                        elif p_swp >= 0.18 and sweeper_risk == "none":
+                            sweeper_risk = "moderate"
+                    if open_mana >= 1:
+                        p_inter = max(p_rem, p_cnt, p_trk)
+                        if p_inter >= 0.35 and interaction_risk in ("none", "low", "moderate"):
+                            interaction_risk = "high"
+                        elif p_inter >= 0.20 and interaction_risk in ("none", "low"):
+                            interaction_risk = "moderate"
+                    dom = meta_hit.get("dominant_archetype") or "mixed"
+                    meta_note = (
+                        f"fleet meta ({meta_hit['colors']}, n={meta_hit['sample_games']}, {dom}): "
+                        f"removal ~{p_rem:.0%}, counter ~{p_cnt:.0%}, sweeper ~{p_swp:.0%}"
+                    )
+        except Exception:
+            pass
+
     color_note = f" ({color_summary})" if color_summary else ""
     hand_word = "card" if opp_hand == 1 else "cards"
     parts = [f"opp holding {open_mana} open mana{color_note}, {opp_hand} {hand_word} in hand"]
+    if meta_note:
+        parts.append(meta_note)
     if passes:
         parts.append("; ".join(passes))
     if pub_tuple:

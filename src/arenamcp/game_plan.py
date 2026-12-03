@@ -42,6 +42,7 @@ import contextlib
 import inspect
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -281,6 +282,7 @@ When an ability can spend an attacker, compare using it now with attacking first
 Name the attacker in attack. For a postcombat loyalty sacrifice, add postcombat_sacrifice to that turn with the exact walker and attacker names and signed loyalty cost, e.g. {"source":"walker name","attacker":"creature name","cost":-2}. Omit this field for other lines. Compare removing a visible mana engine with pumping, using the actual combat forecast.
 Use the playbook's conditional decision rules, not just its archetype or finishers. Evaluate commander deployment/recovery from its actual rules and current tax. Do not treat a desirable library card as an available plan.
 The MATCH LEDGER (when present) is the record of this match: each turn's planned step, what we actually did, and how life and board moved. Learn from it: keep the prior plan's win condition while the ledger shows progress toward it; change it when the ledger shows it failing (two of our turns without damage or board gain while pursuing it, a planned cast repeatedly not made, a large life loss). Carry forward the prior plan's lessons that still hold and add new ones from the ledger; a lesson is a short observation about this match, not a general principle.
+Keep any internal reasoning concise and concrete (verify exact hand/board cards, clocks, and win path in <=300 words, then emit the JSON promptly).
 
 Respond with ONLY a JSON object, no prose, no markdown:
 {
@@ -4716,9 +4718,10 @@ class GamePlanManager:
     # the one call that gets to think. Watch background.game_plan metrics
     # (reasoning_tokens, total_ms, status) after the change.
     # 2026-10-10 15:28: at high effort a stabilise-or-die board spent all
-    # 3000 tokens reasoning (finish_reason=length, no plan). The JSON needs
-    # ~800; the 75 s budget, not the cap, bounds a long think.
-    _PLAN_MAX_TOKENS = 6000
+    # 3000 tokens reasoning (finish_reason=length, no plan). With MTP +
+    # concise reasoning steering, 2800 tokens leaves room for ~1500 reasoning
+    # tokens plus ~900 JSON tokens while preventing 60s+ unbounded rambles.
+    _PLAN_MAX_TOKENS = 2800
     _PLAN_TIMEOUT_S = 75.0
     _PLAN_REASONING_EFFORT = "high"
     # #141/#223, 650ae555: even hosted "low" spent 45s reasoning without
@@ -4808,6 +4811,36 @@ class GamePlanManager:
                 logger.debug("playbook seed partition skipped: %s", error)
         return f"DECK PLAYBOOK / STRATEGY:\n{seed}\n", ""
 
+    def _isolated_strategic_lane(self) -> bool:
+        """True when background strategy runs on an isolated GPU/lane and need not be killed by decisions.
+
+        Dual-GPU LiteLLM routing isolates ``background.game_plan`` onto GPU 1
+        (``current-strategic``) while tactical ``decision.*`` runs on GPU 0
+        (``current-tactical``), so preempting in-flight plans on live clicks only
+        wastes strategic thinking without speeding up decisions. Set
+        ``ARENAMCP_PREEMPT_GAME_PLAN=1`` to force legacy single-slot preemption.
+        """
+        force_preempt = os.environ.get("ARENAMCP_PREEMPT_GAME_PLAN", "").strip().lower()
+        if force_preempt in ("1", "true", "yes", "on"):
+            return False
+        if self.separate_strategy_planning:
+            return True
+        backend = getattr(self, "_backend", None)
+        if backend is None:
+            return False
+        route_fn = getattr(backend, "_route_model_for_call_class", None)
+        if callable(route_fn):
+            strategic_model = str(route_fn(self._CALL_CLASS) or "").strip().lower()
+            tactical_model = str(route_fn("decision.plan") or "").strip().lower()
+        else:
+            strategic_model = str(getattr(backend, "model", "") or "").strip().lower()
+            tactical_model = strategic_model
+        if not strategic_model:
+            return False
+        if strategic_model != tactical_model:
+            return True
+        return strategic_model in ("current", "current-strategic")
+
     def yield_for_decision(self) -> bool:
         """Cancel an in-flight reform so a per-decision call has the server to itself.
 
@@ -4823,8 +4856,8 @@ class GamePlanManager:
         with self._lock:
             if not self._inflight or self._inflight_cancel is None or self._inflight_cancel.is_set():
                 return True
-            if self.separate_strategy_planning:
-                return False  # Keep bounded strategy work running alongside low-effort actions.
+            if self._isolated_strategic_lane():
+                return False  # Isolated strategic lane runs alongside live decisions.
             # 2026-10-10 Brawl game: decisions came every few seconds on our turn
             # and every reform was cancelled before finishing (no plan by turn
             # 10). The first plan of a game is never cancelled: a plan is worth
@@ -4880,7 +4913,7 @@ class GamePlanManager:
         with self._lock:
             if not self._inflight or self._inflight_cancel is None or self._inflight_cancel.is_set():
                 return True
-            if self.separate_strategy_planning:
+            if self._isolated_strategic_lane():
                 return False
             logger.info("Game plan reform preempted by live decision; it will resume afterwards")
             self._plan_cancels += 1
@@ -5091,6 +5124,7 @@ class GamePlanManager:
         self._threat_superseded_turn = 0
         self._threat_supersedes: tuple[int, int] = (0, 0)
         self._consecutive_supersedes = 0
+        self._consecutive_failures = 0
         # The opponent-trick table service (None: TrickTableService.shared();
         # tests inject their own) and its telemetry: the last 'Trick risk'
         # line's (match, turn, step), that turn's predicted p_any, and the
@@ -5147,6 +5181,7 @@ class GamePlanManager:
             self._threat_superseded_turn = 0
             self._threat_supersedes = (0, 0)
             self._consecutive_supersedes = 0
+            self._consecutive_failures = 0
             self._switch_active = set()
             self._switch_pending = set()
             self._reform_change_detail = ""
@@ -5689,7 +5724,7 @@ class GamePlanManager:
             suspended = getattr(self, "background_suspended_fn", None)
             if callable(suspended) and suspended():
                 return False
-            if not self.separate_strategy_planning and (
+            if not self._isolated_strategic_lane() and (
                 critical_decision_call_inflight() or live_decision_inflight()
             ):
                 # Re-requested at the next window: nothing was attempted.
@@ -5774,7 +5809,7 @@ class GamePlanManager:
                 logger.debug("Game plan reform (%s) deferred to the opponent's turn", reason)
                 return False
             if (
-                not self.separate_strategy_planning
+                not self._isolated_strategic_lane()
                 and reason in self._ROUTINE_REASONS
                 and _decision_pending(game_state)
             ):
@@ -6096,6 +6131,7 @@ class GamePlanManager:
                     logger.debug("plan upkeep refresh on adopt skipped: %s", error)
                 self._refresh_failed = None
                 self._consecutive_supersedes = 0
+                self._consecutive_failures = 0
                 self._last_sig = sig
                 self._last_key = key
                 self._reload_lethal_unchecked = False
@@ -6809,18 +6845,23 @@ class GamePlanManager:
             route_fn(self._CALL_CLASS) if callable(route_fn) else getattr(self._backend, "model", "")
         )
         model = str(routed_model or "").lower()
-        hosted = model == "current" or any(name in model for name in ("deepseek", "dsv4"))
-        compact = hosted and (
-            self._plan is None
-            or self._consecutive_supersedes >= 1
-            or reason
-            in {
-                "new opposing permanent",
-                "switch_if met",
-                "win route lost",
-                "planned step unavailable",
-            }
-        )
+        legacy_compact_host = any(name in model for name in ("deepseek", "dsv4"))
+        isolated_hosted = model in ("current", "current-strategic")
+        prior_failed_no_plan = self._plan is None and getattr(self, "_consecutive_failures", 0) >= 1
+        compact = (
+            legacy_compact_host
+            and (
+                self._plan is None
+                or self._consecutive_supersedes >= 1
+                or reason
+                in {
+                    "new opposing permanent",
+                    "switch_if met",
+                    "win route lost",
+                    "planned step unavailable",
+                }
+            )
+        ) or (isolated_hosted and (self._consecutive_supersedes >= 2 or prior_failed_no_plan))
         plan_instructions = LIVE_PLAN_INSTRUCTIONS if compact else GAME_PLAN_INSTRUCTIONS
         user_message = "\n\n".join(
             block
@@ -6862,6 +6903,7 @@ class GamePlanManager:
         except Exception as e:
             logger.warning("game-plan LLM call failed (keeping prior plan): %s", e)
             self._reform_failure = "call failed"
+            self._consecutive_failures = getattr(self, "_consecutive_failures", 0) + 1
             return None
 
         plan = self._usable_plan(response, turn_num, cancel=cancel, effort=effort, defer_if_busy=True)
@@ -6881,7 +6923,14 @@ class GamePlanManager:
             if plan is not None:
                 effort = retry_effort
         if plan is None:
+            if not (cancel and cancel.is_set()) and self._reform_failure not in (
+                "",
+                self._LANE_DEFERRED,
+                "call not made (model server unavailable)",
+            ):
+                self._consecutive_failures = getattr(self, "_consecutive_failures", 0) + 1
             return None
+        self._consecutive_failures = 0
         plan.effort = effort
         try:
             plan.basis = board_basis(game_state)

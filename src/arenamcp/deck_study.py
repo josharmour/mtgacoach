@@ -467,7 +467,15 @@ def validate_study_chapters(chapters: Any, catalog: dict[int, dict[str, Any]]) -
     """Validate machine-readable sequencing and opponent-switch chapters against catalog."""
     from arenamcp.loyalty_timing import additional_activation, conflicting_loyalty_sequence, walkers_in
 
-    _object(chapters, {"sequencing", "switches"})
+    if type(chapters) is not dict:
+        raise ValueError("Deck study chapters must be a JSON object")
+    required_keys = {"sequencing", "switches"}
+    optional_keys = {"empirical_fleet_addendum"}
+    keys = set(chapters)
+    if not required_keys <= keys or not keys <= (required_keys | optional_keys):
+        _object(chapters, required_keys)
+    if "empirical_fleet_addendum" in chapters and not isinstance(chapters["empirical_fleet_addendum"], dict):
+        raise ValueError("Deck study empirical_fleet_addendum must be a JSON object")
     seq = chapters["sequencing"]
     _object(seq, {"sequencing", "mulligan", "mana", "recovery"})
     prose: list[str] = []
@@ -601,7 +609,13 @@ class DeckStudyClient:
         if not isinstance(payload, dict) or payload.get("found") is not True:
             return None
         study_bundle = payload.get("study")
-        return study_bundle if isinstance(study_bundle, dict) else None
+        if not isinstance(study_bundle, dict):
+            return None
+        empirical = payload.get("empirical_addendum")
+        if isinstance(empirical, dict):
+            study_bundle = dict(study_bundle)
+            study_bundle["empirical_addendum"] = empirical
+        return study_bundle
 
     def upload_study(
         self,
@@ -1404,6 +1418,9 @@ def build_deck_study(
                 cov = validate_study(server_hit["study"], catalog)
                 chapters_hit = server_hit.get("chapters")
                 if isinstance(chapters_hit, dict):
+                    emp = server_hit.get("empirical_addendum")
+                    if isinstance(emp, dict) and "empirical_fleet_addendum" not in chapters_hit:
+                        chapters_hit = {**chapters_hit, "empirical_fleet_addendum": emp}
                     chap_cov = validate_study_chapters(chapters_hit, catalog)
                     cov["chapter_coverage"] = chap_cov
                 else:

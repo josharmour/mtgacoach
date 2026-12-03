@@ -180,7 +180,8 @@ def _line_logs(caplog) -> list[logging.LogRecord]:
 # --- the mode guard on the real T14 menu ---------------------------------------------------
 
 
-def test_t14_mode_menu_shadow_logs_the_gain_4_override_and_keeps_the_pick(caplog):
+def test_t14_mode_menu_shadow_logs_the_gain_4_override_and_keeps_the_pick(monkeypatch, caplog):
+    monkeypatch.setenv("ARENAMCP_MODE_GUARD", "shadow")
     planner, backend = _planner([DESTROY], "Destroying Splinter Twin removes the engine.")
     with caplog.at_level(logging.INFO, logger=LOGGER):
         chosen = planner.plan_decision_options(_mode_decision(), deepcopy(G1_T14_MODE_STATE))
@@ -222,8 +223,7 @@ def test_t14_mode_guard_on_still_never_applies_the_contingent_verdict(monkeypatc
     assert trace["applied"] is False and trace["mode"] == "on" and trace["contingent"]
 
 
-# None: ARENAMCP_MODE_GUARD unset, i.e. the default "shadow" (line_guard.guard_mode).
-@pytest.mark.parametrize("setting", [None, "on"])
+@pytest.mark.parametrize("setting", ["shadow", None, "on"])
 def test_a_verdict_against_an_unmodelled_chosen_mode_never_applies(monkeypatch, caplog, setting):
     # Without Splinter Twin compare_modes has no contingent note, but the chosen
     # destroy mode is still unmodelled (worth 0 to the search): review 2026-10-07.
@@ -235,7 +235,7 @@ def test_a_verdict_against_an_unmodelled_chosen_mode_never_applies(monkeypatch, 
     assert chosen == [DESTROY]
     (record,) = _mode_logs(caplog)
     assert record.levelno == logging.INFO
-    expected = "Mode guard (on, contingent: not applied):" if setting == "on" else "Mode guard (shadow):"
+    expected = "Mode guard (shadow):" if setting == "shadow" else "Mode guard (on, contingent: not applied):"
     assert record.getMessage().startswith(expected)
     assert (
         "'Mode 1: Destroy target noncreature, nonland permanent' (chosen) not modelled" in record.getMessage()
@@ -304,8 +304,10 @@ def _modal_board(monkeypatch, name: str) -> tuple[dict, object]:
     return source, modal_decision(menu, (500, 600))
 
 
-# None: ARENAMCP_MODE_GUARD unset, i.e. the default "shadow" (line_guard.guard_mode).
-@pytest.mark.parametrize(("setting", "expected"), [(None, ["idx:1"]), ("on", ["idx:0"])])
+# mode_guard defaults to "on"; explicit "shadow" still logs without overriding.
+@pytest.mark.parametrize(
+    ("setting", "expected"), [("shadow", ["idx:1"]), (None, ["idx:0"]), ("on", ["idx:0"])]
+)
 def test_a_fully_modelled_mode_verdict_applies_only_when_on(monkeypatch, caplog, setting, expected):
     # Gaining 3 at 2 life dies to the Giant on T13; destroying the Giant survives.
     if setting is not None:
@@ -318,7 +320,7 @@ def test_a_fully_modelled_mode_verdict_applies_only_when_on(monkeypatch, caplog,
     (record,) = _mode_logs(caplog)
     trace = planner.get_last_decision_trace()["mode_guard"]
     assert trace["with"] == "idx:0" and trace["contingent"] == []
-    if setting == "on":
+    if setting != "shadow":
         assert record.levelno == logging.WARNING and record.getMessage().startswith(
             "Mode guard: Sunlit Verdict"
         )
@@ -352,7 +354,9 @@ def test_a_chosen_token_mode_is_never_replaced(monkeypatch, caplog, setting):
     assert "[LINE: survives T11 at 2, dead T13]" in _option_line(prompt, "idx:1")
 
 
-@pytest.mark.parametrize(("setting", "expected"), [(None, ["idx:1"]), ("on", ["idx:0"])])
+@pytest.mark.parametrize(
+    ("setting", "expected"), [("shadow", ["idx:1"]), (None, ["idx:0"]), ("on", ["idx:0"])]
+)
 def test_gaining_life_instead_of_the_token_mode_is_a_fully_modelled_verdict(
     monkeypatch, caplog, setting, expected
 ):
@@ -367,8 +371,8 @@ def test_gaining_life_instead_of_the_token_mode_is_a_fully_modelled_verdict(
     (record,) = _mode_logs(caplog)
     trace = planner.get_last_decision_trace()["mode_guard"]
     assert trace["replaced"] == "idx:1" and trace["with"] == "idx:0" and trace["contingent"] == []
-    assert trace["applied"] is (setting == "on")
-    if setting == "on":
+    assert trace["applied"] is (setting != "shadow")
+    if setting != "shadow":
         assert record.levelno == logging.WARNING and record.getMessage().startswith(
             "Mode guard: Beast Charm: create a 4/4 green beast creature"
         )
