@@ -372,7 +372,9 @@ class MainWindow(QMainWindow):
         help_menu = menu_bar.addMenu("Help")
         from .release_updates import PENDING_ENV, REMOTE_CHECK_INTERVAL_MS, is_dev_checkout
 
-        self.coach_panel.update_btn.clicked.connect(self._on_update_button_clicked)
+        self._update_action = getattr(self, "_update_action", None)
+        if hasattr(self.coach_panel, "update_btn"):
+            self.coach_panel.update_btn.clicked.connect(self._on_update_button_clicked)
         if os.environ.get(PENDING_ENV):
             self._update_action = help_menu.addAction("No Coach update staged")
             self._update_action.triggered.connect(self._on_update_button_clicked)
@@ -437,7 +439,7 @@ class MainWindow(QMainWindow):
             gear_menu.addAction(stop_autoplay_act)
         gear_menu.addAction(reload_act)
         gear_menu.addAction(restart_act)
-        if self._update_action is not None:
+        if getattr(self, "_update_action", None) is not None:
             gear_menu.addAction(self._update_action)
         # Share QActions (Qt-safe), never share QMenu widget instances across parents.
         gear_guards_menu = gear_menu.addMenu("Autopilot Guards")
@@ -1027,14 +1029,13 @@ class MainWindow(QMainWindow):
                 },
             )
 
-        if self._update_timer is not None:
-            self._update_timer.stop()
-        if self._remote_update_timer is not None:
-            self._remote_update_timer.stop()
-        if self._startup_update_timer is not None:
-            self._startup_update_timer.stop()
-        if self._update_reminder_dialog is not None:
-            self._update_reminder_dialog.close()
+        for timer_attr in ("_update_timer", "_remote_update_timer", "_startup_update_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                timer.stop()
+        reminder_dialog = getattr(self, "_update_reminder_dialog", None)
+        if reminder_dialog is not None:
+            reminder_dialog.close()
             self._update_reminder_dialog = None
 
         if hasattr(self, "_ui_watchdog") and self._ui_watchdog:
@@ -1144,14 +1145,13 @@ class MainWindow(QMainWindow):
                 },
             )
 
-        if self._update_timer is not None:
-            self._update_timer.stop()
-        if self._remote_update_timer is not None:
-            self._remote_update_timer.stop()
-        if self._startup_update_timer is not None:
-            self._startup_update_timer.stop()
-        if self._update_reminder_dialog is not None:
-            self._update_reminder_dialog.close()
+        for timer_attr in ("_update_timer", "_remote_update_timer", "_startup_update_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                timer.stop()
+        reminder_dialog = getattr(self, "_update_reminder_dialog", None)
+        if reminder_dialog is not None:
+            reminder_dialog.close()
             self._update_reminder_dialog = None
 
         if hasattr(self, "_ui_watchdog") and self._ui_watchdog:
