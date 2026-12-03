@@ -622,6 +622,18 @@ def _body(
     if limit is not None and (power <= limit or toughness <= limit):
         unblockable = True
     body_keywords = list(card.get("keywords") or [])
+    if card_attached:
+        from arenamcp.combat_keywords import attached_granted_keywords
+
+        existing_kw = {str(k).lower() for k in body_keywords}
+        for att_kw in attached_granted_keywords(card_attached):
+            if att_kw not in existing_kw:
+                body_keywords.append(att_kw)
+                existing_kw.add(att_kw)
+        if "haste" in existing_kw:
+            sick = False
+        if "defender" in existing_kw:
+            can_attack = False
     if is_creature_modified(card, attached=card_attached):
         for mod_kw in modified_conditional_keywords(card.get("oracle_text") or ""):
             if mod_kw not in body_keywords:

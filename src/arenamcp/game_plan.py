@@ -4828,12 +4828,14 @@ class GamePlanManager:
         backend = getattr(self, "_backend", None)
         if backend is None:
             return False
-        route_fn = getattr(backend, "_route_model_for_call_class", None)
-        if callable(route_fn):
-            strategic_model = str(route_fn(self._CALL_CLASS) or "").strip().lower()
-            tactical_model = str(route_fn("decision.plan") or "").strip().lower()
+        # Inspect the backend's class before calling _route_model_for_call_class so
+        # unittest.mock.Mock backends do not record spurious mock_calls on typed fast paths.
+        if callable(getattr(type(backend), "_route_model_for_call_class", None)):
+            strategic_model = str(backend._route_model_for_call_class(self._CALL_CLASS) or "").strip().lower()
+            tactical_model = str(backend._route_model_for_call_class("decision.plan") or "").strip().lower()
         else:
-            strategic_model = str(getattr(backend, "model", "") or "").strip().lower()
+            raw_model = getattr(backend, "model", None)
+            strategic_model = raw_model.strip().lower() if isinstance(raw_model, str) else ""
             tactical_model = strategic_model
         if not strategic_model:
             return False

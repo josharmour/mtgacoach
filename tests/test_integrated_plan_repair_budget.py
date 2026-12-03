@@ -13,7 +13,7 @@ def test_compact_hosted_plan_drops_illegal_cast_without_another_call(monkeypatch
     monkeypatch.setattr("arenamcp.game_plan.time.monotonic", lambda: clock[0])
 
     class TimedBackend(Backend):
-        model = "current"
+        model = "deepseek-v4"
 
         def complete(self, *args, **kwargs):
             answer = super().complete(*args, **kwargs)
@@ -34,7 +34,7 @@ def test_compact_hosted_plan_drops_illegal_cast_without_another_call(monkeypatch
 
 def test_hosted_json_retry_cannot_start_a_third_mana_repair():
     backend = Backend("{}", BAD, GOOD)
-    backend.model = "current"
+    backend.model = "deepseek-v4"
     plan = GamePlanManager(backend)._reform(mana_state(), 9)
     assert len(backend.requests) == 2
     assert all(request[1]["reasoning_effort"] == "none" for request in backend.requests)

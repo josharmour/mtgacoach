@@ -99,7 +99,9 @@ def test_a_busy_or_degraded_lane_keeps_the_prior_plan_without_a_retry(caplog, se
 
 
 def test_the_first_plan_is_requested_fast_and_reports_no_plan(caplog):
-    manager, backend = _manager([ROLE_ONLY, ROLE_ONLY])
+    backend = FakeBackend([ROLE_ONLY, ROLE_ONLY])
+    backend.model = "deepseek-v4"
+    manager = GamePlanManager(backend)
     with caplog.at_level(logging.WARNING, logger="arenamcp.game_plan"):
         assert manager.maybe_reform(_state(turn=4)) is None
         status = manager.plan_status(_state(turn=4))

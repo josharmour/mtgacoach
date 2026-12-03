@@ -283,6 +283,31 @@ def _strip_attach_text(oracle: str) -> str:
     return _ATTACH_REMINDER_RE.sub("", cleaned)
 
 
+def attached_granted_keywords(attachments: list[dict] | tuple[dict, ...] | None) -> list[str]:
+    """Return static combat keywords granted by non-phased *attachments* on one host."""
+    if not attachments:
+        return []
+    live_atts = [att for att in attachments if isinstance(att, dict) and not att.get("is_phased_out")]
+    if not live_atts:
+        return []
+    if any(
+        _ATTACH_LOSES_ALL_RE.search(_strip_attach_text(str(att.get("oracle_text") or "")))
+        for att in live_atts
+    ):
+        return []
+    granted: list[str] = []
+    for att in live_atts:
+        oracle = _strip_attach_text(str(att.get("oracle_text") or ""))
+        for match in _ATTACH_GRANT_RE.finditer(oracle):
+            clause = match.group(1).lower()
+            if '"' in clause or "until end of turn" in clause or "as long as" in clause or "loses " in clause:
+                continue
+            for kw, pat in _ATTACH_GRANT_KW_PATTERNS:
+                if pat.search(clause) and kw not in granted:
+                    granted.append(kw)
+    return granted
+
+
 def with_attached_keywords(cards: list[dict], battlefield: list[dict] | None) -> list[dict]:
     """Return shallow copies of *cards* with static keywords granted by attached Auras/Equipment merged in.
 
@@ -303,32 +328,8 @@ def with_attached_keywords(cards: list[dict], battlefield: list[dict] | None) ->
         if not atts:
             out.append(card)
             continue
-        live_atts = [att for att in atts if isinstance(att, dict) and not att.get("is_phased_out")]
-        if not live_atts:
-            out.append(card)
-            continue
-        if any(
-            _ATTACH_LOSES_ALL_RE.search(_strip_attach_text(str(att.get("oracle_text") or "")))
-            for att in live_atts
-        ):
-            out.append(card)
-            continue
         existing = {str(k).lower() for k in (card.get("keywords") or ())}
-        extra: list[str] = []
-        for att in live_atts:
-            oracle = _strip_attach_text(str(att.get("oracle_text") or ""))
-            for match in _ATTACH_GRANT_RE.finditer(oracle):
-                clause = match.group(1).lower()
-                if (
-                    '"' in clause
-                    or "until end of turn" in clause
-                    or "as long as" in clause
-                    or "loses " in clause
-                ):
-                    continue
-                for kw, pat in _ATTACH_GRANT_KW_PATTERNS:
-                    if pat.search(clause) and kw not in existing and kw not in extra:
-                        extra.append(kw)
+        extra = [kw for kw in attached_granted_keywords(atts) if kw not in existing]
         if not extra:
             out.append(card)
         else:

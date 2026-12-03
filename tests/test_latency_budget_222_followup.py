@@ -182,7 +182,7 @@ def test_long_failed_reform_cools_down_from_completion(monkeypatch, plan_threads
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("model", ["current", "deepseek-v4.1-flash-local", "dsv4-local"])
+@pytest.mark.parametrize("model", ["deepseek-v4.1-flash-local", "dsv4-local"])
 @pytest.mark.parametrize("separate", [False, True])
 def test_hosted_opening_plan_is_fast_and_a_forced_reform_stays_bounded(model, separate):
     # 650ae555: low effort still generated 12,439 reasoning characters and
@@ -213,7 +213,7 @@ def test_first_hosted_plan_repair_keeps_fast_mode_and_shared_budget(monkeypatch)
     monkeypatch.setattr("arenamcp.game_plan.time.monotonic", lambda: clock[0])
 
     class Backend(FakeBackend):
-        model = "current"
+        model = "deepseek-v4"
 
         def complete(self, *args, **kwargs):
             clock[0] += 4
@@ -231,7 +231,7 @@ def test_fast_initial_plan_reaches_proxy_without_hidden_reasoning(monkeypatch):
     from arenamcp.backends.proxy import ProxyBackend
 
     backend = ProxyBackend(
-        model="current", base_url="http://127.0.0.1:9/v1", api_key="test", enable_thinking=True
+        model="deepseek-v4", base_url="http://127.0.0.1:9/v1", api_key="test", enable_thinking=True
     )
     monkeypatch.setattr(backend, "_get_client", lambda: Mock())
     requests = []

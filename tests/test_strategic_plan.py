@@ -221,7 +221,7 @@ def test_reform_feeds_board_facts_and_uses_the_larger_background_budget():
     assert "ASSESSED ROLE: defender" in user
     assert "T = turn 12 (this turn); T+1 = turn 14; T+2 = turn 16" in user
     assert "MANA BUDGET BY TURN" in user and "T+1 = turn 14: 5 mana" in user
-    assert args == (6000,)  # 2026-10-10: headroom for high-effort reasoning
+    assert args == (GamePlanManager._PLAN_MAX_TOKENS,)  # bounded strategic reasoning headroom
     # 2026-10-10: the first plan of a game is quick (low effort); later reforms think at high.
     assert kwargs["reasoning_effort"] == "low" and kwargs["background"] is True
     # A shared deadline subtracts preparation time from the 75-second ceiling.

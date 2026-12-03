@@ -2528,10 +2528,7 @@ class ActionPlanner(_ActionLegalityMixin):
             remaining = [c for c in remaining if c is not card]
             held.append(card)
             after = life_after(remaining) if remaining else life_after([])
-        # Do not abort an attack when holding back neither improves life nor
-        # turns a lethal crackback (<= 0) into survival (> 0) (e.g. trampler
-        # still deals lethal over the held chump blocker).
-        if not held or after <= initial_after or (initial_after <= 0 and after <= 0):
+        if not held or after <= initial_after:
             return
         held_names = [str(card.get("name") or "") for card in held]
         if after <= self._CRACKBACK_DANGER_LIFE and not remaining:
