@@ -86,18 +86,34 @@ def test_wait_for_tests_waits_then_publishes_on_success():
     assert now[0] == 10.0
 
 
-def test_wait_for_tests_fails_closed_when_tests_fail():
+def test_wait_for_tests_skips_master_cleanly_and_fails_stable_closed_when_tests_fail(monkeypatch, capsys):
     gate = _load_module("wait_for_tests_fail", "scripts/wait_for_tests.py")
-    with pytest.raises(RuntimeError, match="did not pass"):
-        gate.wait_for_tests(
+    for conclusion in ("failure", "cancelled"):
+        failed = [{"status": "completed", "conclusion": conclusion, "html_url": "https://example.test/1"}]
+        # On master, skip cleanly (exit 0 / non-publish) so only tests.yml sends a failure email.
+        outcome = gate.wait_for_tests(
             repo="owner/repo",
             sha="abc12345",
             lane="master",
-            fetch_runs=lambda _repo, _sha: [
-                {"status": "completed", "conclusion": "failure", "html_url": "https://example.test/1"}
-            ],
+            fetch_runs=lambda _repo, _sha, runs=failed: runs,
             fetch_master_head=lambda _repo: "abc12345",
         )
+        assert outcome == "tests_failed"
+
+        # Opposite control: stable promotion still fails closed when tests did not pass.
+        with pytest.raises(RuntimeError, match="did not pass"):
+            gate.wait_for_tests(
+                repo="owner/repo",
+                sha="abc12345",
+                lane="stable",
+                fetch_runs=lambda _repo, _sha, runs=failed: runs,
+                fetch_master_head=lambda _repo: "abc12345",
+            )
+
+    # CLI entry point exits 0 and prints tests_failed on master.
+    monkeypatch.setattr(gate, "wait_for_tests", lambda **kw: "tests_failed")
+    assert gate.main(["--repo", "owner/repo", "--sha", "abc12345", "--lane", "master"]) == 0
+    assert capsys.readouterr().out.strip() == "tests_failed"
 
 
 def test_wait_for_tests_returns_superseded_when_master_moved():
@@ -156,20 +172,29 @@ def test_package_extract_compat_from_notes_and_verify_nupkg(tmp_path, monkeypatc
         package.verify_launcher("win-x64", version="4.0.258", previous=prev_name, expect_installer=True)
 
 
-def test_managed_desktop_triggers_after_tests_without_duplicate_push_run():
+def test_managed_desktop_runs_parallel_on_push_and_guards_publish_on_manifests():
     yaml = pytest.importorskip("yaml")
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/managed-desktop.yml").read_text(encoding="utf-8")
     )
     triggers = workflow.get("on") or workflow.get(True)
-    assert "push" not in triggers, (
-        "push trigger races workflow_run, causing duplicate failures and split versions"
-    )
+    assert triggers["push"]["branches"] == ["master"]
     assert triggers["workflow_run"]["workflows"] == ["tests"]
     assert "release" in triggers
     assert "workflow_dispatch" in triggers
+    assert workflow["concurrency"]["cancel-in-progress"] is False
     select_if = workflow["jobs"]["select"]["if"]
-    assert "github.event_name == 'push'" not in select_if
+    assert "github.event_name == 'push'" in select_if
+    publish_run = workflow["jobs"]["publish"]["steps"][0]["run"]
+    assert "published.$LANE-*.json" in publish_run
+    assert 'if [[ "$LANE" == stable ]]; then' in publish_run
+    assert "exit 1" in publish_run
+
+    platform_workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/managed-platform.yml").read_text(encoding="utf-8")
+    )
+    upload_step = platform_workflow["jobs"]["build"]["steps"][-1]["run"]
+    assert 'grep -Fxq "Published commit $SHA"' in upload_step
 
 
 def test_verify_runtime_relocation_allows_in_place_runtime_and_rejects_checkout_leaks(tmp_path):

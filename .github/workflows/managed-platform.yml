@@ -121,6 +121,13 @@ jobs:
             exit 0
           fi
           feed="coach-$LANE-feed"
+          if [[ "$LANE" == master ]]; then
+            feed_body=$(gh release view -R "$GITHUB_REPOSITORY" "$feed" --json body --jq .body 2>/dev/null || true)
+            if grep -Fxq "Published commit $SHA" <<< "$feed_body"; then
+              echo "Commit $SHA is already published across all master platforms; skipping stale upload"
+              exit 0
+            fi
+          fi
           # Upload all payloads before advertising them to the updater.
           payloads=()
           shopt -s nullglob

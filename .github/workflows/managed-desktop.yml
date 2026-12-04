@@ -1,5 +1,7 @@
 name: Managed desktop releases
 on:
+  push:
+    branches: [master]
   release:
     types: [published]
   workflow_run:
@@ -25,7 +27,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   select:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')) || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')) || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -56,9 +58,10 @@ jobs:
           else
             version=$(python scripts/release_version.py master "$GITHUB_RUN_NUMBER")
           fi
-          # Master builds trigger via workflow_run after tests.yml passes, ensuring one
-          # release version per commit and no duplicate failure emails when tests fail.
-          if [[ "$GITHUB_EVENT_NAME" != workflow_run ]]; then
+          # On push to master, platform builds start in parallel with tests.yml and
+          # managed-platform.yml gates upload on scripts/wait_for_tests.py (which skips
+          # cleanly on master when tests fail so only tests.yml sends a failure alert).
+          if [[ "$GITHUB_EVENT_NAME" != workflow_run && "$GITHUB_EVENT_NAME" != push ]]; then
             passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?head_sha=$COMMIT&event=push" --jq 'any(.workflow_runs[]; .conclusion == "success" and .head_branch == "master")')
             [[ "$passed" == true ]] || { echo "No successful master test run for $COMMIT"; exit 1; }
           fi
@@ -113,6 +116,37 @@ jobs:
           VERSION: ${{ needs.select.outputs.version }}
         run: |
           if [[ "$LANE" == master && "$SHA" != "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)" ]]; then
+            exit 0
+          fi
+          manifests=$(mktemp -d)
+          if ! gh release download -R "$GITHUB_REPOSITORY" "coach-$LANE-feed" --pattern "published.$LANE-*.json" --dir "$manifests"; then
+            if [[ "$LANE" == stable ]]; then
+              echo "ERROR: failed to download published.$LANE-*.json manifests from coach-$LANE-feed" >&2
+              exit 1
+            fi
+            echo "Skipping feed notes update: unable to download published.$LANE-*.json manifests."
+            exit 0
+          fi
+          if ! python3 - "$manifests" "$LANE" "$SHA" "$VERSION" <<'PYCODE'
+          import json, pathlib, sys
+          manifest_dir, lane, sha, version = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+          for rid in ("win-x64", "osx-arm64", "linux-x64"):
+              path = manifest_dir / f"published.{lane}-{rid}.json"
+              if not path.is_file():
+                  print(f"Missing manifest: {path.name}", file=sys.stderr)
+                  raise SystemExit(1)
+              data = json.loads(path.read_text(encoding="utf-8"))
+              expected = {"lane": lane, "platform": rid, "commit": sha, "version": version}
+              if any(data.get(k) != v for k, v in expected.items()):
+                  print(f"Manifest {path.name} has {data!r}, expected {expected!r}", file=sys.stderr)
+                  raise SystemExit(1)
+          PYCODE
+          then
+            if [[ "$LANE" == stable ]]; then
+              echo "ERROR: stable manifests did not all match $VERSION at $SHA" >&2
+              exit 1
+            fi
+            echo "Skipping feed notes update: not all master platforms published $VERSION at $SHA."
             exit 0
           fi
           printf 'Install once to follow this %s channel. Each platform publishes after its own checks pass. The published.<channel>.json assets identify the latest available build per platform.\n\nLast release completed on every supported platform:\nPublished commit %s\nVersion %s\n' "$LANE" "$SHA" "$VERSION" > "$RUNNER_TEMP/feed-notes.md"

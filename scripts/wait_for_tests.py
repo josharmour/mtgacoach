@@ -9,7 +9,10 @@ Exit codes:
          Prints ``publish`` on the last stdout line.
     0  - ``--lane master`` and ``--sha`` was superseded by a newer master commit.
          Prints ``superseded`` on the last stdout line.
-    1  - ``tests.yml`` failed, was cancelled, never appeared, or timed out.
+    0  - ``--lane master`` and ``tests.yml`` failed or was cancelled.
+         Prints ``tests_failed`` on the last stdout line so ``Managed desktop releases``
+         skips publishing cleanly without sending a duplicate failure email.
+    1  - ``--lane stable`` and ``tests.yml`` did not pass, or the run never appeared / timed out.
 """
 
 from __future__ import annotations
@@ -87,6 +90,15 @@ def wait_for_tests(
             return "publish"
         if state == "failed":
             latest = runs[0]
+            if lane == "master":
+                print(
+                    f"tests.yml did not pass for {sha[:8]} "
+                    f"(status={latest.get('status')}, conclusion={latest.get('conclusion')}, "
+                    f"url={latest.get('html_url')}); skipping master publish.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return "tests_failed"
             raise RuntimeError(
                 f"tests.yml did not pass for {sha[:8]} "
                 f"(status={latest.get('status')}, conclusion={latest.get('conclusion')}, "
