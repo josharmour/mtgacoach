@@ -76,6 +76,18 @@ def _make_fake_discord(
             )
             return httpx.Response(200, json={"id": "888777666555444333"})
 
+        if request.method == "PATCH" and "/messages/" in path:
+            body_text = request.content.decode("utf-8", errors="replace")
+            posted_calls.append(
+                {
+                    "kind": "patch_message",
+                    "path": path,
+                    "body": body_text,
+                    "raw": request.content,
+                }
+            )
+            return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1]})
+
         return httpx.Response(404, json={"error": f"unmocked {request.method} {path}"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -632,3 +644,188 @@ def test_format_clipboard_debug_report_redacts_secrets_and_omits_screenshot_blob
     # Missing/unreadable file emits an explicit note instead of silently returning only header
     missing = format_clipboard_debug_report(tmp_path / "does_not_exist.json")
     assert "could not be read or was empty" in missing.lower()
+
+
+def test_bug_report_replay_links_privacy_host_allowlist_and_post_match_backfill(tmp_path, monkeypatch):
+    fake_client, posted = _make_fake_discord(
+        members=[
+            {"user": {"id": "244670121795125250", "username": "__armour__", "bot": False}, "nick": "ARMOUR"}
+        ]
+    )
+    app_mod, db_mod, state, _bug_reports, match_bundles = _setup_website(tmp_path, monkeypatch, fake_client)
+    replays_mod = sys.modules["replays"]
+    _seed_subscriber(db_mod, "sk-patron-replay", "replay@example.com")
+    client = TestClient(app_mod.app)
+
+    # 1. Mid-match report (like BUG-DD051956): match_id only in match_context, replay created
+    #    after Discord post by attach_bug_report_to_match -> PATCHes embed with private wording,
+    #    and spoofed Host header must be rejected in favor of https://mtgacoach.com.
+    mid_match_report = {
+        "match_context": {"match_id": "mid-match-uuid-001"},
+        "game_state": {
+            "turn": {"turn_number": 3, "phase": "Phase_Main2", "active_player": 1},
+            "players": [
+                {"seat_id": 1, "is_local": True, "life_total": 20},
+                {"seat_id": 2, "is_local": False, "life_total": 17},
+            ],
+            "battlefield": [{"instance_id": 1, "name": "Plains", "controller_seat_id": 1}],
+        },
+        "advice_history": [{"turn": 3, "advice": "Pass", "game_snapshot": {"turn_number": 3}}],
+    }
+    gz_b64 = base64.b64encode(gzip.compress(json.dumps(mid_match_report).encode())).decode()
+    resp = client.post(
+        "/api/bug-reports",
+        headers={
+            "Authorization": "Bearer sk-patron-replay",
+            "Host": "evil.example",
+            "X-Forwarded-Proto": "https",
+        },
+        json={
+            "title": "Missed Optimistic Scavenger cast in Main 2",
+            "note": "Had one mana open after Ethereal Armor.",
+            "category": "autopilot",
+            "discord_handle": "__armour__",
+            "report_gz_b64": gz_b64,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    assert body.get("replay_url", "").startswith("/matches/r_")
+    expected_url = f"https://mtgacoach.com{body['replay_url']}"
+
+    # Starter embed was PATCHed with the allowlisted origin and private-to-owner wording
+    patch_calls = [c for c in posted if c["kind"] == "patch_message"]
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["path"].endswith("/channels/999888777666555444/messages/999888777666555444")
+    patch_payload = json.loads(patch_calls[0]["body"])
+    fields = patch_payload["embeds"][0]["fields"]
+    replay_fields = [f for f in fields if f["name"] == "Match Replay"]
+    assert len(replay_fields) == 1
+    assert expected_url in replay_fields[0]["value"]
+    assert "evil.example" not in replay_fields[0]["value"]
+    assert "(private to owner & mods)" in replay_fields[0]["value"]
+
+    # Privacy check: anonymous GET returns 404 while the owner sees 200 on the replay API.
+    share_id = body["replay_url"].rsplit("/", 1)[-1]
+    assert client.get(body["replay_url"]).status_code == 404
+    assert client.get(f"/v1/replays/{share_id}").status_code == 404
+    assert (
+        client.get(
+            f"/v1/replays/{share_id}", headers={"Authorization": "Bearer sk-patron-replay"}
+        ).status_code
+        == 200
+    )
+
+    # 2. Control: mid-match report with NO steps yet does NOT leak /matches/b/<owner>/<match_id>,
+    #    and when the full match finishes later via store_replay(), MTGACoachBot automatically
+    #    adds the replay link to the open bug report thread.
+    posted.clear()
+    _seed_subscriber(db_mod, "sk-patron-replay-2", "replay2@example.com")
+    owner2 = match_bundles.owner_of("sk-patron-replay-2")
+    with db_mod.get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO match_bundles (id, owner, install_id, match_id, received_at, size, path)
+            VALUES (9002, ?, 'inst-1', ?, ?, 128, '')
+            """,
+            (owner2, "post-match-uuid-002", time.time()),
+        )
+    resp2 = client.post(
+        "/api/bug-reports",
+        headers={"Authorization": "Bearer sk-patron-replay-2"},
+        json={
+            "title": "Autopilot stalled mid-match",
+            "note": "Froze on turn 2.",
+            "category": "autopilot",
+            "discord_handle": "__armour__",
+            "match_id": "post-match-uuid-002",
+            "report_gz_b64": base64.b64encode(gzip.compress(b"{}")).decode(),
+        },
+    )
+    assert resp2.status_code == 201, resp2.text
+    create_calls = [c for c in posted if c["kind"] == "create_thread"]
+    assert len(create_calls) == 1
+    assert "/matches/b/" not in create_calls[0]["body"]
+    assert [c for c in posted if c["kind"] == "patch_message"] == []
+
+    # Match ends and full replay is uploaded (with Patron opted-in to public replays)
+    # -> automatically links to the open bug report with public replay wording!
+    import asyncio
+
+    with db_mod.get_db() as conn:
+        conn.execute(
+            "UPDATE player_profiles SET is_patron = 1, replay_mode = 'all' WHERE owner = ?",
+            (owner2,),
+        )
+    posted.clear()
+    stored = asyncio.run(
+        replays_mod.store_replay(
+            owner=owner2,
+            match_id="post-match-uuid-002",
+            replay_payload={
+                "match_id": "post-match-uuid-002",
+                "result": "win",
+                "turns": 5,
+                "steps": [{"turn": 1, "phase": "Main1", "life": {"you": 20, "opp": 20}}],
+            },
+            source="match_bundle",
+        )
+    )
+    assert stored["share_id"].startswith("r_")
+    assert any(
+        stored["share_id"] in c["body"] and "(full diagnostics private to owner & mods)" in c["body"]
+        for c in posted
+    )
+    with db_mod.get_db() as conn:
+        row = conn.execute(
+            "SELECT replay_linked FROM bug_reports WHERE bug_id = ?",
+            (resp2.json()["bug_id"],),
+        ).fetchone()
+        assert row["replay_linked"] == 1
+
+
+def test_discord_bug_dialog_auto_title_cursor_focus_and_screenshots_default_on(qapp, tmp_path, monkeypatch):
+    from arenamcp.desktop.discord_bug_dialog import DiscordBugReportDialog, suggest_bug_title
+    from arenamcp.settings import Settings
+
+    monkeypatch.setattr("arenamcp.settings.SETTINGS_DIR", tmp_path)
+    monkeypatch.setattr("arenamcp.settings.SETTINGS_FILE", tmp_path / "settings.json")
+    fake_settings = Settings()
+    fake_settings.set("license_key", "sk-test-123")
+    fake_settings.set("discord_handle", "__armour__")
+    monkeypatch.setattr("arenamcp.desktop.discord_bug_dialog.get_settings", lambda: fake_settings)
+
+    shot = tmp_path / "bug_shot_mtga.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    report_data = {
+        "autopilot": {
+            "enabled": True,
+            "recent_decisions": [{"source": "Optimistic Scavenger", "chosen": ["Pass"]}],
+        },
+        "game_state": {"turn": {"turn_number": 3, "phase": "Phase_Main2"}},
+        "screenshots": {"mtga": str(shot)},
+    }
+    report_file = tmp_path / "bug_ux.json"
+    report_file.write_text(json.dumps(report_data), encoding="utf-8")
+
+    dlg = DiscordBugReportDialog(
+        report_path=report_file,
+        submit_fn=lambda **_kw: {"ok": True, "status": "created"},
+        prefill_fn=lambda **_kw: {"discord_handle": "__armour__", "invite_url": ""},
+    )
+    assert dlg.title_edit.text() == suggest_bug_title(report_data)
+    assert "T3 Main2" in dlg.title_edit.text()
+    assert dlg.category_combo.currentData() == "autopilot"
+    assert dlg.screenshots_check.isEnabled() is True
+    assert dlg.screenshots_check.isChecked() is True
+
+    dlg.note_edit.setPlainText("\nT3. Missed casting Optimistic Scavenger with mana open.")
+    assert dlg.title_edit.text() == "T3. Missed casting Optimistic Scavenger with mana open."
+
+    dlg.note_edit.setPlainText("Missed casting Optimistic Scavenger with mana open.")
+    assert dlg.title_edit.text() == "Missed casting Optimistic Scavenger with mana open"
+
+    dlg._on_title_user_edited("Custom title")
+    dlg.title_edit.setText("Custom title")
+    dlg.note_edit.setPlainText("Updated body text should not clobber custom title.")
+    assert dlg.title_edit.text() == "Custom title"

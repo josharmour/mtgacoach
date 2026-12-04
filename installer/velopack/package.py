@@ -563,7 +563,7 @@ def main():
         "--releaseNotes",
         notes,
     ]
-    if not rid.startswith("linux"):
+    if not rid.startswith("linux") and not skip_mac_installer:
         pack_args.append("--noPortable")
     if skip_mac_installer:
         pack_args.append("--noInst")

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -71,6 +71,52 @@ def _launch_background_worker(
     return thread
 
 
+def suggest_bug_title(report_data: dict[str, Any] | None, note: str = "") -> str:
+    """Auto-generate a concise, editable Discord bug report title from note or game context."""
+    stripped_note = str(note or "").strip()
+    clean_note = " ".join(stripped_note.splitlines()[0].split()).strip() if stripped_note else ""
+    if len(clean_note) >= 4:
+        # Take the first sentence/clause up to 80 chars so a brief description becomes a crisp title.
+        head = clean_note.split(". ", 1)[0].strip().rstrip(".")
+        candidate = head if len(head) >= 4 else clean_note
+        if len(candidate) <= 80:
+            return candidate
+        clipped = candidate[:79].rsplit(" ", 1)[0].strip() or candidate[:79]
+        return f"{clipped}…"
+
+    data = report_data if isinstance(report_data, dict) else {}
+    gs = data.get("game_state") if isinstance(data.get("game_state"), dict) else {}
+    turn_info = gs.get("turn") if isinstance(gs.get("turn"), dict) else {}
+    turn_num = turn_info.get("turn_number")
+    phase = str(turn_info.get("phase") or "").replace("Phase_", "").strip()
+    ap = data.get("autopilot") if isinstance(data.get("autopilot"), dict) else {}
+    ap_on = bool(ap.get("enabled"))
+
+    parts: list[str] = []
+    if turn_num:
+        parts.append(f"T{turn_num} {phase}".strip())
+    elif phase:
+        parts.append(phase)
+
+    decs = ap.get("recent_decisions") if isinstance(ap.get("recent_decisions"), list) else []
+    last_dec = next(
+        (d for d in reversed(decs) if isinstance(d, dict) and (d.get("source") or d.get("chosen"))),
+        None,
+    )
+    if last_dec:
+        chosen = last_dec.get("chosen") or []
+        label = str(last_dec.get("source") or (chosen[0] if chosen else "") or "").strip()
+        if label:
+            parts.append(label[:48])
+
+    prefix = "Autopilot" if ap_on else "MTGA Coach"
+    if parts:
+        title = f"{prefix}: {' — '.join(parts)}"
+    else:
+        title = f"{prefix} bug report"
+    return title[:80].strip()
+
+
 class DiscordBugReportDialog(QDialog):
     """Compose, check for duplicates, and send an Option A bug report to Discord."""
 
@@ -92,12 +138,17 @@ class DiscordBugReportDialog(QDialog):
         self._report_path = str(report_path or "")
         self._report_data, self._screenshot_paths = load_local_report(report_path)
         self._closed = False
+        self._title_user_edited = False
         self._invite_url = ""
         self._result_thread_url = ""
         self._dup_matches: list[dict[str, Any]] = []
 
         self._build_ui()
         self._start_prefill()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self.note_edit.setFocus()
 
     def reject(self) -> None:
         self._closed = True
@@ -112,24 +163,39 @@ class DiscordBugReportDialog(QDialog):
         root.setSpacing(10)
 
         intro = QLabel(
-            "Posts a public summary in #bug-reports under your verified Discord username so we can "
-            "follow up with you. Full diagnostic logs are stored privately on our server (never posted publicly)."
+            "Just describe what went wrong and click Submit. Screenshots (captured when you clicked Report Bug), "
+            "private diagnostic logs, and a match replay link (added automatically if/when available) are included by default."
         )
         intro.setWordWrap(True)
         root.addWidget(intro)
+
+        note_label = QLabel("What happened?")
+        root.addWidget(note_label)
+        self.note_edit = QPlainTextEdit()
+        self.note_edit.setPlaceholderText("Briefly describe what happened...")
+        self.note_edit.setMinimumHeight(110)
+        self.note_edit.textChanged.connect(self._on_note_changed)
+        root.addWidget(self.note_edit)
 
         form = QFormLayout()
         form.setSpacing(8)
 
         self.title_edit = QLineEdit()
-        self.title_edit.setPlaceholderText("Short summary, e.g. Autopilot skipped combat step")
+        self.title_edit.setText(suggest_bug_title(self._report_data))
+        self.title_edit.setPlaceholderText("Auto-generated from your description (editable)")
         self.title_edit.setMaxLength(90)
+        self.title_edit.textEdited.connect(self._on_title_user_edited)
         form.addRow("Title:", self.title_edit)
 
         self.category_combo = QComboBox()
         self.category_combo.addItem("Desktop", "desktop")
         self.category_combo.addItem("Autopilot", "autopilot")
         self.category_combo.addItem("Coach", "coach")
+        ap_data = self._report_data.get("autopilot") if isinstance(self._report_data, dict) else None
+        if isinstance(ap_data, dict) and ap_data.get("enabled"):
+            idx = self.category_combo.findData("autopilot")
+            if idx >= 0:
+                self.category_combo.setCurrentIndex(idx)
         form.addRow("Category:", self.category_combo)
 
         self.discord_edit = QLineEdit()
@@ -140,24 +206,17 @@ class DiscordBugReportDialog(QDialog):
 
         root.addLayout(form)
 
-        note_label = QLabel("What happened? (steps, expected vs actual):")
-        root.addWidget(note_label)
-        self.note_edit = QPlainTextEdit()
-        self.note_edit.setPlaceholderText(
-            "Describe what happened and how to reproduce it (at least 10 characters)..."
-        )
-        self.note_edit.setMinimumHeight(110)
-        root.addWidget(self.note_edit)
-
         self.screenshots_check = QCheckBox(
-            f"Attach {len(self._screenshot_paths)} screenshot(s) to the public #bug-reports post"
+            f"Include {len(self._screenshot_paths)} screenshot(s) captured on click (plus private logs & replay link)"
         )
         if not self._screenshot_paths:
-            self.screenshots_check.setText("No screenshots captured (diagnostics still stored privately)")
+            self.screenshots_check.setText(
+                "No screenshots captured (private logs & match replay link still included)"
+            )
             self.screenshots_check.setEnabled(False)
             self.screenshots_check.setChecked(False)
         else:
-            self.screenshots_check.setChecked(False)
+            self.screenshots_check.setChecked(True)
         root.addWidget(self.screenshots_check)
 
         # Inline server-membership / error callout
@@ -200,7 +259,7 @@ class DiscordBugReportDialog(QDialog):
 
         # Bottom action buttons
         btn_row = QHBoxLayout()
-        self.send_btn = QPushButton("Check & Send to Discord")
+        self.send_btn = QPushButton("Submit Bug Report")
         self.send_btn.clicked.connect(lambda: self._start_submit())
         btn_row.addWidget(self.send_btn)
 
@@ -219,6 +278,15 @@ class DiscordBugReportDialog(QDialog):
         self.close_btn.clicked.connect(self.reject)
         btn_row.addWidget(self.close_btn)
         root.addLayout(btn_row)
+        self.note_edit.setFocus()
+
+    def _on_title_user_edited(self, _text: str) -> None:
+        self._title_user_edited = True
+
+    def _on_note_changed(self) -> None:
+        if self._title_user_edited:
+            return
+        self.title_edit.setText(suggest_bug_title(self._report_data, self.note_edit.toPlainText()))
 
     def _license_key(self) -> str:
         return str(self._settings.get("license_key", "") or "").strip()
@@ -257,24 +325,23 @@ class DiscordBugReportDialog(QDialog):
         self.status_frame.show()
 
     def _start_submit(self, *, existing_thread_id: str = "", force_new: bool = False) -> None:
-        title = " ".join(self.title_edit.text().split())
         note = self.note_edit.toPlainText().strip()
+        title = " ".join(self.title_edit.text().split())
+        if len(title) < 4:
+            title = suggest_bug_title(self._report_data, note)
+            self.title_edit.setText(title)
         handle = self.discord_edit.text().strip()
         category = str(self.category_combo.currentData() or "desktop")
 
-        if len(title) < 4:
-            self._show_status("Please enter a short title (at least 4 characters).")
-            self.title_edit.setFocus()
+        if len(note) < 4:
+            self._show_status("Please enter a brief description of what happened (at least 4 characters).")
+            self.note_edit.setFocus()
             return
         if not handle:
             self._show_status(
                 "Please enter your Discord username (you must be in the MTGA Coach Discord server)."
             )
             self.discord_edit.setFocus()
-            return
-        if len(note) < 10:
-            self._show_status("Please describe what happened (at least 10 characters).")
-            self.note_edit.setFocus()
             return
 
         self.status_frame.hide()
@@ -347,7 +414,7 @@ class DiscordBugReportDialog(QDialog):
         if self._closed:
             return
         self._set_busy(False)
-        self.send_btn.setText("Check & Send to Discord")
+        self.send_btn.setText("Submit Bug Report")
 
         if not result.get("ok"):
             self._show_status(

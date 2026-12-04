@@ -5895,6 +5895,7 @@ class ActionPlanner(_ActionLegalityMixin):
             "attack_only",
             "sneak_gap",
             "line_gap",
+            "main2_pass",
             "face_burn",
         }
     )
@@ -7856,6 +7857,7 @@ class ActionPlanner(_ActionLegalityMixin):
             ("attack_only", self._attack_only_cast_concern),
             ("wasted_flashback", self._wasted_flashback_concern),
             ("line_gap", self._line_gap_concern),
+            ("main2_pass", self._main2_pass_concern),
             ("sneak_gap", self._sneak_gap_concern),
         ):
             if kind == "line_gap" and any(seen == "face_burn" for seen, _text in found):
@@ -8169,6 +8171,186 @@ class ActionPlanner(_ActionLegalityMixin):
             f"The line search rates {name} {gap.group(1)} below its best line ({summary}), and nothing is "
             f"lethal this turn. Play the best line ({instead} first) unless you can name what casting {name} "
             "now gains that the search misses."
+        )
+
+    def _main2_pass_concern(
+        self,
+        decision: Any,
+        game_state: dict[str, Any],
+        option_id: str,
+        _reasoning: str,
+        source: Any,
+        tags: dict,
+    ) -> str:
+        """Passing in our Main 2 with open mana, no instant-speed play, and a stronger proactive cast.
+
+        BUG-DD051956 (2026-12-03, T3 Main 2): after casting Ethereal Armor with 1 of 2 Plains,
+        the low-effort model passed with 1 Plains open and a second Optimistic Scavenger ({W})
+        in hand (all hand cards sorcery-speed, opponent on 1 tapped land), even though the line
+        search rated casting Scavenger best and passing -4 below best (opponent at 3 vs 7).
+        """
+        from arenamcp.board_assessment import has_unmodelled_additional_cost
+        from arenamcp.burn_timing import instant_speed
+        from arenamcp.combat_keywords import is_creature_now
+        from arenamcp.decision_memory import _TURN_STEPS, turn_window
+        from arenamcp.line_guard import line_gap_mode, unmodelled_cast
+        from arenamcp.line_search import action_key
+        from arenamcp.play_safety import unsafe_play_reason
+
+        if line_gap_mode() != "on" or option_id != "pass" or game_state.get("stack"):
+            return ""
+        if turn_window(game_state) != _TURN_STEPS.index("main2"):
+            return ""
+        pass_tag = str(tags.get("pass") or "")
+        gap_match = re.match(r"\[LINE: -(\d+) vs best", pass_tag)
+        pass_dead = "dead T" in pass_tag
+        if not pass_dead and (not gap_match or int(gap_match.group(1)) < 3):
+            return ""
+        best = getattr(source, "best", None)
+        step = best.steps[0] if best is not None and getattr(best, "steps", None) else None
+        if step is None or not step.casts or getattr(source, "posture", "") == "lethal":
+            return ""
+        if _lethal_this_turn(game_state) is not False or lethal_reach(decision, game_state) is not None:
+            return ""
+
+        def _card_has_instant_speed(card: dict[str, Any]) -> bool:
+            if instant_speed(card):
+                return True
+            for face in card.get("related_faces") or ():
+                if isinstance(face, dict) and instant_speed(face):
+                    return True
+            return False
+
+        # Do not force tapping out when we have an instant-speed spell/ability to hold mana for
+        # (hand, related Adventure/Omen faces, graveyard flashback/jump-start, exile, or offered casts).
+        local_seat = _local_seat(game_state)
+        for card in game_state.get("hand") or []:
+            if not isinstance(card, dict):
+                continue
+            oracle_low = str(card.get("oracle_text") or "").lower()
+            if _card_has_instant_speed(card) or re.search(r"\b(?:cycling|channel)\b", oracle_low):
+                return ""
+        for card in game_state.get("graveyard") or []:
+            if not isinstance(card, dict) or card.get("owner_seat_id", local_seat) != local_seat:
+                continue
+            oracle_low = str(card.get("oracle_text") or "").lower()
+            if _card_has_instant_speed(card) and re.search(r"\b(?:flashback|jump-start)\b", oracle_low):
+                return ""
+        for card in game_state.get("exile") or []:
+            if not isinstance(card, dict) or card.get("owner_seat_id", local_seat) != local_seat:
+                continue
+            # Only foretold / face-down exiled cards can be held for opponent's turn without
+            # already appearing in decision.options; permanently exiled instants must not disable this.
+            if card.get("is_face_down") or (
+                _card_has_instant_speed(card)
+                and re.search(r"\bforetell\b", str(card.get("oracle_text") or "").lower())
+            ):
+                return ""
+        for opt in decision.options:
+            ometa = opt.meta or {}
+            act_type = str(ometa.get("actionType") or "")
+            act_kind = act_type.removeprefix("ActionType_")
+            if opt.payable is not False and act_kind in ("Activate", "TurnFaceUp"):
+                return ""
+            if opt.payable is not False and act_kind in SPELL_CAST_TYPES:
+                src = find_source(game_state, ometa)
+                if src and _card_has_instant_speed(src):
+                    return ""
+
+        our_creatures = 0
+        opp_lands = 0
+        for perm in game_state.get("battlefield") or []:
+            if not isinstance(perm, dict):
+                continue
+            ctrl = _controller_seat(perm)
+            types_low = str(perm.get("type_line") or "").lower()
+            if ctrl == local_seat:
+                if perm.get("is_face_down"):
+                    return ""
+                if is_creature_now(perm) and not perm.get("is_phased_out"):
+                    our_creatures += 1
+                if "land" not in types_low and "treasure" not in types_low:
+                    oracle_low = str(perm.get("oracle_text") or "").lower()
+                    # Check each activated-ability line for a non-mana instant-speed mana sink
+                    # (Clue, Food, activated draw/pump), excluding pure "{T}: Add {...}" mana dorks/rocks.
+                    for line in oracle_low.splitlines():
+                        if ":" not in line or "only as a sorcery" in line:
+                            continue
+                        cost_part, effect_part = line.split(":", 1)
+                        if "{" not in cost_part:
+                            continue
+                        if re.match(
+                            r"^\s*add\s+(?:\{|one\s+mana|two\s+mana|three\s+mana)", effect_part.strip()
+                        ):
+                            continue
+                        return ""
+            elif ctrl is not None and "land" in types_low:
+                opp_lands += 1
+        # Respect holding back a spare creature against a realistic board wipe (opponent at 4+ lands
+        # while we already have 2+ creatures on board).
+        if opp_lands >= 4 and our_creatures >= 2:
+            return ""
+
+        offered_casts = {
+            str(find_source(game_state, o.meta or {}).get("name") or "")
+            for o in decision.options
+            if (o.meta or {}).get("actionType") == "ActionType_Cast" and o.payable is not False
+        }
+        if any(name not in offered_casts for name in step.casts):
+            return ""
+
+        # Verify the deterministic fallback aligns with best.first_actions (so setting aside pass
+        # on second-look timeout never falls back to pass or an unrelated option).
+        picked, _why = board_math_option_pick(decision, game_state)
+        line_pick = line_fallback_option_pick(decision, game_state, picked)
+        if line_pick is not None:
+            picked = line_pick[0]
+        fallback_opt = decision.find(picked[0]) if len(picked) == 1 else None
+        if (
+            fallback_opt is None
+            or fallback_opt.option_id == "pass"
+            or fallback_opt.payable is not True
+            or action_key(fallback_opt, game_state) not in best.first_actions
+        ):
+            return ""
+
+        # Find a currently payable, safe, proactive sorcery-speed permanent cast in best.first_actions.
+        proactive_types = ("creature", "enchantment", "artifact", "planeswalker", "battle")
+        best_opt = None
+        best_name = ""
+        for opt in decision.options:
+            ometa = opt.meta or {}
+            if ometa.get("actionType") != "ActionType_Cast" or opt.payable is not True:
+                continue
+            if action_key(opt, game_state) not in best.first_actions:
+                continue
+            card = find_source(game_state, ometa)
+            if not card or _card_has_instant_speed(card):
+                continue
+            types_low = str(card.get("type_line") or "").lower()
+            if not any(t in types_low for t in proactive_types):
+                continue
+            if (
+                "{x}" in str(card.get("mana_cost") or "").lower()
+                or self._LEAVES_AT_END_RE.search(str(card.get("oracle_text") or ""))
+                or has_unmodelled_additional_cost(card)
+                or unmodelled_cast(source, opt, game_state)
+                or unsafe_play_reason(game_state, card, "ActionType_Cast", ometa)
+            ):
+                continue
+            best_opt = opt
+            best_name = str(card.get("name") or _option_text(decision, opt.option_id))
+            break
+        if best_opt is None:
+            return ""
+
+        gap_note = f"{gap_match.group(1)} points below" if gap_match else "strictly worse than"
+        summary = best.summary(90)
+        return (
+            f"You are in your second main phase with mana open and no instant-speed play to hold up; "
+            f"passing is {gap_note} the best line ({summary}), which casts {best_name} now. "
+            f"Deploying an additional threat does not lose to a single-target removal spell — "
+            f"cast {best_name} unless you have a concrete reason (such as a live board wipe) to hold it."
         )
 
     def _sneak_gap_concern(

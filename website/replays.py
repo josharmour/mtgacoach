@@ -233,9 +233,10 @@ def _clean_type_label(
             raw = str(ct or "").strip()
             if not raw:
                 continue
-            label = _CARD_TYPE_LABELS.get(raw) or _TYPE_TOKEN_RE.sub(
-                lambda m: m.group(1).replace("_", " "), raw
-            ).strip()
+            label = (
+                _CARD_TYPE_LABELS.get(raw)
+                or _TYPE_TOKEN_RE.sub(lambda m: m.group(1).replace("_", " "), raw).strip()
+            )
             if label and label not in clean_types:
                 clean_types.append(label)
     clean_subs: list[str] = []
@@ -269,7 +270,11 @@ def _fallback_token_name(
     if not is_token:
         return f"Card #{gid}"
     clean_subs: list[str] = []
-    sub_items = [subtypes] if isinstance(subtypes, str) else (subtypes if isinstance(subtypes, (list, tuple, set)) else ())
+    sub_items = (
+        [subtypes]
+        if isinstance(subtypes, str)
+        else (subtypes if isinstance(subtypes, (list, tuple, set)) else ())
+    )
     for st in sub_items:
         raw = str(st or "").strip()
         if raw:
@@ -277,13 +282,16 @@ def _fallback_token_name(
             if label and label not in clean_subs:
                 clean_subs.append(label)
     clean_types: list[str] = []
-    type_items = [types] if isinstance(types, str) else (types if isinstance(types, (list, tuple, set)) else ())
+    type_items = (
+        [types] if isinstance(types, str) else (types if isinstance(types, (list, tuple, set)) else ())
+    )
     for ct in type_items:
         raw = str(ct or "").strip()
         if raw:
-            label = _CARD_TYPE_LABELS.get(raw) or _TYPE_TOKEN_RE.sub(
-                lambda m: m.group(1).replace("_", " "), raw
-            ).strip()
+            label = (
+                _CARD_TYPE_LABELS.get(raw)
+                or _TYPE_TOKEN_RE.sub(lambda m: m.group(1).replace("_", " "), raw).strip()
+            )
             if label and label not in clean_types:
                 clean_types.append(label)
     noun = " ".join(clean_subs) if clean_subs else (" ".join(clean_types) if clean_types else f"#{gid}")
@@ -402,9 +410,7 @@ def _load_cached_cards(conn, grp_ids: set[int]) -> dict[int, dict[str, Any]]:
     for i in range(0, len(clean_ids), 200):
         chunk = clean_ids[i : i + 200]
         ph = ",".join("?" for _ in chunk)
-        for r in conn.execute(
-            f"SELECT * FROM replay_card_art WHERE grp_id IN ({ph})", chunk
-        ).fetchall():
+        for r in conn.execute(f"SELECT * FROM replay_card_art WHERE grp_id IN ({ph})", chunk).fetchall():
             out[int(r["grp_id"])] = {
                 "name": r["name"] or "",
                 "cost": r["mana_cost"] or "",
@@ -509,7 +515,18 @@ async def enrich_cards_with_scryfall(cards: dict[str, dict[str, Any]]) -> dict[s
             gid = 0
         hit = cached.get(gid) if gid > 0 else None
         if hit:
-            for field in ("name", "cost", "type", "power", "toughness", "colors", "rarity", "text", "img", "art"):
+            for field in (
+                "name",
+                "cost",
+                "type",
+                "power",
+                "toughness",
+                "colors",
+                "rarity",
+                "text",
+                "img",
+                "art",
+            ):
                 cur_val = entry.get(field)
                 if hit.get(field) and (
                     not cur_val
@@ -675,7 +692,9 @@ async def enrich_cards_with_scryfall(cards: dict[str, dict[str, Any]]) -> dict[s
                 q = quote(nm, safe="")
                 entry["img"] = f"https://api.scryfall.com/cards/named?exact={q}&format=image&version=normal"
                 if not entry.get("art"):
-                    entry["art"] = f"https://api.scryfall.com/cards/named?exact={q}&format=image&version=art_crop"
+                    entry["art"] = (
+                        f"https://api.scryfall.com/cards/named?exact={q}&format=image&version=art_crop"
+                    )
     return cards
 
 
@@ -687,7 +706,9 @@ def _parse_scryfall_card(sc: dict[str, Any]) -> dict[str, Any]:
     oracle = str(sc.get("oracle_text") or "")
     mana_cost = str(sc.get("mana_cost") or "")
     if not oracle and faces:
-        oracle = "\n---\n".join(str(f.get("oracle_text") or "") for f in faces if isinstance(f, dict) and f.get("oracle_text"))
+        oracle = "\n---\n".join(
+            str(f.get("oracle_text") or "") for f in faces if isinstance(f, dict) and f.get("oracle_text")
+        )
     if not mana_cost and faces and isinstance(faces[0], dict):
         mana_cost = str(faces[0].get("mana_cost") or "")
     colors = "".join(c for c in (sc.get("colors") or []) if c in "WUBRG")
@@ -833,18 +854,10 @@ def _parse_decision_note(dec: dict[str, Any]) -> tuple[int, Optional[dict[str, A
 
     pd = dec.get("pending_decision") if isinstance(dec.get("pending_decision"), dict) else {}
     dtype = str(
-        dec.get("decision_type")
-        or dec.get("type")
-        or pd.get("request_type")
-        or pd.get("decision_type")
-        or ""
+        dec.get("decision_type") or dec.get("type") or pd.get("request_type") or pd.get("decision_type") or ""
     ).strip()
     reason = str(
-        dec.get("explanation")
-        or dec.get("reason")
-        or dec.get("summary")
-        or dec.get("advice")
-        or ""
+        dec.get("explanation") or dec.get("reason") or dec.get("summary") or dec.get("advice") or ""
     ).strip()
 
     chosen = str(dec.get("chosen") or dec.get("chosen_action") or "").strip()
@@ -858,7 +871,9 @@ def _parse_decision_note(dec: dict[str, Any]) -> tuple[int, Optional[dict[str, A
                 if st.startswith("idx:") and st[4:].isdigit():
                     oi = int(st[4:])
                     if 0 <= oi < len(opts) and isinstance(opts[oi], dict):
-                        lbl = str(opts[oi].get("label") or opts[oi].get("text") or opts[oi].get("description") or "").strip()
+                        lbl = str(
+                            opts[oi].get("label") or opts[oi].get("text") or opts[oi].get("description") or ""
+                        ).strip()
                         if lbl:
                             resolved.append(lbl)
                             continue
@@ -938,7 +953,9 @@ def _harvest_bundle_card_names(bundle: dict[str, Any]) -> dict[int, str]:
             if isinstance(raw_gid, int) and raw_gid > 0 and isinstance(nm, str):
                 clean = " ".join(nm.split())[:120]
                 if clean and not _is_placeholder_name(clean):
-                    if raw_gid not in found or (found[raw_gid].endswith(" ability") and not clean.endswith(" ability")):
+                    if raw_gid not in found or (
+                        found[raw_gid].endswith(" ability") and not clean.endswith(" ability")
+                    ):
                         found[raw_gid] = clean
             for v in node.values():
                 if isinstance(v, (dict, list)):
@@ -1056,7 +1073,9 @@ def extract_replay_from_bundle(
             out.extend(z.get("ids") or [])
         return out
 
-    def _build_board_snapshot() -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    def _build_board_snapshot() -> tuple[
+        dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]
+    ]:
         bf_zone_ids = {zid for zid, z in zones.items() if z.get("type") == "ZoneType_Battlefield"}
         stack_ids = _zone_ids_by_type("ZoneType_Stack")
         my_hand_ids = _zone_ids_by_type("ZoneType_Hand", local_seat)
@@ -1094,7 +1113,9 @@ def extract_replay_from_bundle(
                 power=o.get("p"),
                 toughness=o.get("t"),
             )
-            is_land = "CardType_Land" in (o.get("types") or []) and "CardType_Creature" not in (o.get("types") or [])
+            is_land = "CardType_Land" in (o.get("types") or []) and "CardType_Creature" not in (
+                o.get("types") or []
+            )
             perm: dict[str, Any] = {
                 "iid": o["iid"],
                 "gid": gid,
@@ -1216,11 +1237,29 @@ def extract_replay_from_bundle(
             "yh": tuple(c["iid"] for c in my_hand),
             "oh": opp_snap["hand_n"],
             "yb": tuple(
-                (p["iid"], p.get("tapped", False), p.get("p"), p.get("t"), p.get("dmg", 0), p.get("atk", False), tuple(p.get("blk") or ()), tuple(sorted((p.get("ctr") or {}).items())))
+                (
+                    p["iid"],
+                    p.get("tapped", False),
+                    p.get("p"),
+                    p.get("t"),
+                    p.get("dmg", 0),
+                    p.get("atk", False),
+                    tuple(p.get("blk") or ()),
+                    tuple(sorted((p.get("ctr") or {}).items())),
+                )
                 for p in my_bf
             ),
             "ob": tuple(
-                (p["iid"], p.get("tapped", False), p.get("p"), p.get("t"), p.get("dmg", 0), p.get("atk", False), tuple(p.get("blk") or ()), tuple(sorted((p.get("ctr") or {}).items())))
+                (
+                    p["iid"],
+                    p.get("tapped", False),
+                    p.get("p"),
+                    p.get("t"),
+                    p.get("dmg", 0),
+                    p.get("atk", False),
+                    tuple(p.get("blk") or ()),
+                    tuple(sorted((p.get("ctr") or {}).items())),
+                )
                 for p in opp_bf
             ),
             "st": tuple(s["iid"] for s in stack),
@@ -1261,9 +1300,23 @@ def extract_replay_from_bundle(
                 if p["iid"] not in prev_bf:
                     cname = (cards_dict.get(str(p["gid"])) or {}).get("name") or f"Card #{p['gid']}"
                     if p.get("land"):
-                        ev_list.append({"kind": "land", "actor": side_key, "gid": p["gid"], "text": f"{label} played {cname}"})
+                        ev_list.append(
+                            {
+                                "kind": "land",
+                                "actor": side_key,
+                                "gid": p["gid"],
+                                "text": f"{label} played {cname}",
+                            }
+                        )
                     else:
-                        ev_list.append({"kind": "enter", "actor": side_key, "gid": p["gid"], "text": f"{label} put {cname} onto the battlefield"})
+                        ev_list.append(
+                            {
+                                "kind": "enter",
+                                "actor": side_key,
+                                "gid": p["gid"],
+                                "text": f"{label} put {cname} onto the battlefield",
+                            }
+                        )
             # Attackers declared
             prev_atk = {p["iid"] for p in prev_s.get("bf") or [] if p.get("atk")}
             new_atk = [p for p in cur_s.get("bf") or [] if p.get("atk") and p["iid"] not in prev_atk]
@@ -1273,7 +1326,14 @@ def extract_replay_from_bundle(
                     for p in new_atk[:4]
                 )
                 extra = f" (+{len(new_atk) - 4})" if len(new_atk) > 4 else ""
-                ev_list.append({"kind": "combat", "actor": side_key, "gid": new_atk[0]["gid"], "text": f"{label} attacked with {names}{extra}"})
+                ev_list.append(
+                    {
+                        "kind": "combat",
+                        "actor": side_key,
+                        "gid": new_atk[0]["gid"],
+                        "text": f"{label} attacked with {names}{extra}",
+                    }
+                )
             # Life changes
             if cur_s["life"] != prev_s["life"]:
                 diff = cur_s["life"] - prev_s["life"]
@@ -1290,7 +1350,14 @@ def extract_replay_from_bundle(
             for c in cur_s.get("gy") or []:
                 if c["iid"] not in prev_gy:
                     cname = (cards_dict.get(str(c["gid"])) or {}).get("name") or f"Card #{c['gid']}"
-                    ev_list.append({"kind": "gy", "actor": side_key, "gid": c["gid"], "text": f"{cname} went to {label.lower()}'s graveyard"})
+                    ev_list.append(
+                        {
+                            "kind": "gy",
+                            "actor": side_key,
+                            "gid": c["gid"],
+                            "text": f"{cname} went to {label.lower()}'s graveyard",
+                        }
+                    )
 
         # New spells / abilities on the stack
         for s in cur_stack:
@@ -1298,7 +1365,9 @@ def extract_replay_from_bundle(
                 cname = (cards_dict.get(str(s["gid"])) or {}).get("name") or f"Card #{s['gid']}"
                 who = "You" if s["ctrl"] == "you" else "Opponent"
                 verb = "activated" if s.get("ability") else "cast"
-                ev_list.append({"kind": "cast", "actor": s["ctrl"], "gid": s["gid"], "text": f"{who} {verb} {cname}"})
+                ev_list.append(
+                    {"kind": "cast", "actor": s["ctrl"], "gid": s["gid"], "text": f"{who} {verb} {cname}"}
+                )
 
         if not ev_list and cur_phase != prev.get("phase"):
             ev_list.append({"kind": "phase", "actor": cur_active, "text": f"Phase: {cur_phase}"})
@@ -1327,7 +1396,9 @@ def extract_replay_from_bundle(
             zones[zid] = {
                 "type": z.get("type") or existing.get("type") or "",
                 "owner": int(z.get("ownerSeatId") or existing.get("owner") or 0),
-                "ids": [int(x) for x in z.get("objectInstanceIds")] if "objectInstanceIds" in z else list(existing.get("ids") or []),
+                "ids": [int(x) for x in z.get("objectInstanceIds")]
+                if "objectInstanceIds" in z
+                else list(existing.get("ids") or []),
             }
         for o in gsm.get("gameObjects") or []:
             if not isinstance(o, dict) or "instanceId" not in o:
@@ -1349,8 +1420,16 @@ def extract_replay_from_bundle(
                 blk = list(prev_o.get("blk") or [])
             atk_state = str(o.get("attackState") or prev_o.get("attackState") or "")
             is_atk = atk_state in ("AttackState_Attacking", "AttackState_Declared")
-            p_val = o["power"]["value"] if isinstance(o.get("power"), dict) and "value" in o["power"] else prev_o.get("p")
-            t_val = o["toughness"]["value"] if isinstance(o.get("toughness"), dict) and "value" in o["toughness"] else prev_o.get("t")
+            p_val = (
+                o["power"]["value"]
+                if isinstance(o.get("power"), dict) and "value" in o["power"]
+                else prev_o.get("p")
+            )
+            t_val = (
+                o["toughness"]["value"]
+                if isinstance(o.get("toughness"), dict) and "value" in o["toughness"]
+                else prev_o.get("t")
+            )
             objects[iid] = {
                 "iid": iid,
                 "gid": gid,
@@ -1358,10 +1437,14 @@ def extract_replay_from_bundle(
                 "owner": int(o.get("ownerSeatId") or prev_o.get("owner") or 0),
                 "ctrl": int(o.get("controllerSeatId") or prev_o.get("ctrl") or 0),
                 "types": list(o.get("cardTypes")) if "cardTypes" in o else list(prev_o.get("types") or []),
-                "subtypes": list(o.get("subtypes")) if "subtypes" in o else list(prev_o.get("subtypes") or []),
+                "subtypes": list(o.get("subtypes"))
+                if "subtypes" in o
+                else list(prev_o.get("subtypes") or []),
                 "kind": str(o.get("type") or prev_o.get("kind") or ""),
                 "tapped": bool(o.get("isTapped")) if "isTapped" in o else bool(prev_o.get("tapped")),
-                "sick": bool(o.get("hasSummoningSickness")) if "hasSummoningSickness" in o else bool(prev_o.get("sick")),
+                "sick": bool(o.get("hasSummoningSickness"))
+                if "hasSummoningSickness" in o
+                else bool(prev_o.get("sick")),
                 "p": p_val,
                 "t": t_val,
                 "dmg": int(o.get("damage") or 0) if "damage" in o else int(prev_o.get("dmg") or 0),
@@ -1403,7 +1486,9 @@ def extract_replay_from_bundle(
         phase_label = _format_phase_label(phase, step_raw)
         active_label = "you" if active_seat == local_seat else "opp"
         prev_step = steps[-1] if steps else None
-        ev_items = _describe_diff(prev_step, you_snap, opp_snap, stack_snap, turn_num, active_label, phase_label)
+        ev_items = _describe_diff(
+            prev_step, you_snap, opp_snap, stack_snap, turn_num, active_label, phase_label
+        )
 
         coach_note = None
         if turn_num not in used_coach_turns and coach_by_turn.get(turn_num):
@@ -1438,7 +1523,9 @@ def extract_replay_from_bundle(
     fs = bundle.get("final_state") if isinstance(bundle.get("final_state"), dict) else {}
     dims = match_bundles._outcome_dimensions(bundle)
     result = str((match_row or {}).get("result") or bundle.get("result") or "unknown").strip().lower()
-    format_name = str((match_row or {}).get("format_name") or dims.get("format_name") or fs.get("format_name") or "").strip()
+    format_name = str(
+        (match_row or {}).get("format_name") or dims.get("format_name") or fs.get("format_name") or ""
+    ).strip()
     deck_name = str((match_row or {}).get("deck_name") or dims.get("deck_name") or "").strip()
     autopilot = (match_row or {}).get("autopilot")
     if autopilot is None:
@@ -1539,7 +1626,9 @@ def _fallback_steps_from_packet_and_final(
             cards[key] = entry
         return {"iid": int(obj.get("instance_id") or len(cards)), "gid": gid if gid > 0 else key}
 
-    def _from_state_dict(st: dict[str, Any], idx: int, coach: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    def _from_state_dict(
+        st: dict[str, Any], idx: int, coach: Optional[dict[str, Any]] = None
+    ) -> dict[str, Any]:
         raw_turn = st.get("turn")
         raw_ti = st.get("turn_info") or (raw_turn if isinstance(raw_turn, dict) else {})
         ti = raw_ti if isinstance(raw_ti, dict) else {}
@@ -1566,7 +1655,8 @@ def _fallback_steps_from_packet_and_final(
                 continue
             perm = {
                 **c,
-                "land": "Land" in str(obj.get("type_line") or "") and "Creature" not in str(obj.get("type_line") or ""),
+                "land": "Land" in str(obj.get("type_line") or "")
+                and "Creature" not in str(obj.get("type_line") or ""),
                 "tapped": bool(obj.get("is_tapped")),
                 "p": obj.get("power"),
                 "t": obj.get("toughness"),
@@ -1586,10 +1676,37 @@ def _fallback_steps_from_packet_and_final(
             "phase": phase,
             "phase_raw": str(ti.get("phase") or ""),
             "step_raw": str(ti.get("step") or ""),
-            "you": {"life": you_life, "lib": int(zones.get("library_count") or 0) if str(zones.get("library_count") or "").isdigit() else 0, "hand": my_hand, "bf": my_bf, "gy": [], "ex": [], "cmd": []},
-            "opp": {"life": opp_life, "lib": int(zones.get("opponent_library_count") or 0) if str(zones.get("opponent_library_count") or "").isdigit() else 0, "hand_n": int(zones.get("opponent_hand_count") or 0), "hand_rev": [], "bf": opp_bf, "gy": [], "ex": [], "cmd": []},
+            "you": {
+                "life": you_life,
+                "lib": int(zones.get("library_count") or 0)
+                if str(zones.get("library_count") or "").isdigit()
+                else 0,
+                "hand": my_hand,
+                "bf": my_bf,
+                "gy": [],
+                "ex": [],
+                "cmd": [],
+            },
+            "opp": {
+                "life": opp_life,
+                "lib": int(zones.get("opponent_library_count") or 0)
+                if str(zones.get("opponent_library_count") or "").isdigit()
+                else 0,
+                "hand_n": int(zones.get("opponent_hand_count") or 0),
+                "hand_rev": [],
+                "bf": opp_bf,
+                "gy": [],
+                "ex": [],
+                "cmd": [],
+            },
             "stack": [],
-            "events": [{"kind": "coach" if coach else "phase", "actor": active, "text": (coach or {}).get("chosen") or f"Turn {turn} · {phase}"}],
+            "events": [
+                {
+                    "kind": "coach" if coach else "phase",
+                    "actor": active,
+                    "text": (coach or {}).get("chosen") or f"Turn {turn} · {phase}",
+                }
+            ],
             "coach": coach,
         }
 
@@ -1694,7 +1811,9 @@ def _write_gz_json(root: Path, rel: str, payload: dict[str, Any]) -> int:
     match_bundles._enforce_free_space(root)
     target = match_bundles._safe_target(root, rel)
     target.parent.mkdir(parents=True, exist_ok=True)
-    raw = gzip.compress(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8"))
+    raw = gzip.compress(
+        json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+    )
     tmp = target.with_name(f"{target.name}.{secrets.token_hex(6)}.part")
     try:
         tmp.write_bytes(raw)
@@ -1826,8 +1945,12 @@ def _sanitize_replay_payload(payload: dict[str, Any], match_id: str) -> dict[str
             "format_name": fmt_name,
             "format_bucket": profiles.canonical_format_bucket(fmt_name),
             "deck_name": deck_name,
-            "deck_colors": "".join(c for c in str(meta_in.get("deck_colors") or "").upper() if c in "WUBRG")[:5],
-            "opponent_colors": "".join(c for c in str(meta_in.get("opponent_colors") or "").upper() if c in "WUBRG")[:5],
+            "deck_colors": "".join(c for c in str(meta_in.get("deck_colors") or "").upper() if c in "WUBRG")[
+                :5
+            ],
+            "opponent_colors": "".join(
+                c for c in str(meta_in.get("opponent_colors") or "").upper() if c in "WUBRG"
+            )[:5],
             "autopilot": ap_bool,
             "turns": turns,
             "played_at": float(meta_in.get("played_at") or time.time()),
@@ -1988,6 +2111,18 @@ async def store_replay(
             "SELECT step_count, size_bytes, tier FROM match_replays WHERE owner = ? AND match_id = ?",
             (owner, match_id),
         ).fetchone()
+    if source != "bug_report" and share_id:
+        try:
+            import bug_reports
+
+            await bug_reports.link_replay_to_open_bug_reports(
+                owner=owner,
+                match_id=match_id,
+                share_id=share_id,
+                autopilot=ap_val,
+            )
+        except Exception as exc:
+            logger.debug("Post-match bug-report replay link skipped for %s: %s", match_id, exc)
     return {
         "share_id": share_id,
         "url": f"/matches/{share_id}",
@@ -2078,8 +2213,12 @@ async def attach_bug_report_to_match(
         synth_bundle = {
             "match_id": mid,
             "result": str((match_row or {}).get("result") or "unknown"),
-            "final_state": report_data.get("game_state") if isinstance(report_data.get("game_state"), dict) else None,
-            "advice_history": report_data.get("advice_history") if isinstance(report_data.get("advice_history"), list) else [],
+            "final_state": report_data.get("game_state")
+            if isinstance(report_data.get("game_state"), dict)
+            else None,
+            "advice_history": report_data.get("advice_history")
+            if isinstance(report_data.get("advice_history"), list)
+            else [],
             "packet": report_data.get("packet") if isinstance(report_data.get("packet"), dict) else None,
         }
         replay_payload = extract_replay_from_bundle(synth_bundle, match_row=match_row)
@@ -2149,7 +2288,7 @@ def lookup_match_replay_links(
     except sqlite3.OperationalError:
         return {}
 
-    rows_sorted = sorted(rows, key=lambda r: (0 if str(r["owner"]) == owner else 1))
+    rows_sorted = sorted(rows, key=lambda r: 0 if str(r["owner"]) == owner else 1)
     for r in rows_sorted:
         mid = str(r["match_id"])
         if mid in out:
@@ -2180,9 +2319,7 @@ def lookup_match_replay_links(
                     """,
                     [*search_owners, *missing],
                 ).fetchall()
-                bundle_rows_sorted = sorted(
-                    bundle_rows, key=lambda br: (0 if str(br["owner"]) == owner else 1)
-                )
+                bundle_rows_sorted = sorted(bundle_rows, key=lambda br: 0 if str(br["owner"]) == owner else 1)
                 for br in bundle_rows_sorted:
                     mid = str(br["match_id"])
                     if mid in out:
@@ -2294,7 +2431,7 @@ async def resolve_bundle_replay(owner: str, match_id: str, request: Request):
             [*search_owners, clean_mid],
         ).fetchall()
         if existing:
-            existing_sorted = sorted(existing, key=lambda r: (0 if str(r["owner"]) == clean_owner else 1))
+            existing_sorted = sorted(existing, key=lambda r: 0 if str(r["owner"]) == clean_owner else 1)
             return RedirectResponse(url=f"/matches/{existing_sorted[0]['share_id']}", status_code=302)
 
         prof = conn.execute(
@@ -2311,11 +2448,7 @@ async def resolve_bundle_replay(owner: str, match_id: str, request: Request):
             f"SELECT * FROM match_bundles WHERE owner IN ({oph}) AND match_id = ? ORDER BY received_at DESC",
             [*search_owners, clean_mid],
         ).fetchall()
-        br = (
-            sorted(br_rows, key=lambda r: (0 if str(r["owner"]) == clean_owner else 1))[0]
-            if br_rows
-            else None
-        )
+        br = sorted(br_rows, key=lambda r: 0 if str(r["owner"]) == clean_owner else 1)[0] if br_rows else None
         if not br or not br["path"]:
             raise HTTPException(404, "Match bundle not found")
 
@@ -2520,7 +2653,9 @@ async def match_replay_page(share_id: str, request: Request):
     mode_label = "Autopilot" if ctx.get("autopilot") == 1 else ("Manual" if ctx.get("autopilot") == 0 else "")
     fmt_label = ctx.get("format_name") or ctx.get("format_bucket") or "MTG Arena"
     desc_parts = [p for p in (fmt_label, mode_label, f"Played by {ctx['player_handle']}") if p]
-    og_description = " · ".join(desc_parts) + " — Watch the turn-by-turn board replay with card art on mtgacoach.com."
+    og_description = (
+        " · ".join(desc_parts) + " — Watch the turn-by-turn board replay with card art on mtgacoach.com."
+    )
     base_url = str(request.base_url).rstrip("/")
     og_url = f"{base_url}/matches/{share_id}"
     og_image = ctx.get("featured_card_art") or ""

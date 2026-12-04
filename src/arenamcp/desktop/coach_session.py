@@ -818,7 +818,26 @@ class CoachSession(QObject):
 
         out: dict[str, str] = {}
 
-        # 1. Coach PySide window screenshot
+        # 1. MTGA window screenshot FIRST — freeze the board the exact moment the user clicks Report Bug,
+        # before any dialog or focus shift can alter what is on screen.
+        from .screen_capture_permissions import ensure_screen_capture_permission
+
+        if ensure_screen_capture_permission(self.parent()):
+            try:
+                from arenamcp.autopilot_bug_capture import capture_mtga_screenshot
+
+                out.update(capture_mtga_screenshot(bug_dir, f"bug_{ts}"))
+            except PermissionError as e:
+                self.logEmitted.emit(str(e), "error")
+            except Exception as e:
+                logger.debug("MTGA screenshot failed: %s", e)
+        else:
+            self.logEmitted.emit(
+                "Arena screenshot omitted; the report can still be saved without screen recording access.",
+                "info",
+            )
+
+        # 2. Coach PySide window screenshot
         try:
             from PySide6.QtWidgets import QApplication, QWidget
 
@@ -840,24 +859,6 @@ class CoachSession(QObject):
                         out["coach"] = str(coach_path)
         except Exception as e:
             logger.debug("Coach screenshot failed: %s", e)
-
-        # 2. MTGA window screenshot (only this user action may request access).
-        from .screen_capture_permissions import ensure_screen_capture_permission
-
-        if not ensure_screen_capture_permission(self.parent()):
-            self.logEmitted.emit(
-                "Arena screenshot omitted; the report can still be saved without screen recording access.",
-                "info",
-            )
-            return out
-        try:
-            from arenamcp.autopilot_bug_capture import capture_mtga_screenshot
-
-            out.update(capture_mtga_screenshot(bug_dir, f"bug_{ts}"))
-        except PermissionError as e:
-            self.logEmitted.emit(str(e), "error")
-        except Exception as e:
-            logger.debug("MTGA screenshot failed: %s", e)
 
         return out
 
