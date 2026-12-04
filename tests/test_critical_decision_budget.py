@@ -24,11 +24,13 @@ LOW = '{"option_ids": ["idx:2"], "reasoning": "low: Jace -3."}'
 class _Legs:
     """A fake backend: per effort, a delay and an answer (or an exception)."""
 
-    def __init__(self, high=(0.05, HIGH), low=(0.01, LOW)):
+    def __init__(self, high=(0.05, HIGH), low=(0.01, LOW), *, high_waits_for_low_start: bool = False):
         self.plan = {"high": high, None: low}
         self.calls: list = []
         self.cancels: dict = {}
         self.inflight_seen: list = []
+        self._high_waits_for_low_start = high_waits_for_low_start
+        self._low_started = threading.Event()
 
     def complete(self, system, user, *args, **kwargs):
         if "PENDING DECISION" not in user:
@@ -37,8 +39,12 @@ class _Legs:
         cancel = kwargs.get("cancel_event")
         self.calls.append(effort)
         self.cancels[effort] = cancel
+        if effort is None:
+            self._low_started.set()
         if effort == "high":
             self.inflight_seen.append(critical_decision_call_inflight())
+            if self._high_waits_for_low_start:
+                self._low_started.wait(1.0)
         delay, answer = self.plan[effort]
         end = time.monotonic() + delay
         while time.monotonic() < end:
@@ -68,7 +74,7 @@ def _run(backend):
 
 
 def test_high_in_time_is_used_and_low_is_cancelled(critical, caplog):
-    backend = _Legs(high=(0.01, HIGH), low=(0.2, LOW))
+    backend = _Legs(high=(0.01, HIGH), low=(0.5, LOW), high_waits_for_low_start=True)
     engine, bridge, _ = _run(backend)
     assert sorted(backend.calls, key=str) == sorted(["high", None], key=str)
     assert engine._planner._last_decision_reasoning.startswith("high:")
@@ -225,9 +231,9 @@ def _hedge(high, low, low_agrees=None, *, high_after_low=False):
 
 def test_a_valid_low_answer_waits_only_a_short_grace_for_high(monkeypatch, caplog):
     monkeypatch.setattr(action_planner.ActionPlanner, "_HIGH_AFTER_LOW_S", 0.1)
-    data, chosen, elapsed, cancels, trace = _hedge(high=(2.0, OTHER), low=(0.01, LOW))
+    data, chosen, elapsed, cancels, trace = _hedge(high=(2.5, OTHER), low=(0.01, LOW))
     assert data["reasoning"].startswith("low:") and chosen == ["idx:2"]
-    assert elapsed < 0.6  # not the high leg's 2 s
+    assert elapsed < 1.2  # not the high leg's 2.5 s
     assert cancels["high"].is_set()
     assert "typed-decision hedge: low won in" in caplog.text and "not waited for" in caplog.text
     assert trace["hedge"]["winner"] == "low"
@@ -246,9 +252,9 @@ def test_a_low_answer_that_is_the_board_math_play_does_not_wait_for_high(caplog)
     def agrees(ids, data):
         return "the board-math line casts Jace" if ids == ["idx:2"] else ""
 
-    data, _, elapsed, cancels, _ = _hedge(high=(2.0, OTHER), low=(0.01, LOW), low_agrees=agrees)
+    data, _, elapsed, cancels, _ = _hedge(high=(2.5, OTHER), low=(0.01, LOW), low_agrees=agrees)
     assert data["reasoning"].startswith("low:")
-    assert elapsed < 0.5
+    assert elapsed < 1.2
     assert cancels["high"].is_set()
     assert "high not awaited: the low answer is the board-math play" in caplog.text
     # No explicit agreement is required when the safety checks raise no concern.

@@ -259,7 +259,8 @@ decoy_text = os.environ.get("MTGACOACH_SMOKE_DECOY", "").strip()
 decoy = Path(decoy_text).resolve() if decoy_text else None
 for entry in sys.path:
     resolved = Path(entry or os.getcwd()).resolve()
-    if checkout is not None and (resolved == checkout or checkout in resolved.parents):
+    inside_runtime = resolved == runtime or runtime in resolved.parents
+    if checkout is not None and not inside_runtime and (resolved == checkout or checkout in resolved.parents):
         errors.append(f"sys.path contains checkout path: {resolved}")
         checks += 1
     if decoy is not None and (resolved == decoy or decoy in resolved.parents):

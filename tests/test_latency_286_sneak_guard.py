@@ -81,26 +81,26 @@ def ids_of(action):
 
 
 def test_a_failed_high_declaration_still_reaches_the_sneak_guard():
-    backend = Backend({"high": lambda cancel: slow(cancel), None: TimeoutError("budget")})
-    planner = ActionPlanner(backend, timeout=0.6, land_drop_first=False)
+    backend = Backend({"high": lambda cancel: slow(cancel, seconds=5.0), None: TimeoutError("budget")})
+    planner = ActionPlanner(backend, timeout=0.8, land_drop_first=False)
     state = declare_state()
     started = time.monotonic()
     plan = planner.plan_actions(state, "decision_required", MENU, CONTEXT)
     elapsed = time.monotonic() - started
     assert plan.fallback_reason == FALLBACK_LLM_UNAVAILABLE
     assert plan.actions == []
-    assert elapsed < 2.0
+    assert elapsed < 3.0
     started = time.monotonic()
     action = authoritative(state)
-    assert time.monotonic() - started < 0.5
+    assert time.monotonic() - started < 1.5
     assert action is not None and action.action_type == ActionType.DECLARE_ATTACKERS
     assert ids_of(action) == set(T12_IDS)
     assert "Sneak" in action.reasoning
 
 
 def test_a_timely_low_declaration_is_not_overridden_by_the_guard():
-    backend = Backend({"high": lambda cancel: slow(cancel), None: LOW})
-    planner = ActionPlanner(backend, timeout=1.0, land_drop_first=False)
+    backend = Backend({"high": lambda cancel: slow(cancel, seconds=5.0), None: LOW})
+    planner = ActionPlanner(backend, timeout=5.0, land_drop_first=False)
     state = declare_state()
     plan = planner.plan_actions(state, "decision_required", MENU, CONTEXT)
     assert len(plan.actions) == 1

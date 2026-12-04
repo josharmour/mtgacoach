@@ -154,3 +154,65 @@ def test_package_extract_compat_from_notes_and_verify_nupkg(tmp_path, monkeypatc
         archive.writestr("lib/net45/mtga_coach.ico", b"wrong-icon")
     with pytest.raises(RuntimeError, match="icon in full.nupkg differs"):
         package.verify_launcher("win-x64", version="4.0.258", previous=prev_name, expect_installer=True)
+
+
+def test_managed_desktop_triggers_after_tests_without_duplicate_push_run():
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/managed-desktop.yml").read_text(encoding="utf-8")
+    )
+    triggers = workflow.get("on") or workflow.get(True)
+    assert "push" not in triggers, (
+        "push trigger races workflow_run, causing duplicate failures and split versions"
+    )
+    assert triggers["workflow_run"]["workflows"] == ["tests"]
+    assert "release" in triggers
+    assert "workflow_dispatch" in triggers
+    select_if = workflow["jobs"]["select"]["if"]
+    assert "github.event_name == 'push'" not in select_if
+
+
+def test_verify_runtime_relocation_allows_in_place_runtime_and_rejects_checkout_leaks(tmp_path):
+    """Cached Windows builds verify dist/managed/runtime inside CheckoutRoot without -Relocate."""
+    ps1 = (REPO_ROOT / "installer/verify-runtime-relocation.ps1").read_text(encoding="utf-8")
+    # Extract the embedded sys.path check from smoke.py and execute it against both cases.
+    start = ps1.index("for entry in sys.path:")
+    end = ps1.index("\nimport arenamcp", start)
+    snippet = ps1[start:end]
+
+    checkout = (tmp_path / "checkout").resolve()
+    runtime = (checkout / "dist" / "managed" / "runtime").resolve()
+    (runtime / "Lib" / "site-packages").mkdir(parents=True)
+    (checkout / "src").mkdir(parents=True)
+    decoy = (tmp_path / "decoy").resolve()
+    decoy.mkdir()
+
+    def run_check(entries: list[str]) -> list[str]:
+        ns = {
+            "sys": type("FakeSys", (), {"path": entries})(),
+            "os": __import__("os"),
+            "Path": Path,
+            "runtime": runtime,
+            "checkout": checkout,
+            "decoy": decoy,
+            "errors": [],
+            "checks": 0,
+        }
+        exec(snippet, ns)
+        return ns["errors"]
+
+    # Reported case: in-place cached runtime under checkout must pass cleanly.
+    runtime_entries = [
+        str(runtime),
+        str(runtime / "Lib"),
+        str(runtime / "Lib" / "site-packages"),
+        str(runtime / "DLLs"),
+    ]
+    assert run_check(runtime_entries) == []
+
+    # Opposite control: actual checkout paths outside runtime must still fail.
+    leaked = run_check([*runtime_entries, str(checkout), str(checkout / "src"), str(decoy)])
+    assert len(leaked) == 3
+    assert any(err.endswith(f": {checkout}") for err in leaked)
+    assert any(err.endswith(f": {checkout / 'src'}") for err in leaked)
+    assert any("hostile PYTHONPATH decoy" in err for err in leaked)

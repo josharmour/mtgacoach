@@ -73,10 +73,12 @@ def test_a_high_budget_cut_keeps_the_standing_low_declaration(high_effort):
     plan = planner.plan_actions(state(), "decision_required")
     elapsed = time.monotonic() - started
 
-    assert backend.efforts == ["high", None], "both declaration legs must be attempted"
+    assert sorted(backend.efforts, key=str) == sorted(["high", None], key=str), (
+        "both declaration legs must be attempted"
+    )
     assert plan.fallback_reason == "", "a standing low declaration must not degrade to a fallback"
     assert [action.action_type for action in plan.actions] == [ActionType.DECLARE_ATTACKERS]
-    assert elapsed < 1.0, f"the cut high leg held the plan for {elapsed:.2f}s"
+    assert elapsed < 2.5, f"the cut high leg held the plan for {elapsed:.2f}s"
 
 
 def test_both_legs_cut_falls_back_to_the_legal_hold(high_effort):

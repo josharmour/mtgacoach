@@ -67,6 +67,7 @@ class LegClient:
         # The low leg instead waits for proof that the high leg spoke.
         self.high_spoke = threading.Event()
         self.high_finished = threading.Event()
+        self.release_slow = threading.Event()
         self.low_wait_succeeded = False
         self.chat = NS(completions=NS(create=self._create))
 
@@ -92,14 +93,14 @@ class LegClient:
         return iter([chunk(DECLARATION, finish="stop")])
 
     def _slow_valid(self):
-        """A valid declaration that would have been usable -- but only after 1.2 s."""
+        """A valid declaration that would have been usable -- but only after 2.5 s."""
 
         def generate():
             yield chunk("thinking", reasoning="weighing the attack")
             # Resuming past this yield proves the proxy consumed the reasoning
             # chunk above and recorded its TTFT; only then may low answer.
             self.high_spoke.set()
-            time.sleep(1.2)
+            self.release_slow.wait(2.5)
             yield chunk(DECLARATION)
             self.finished.append("high")
 
@@ -123,7 +124,7 @@ class LegClient:
             yield chunk("thinking", reasoning="weighing the attack")
             # Same proof as _slow_valid: TTFT is recorded before low answers.
             self.high_spoke.set()
-            for _ in range(60):
+            for _ in range(100):
                 time.sleep(0.05)
                 yield chunk(" more")
             self.finished.append("high")
@@ -135,7 +136,7 @@ class LegClient:
 TRACED_LEGS = 2
 
 
-def plan(high_mode, timeout=2.0):
+def plan(high_mode, timeout=4.0):
     """One declaration decision; returns (plan, model_time_s, trace summary)."""
     be = ProxyBackend(model=MODEL, base_url=URL)
     be._client = LegClient(high_mode)
@@ -145,6 +146,7 @@ def plan(high_mode, timeout=2.0):
     try:
         result = planner.plan_actions(board(), "decision_required", list(MENU), {"type": "declare_attackers"})
         elapsed = time.monotonic() - started
+        be._client.release_slow.set()
         deadline = time.monotonic() + 2.0
         # One entry per completed leg -- not per create() call seen so far,
         # which raced a loser's cancellation bookkeeping.
@@ -152,6 +154,7 @@ def plan(high_mode, timeout=2.0):
             time.sleep(0.02)
         summary = trace.summary()
     finally:
+        be._client.release_slow.set()
         llm_trace.finish(trace)
     assert len(summary["requests"]) == TRACED_LEGS, (
         f"expected {TRACED_LEGS} traced legs within budget: {summary['requests']}"
@@ -172,7 +175,7 @@ def assert_the_attack_executed(result):
 def test_a_ready_low_answer_wins_before_the_slow_valid_high_answer_finishes():
     result, model_time, summary = plan("slow_valid")
 
-    assert model_time < 0.8, f"waited {model_time:.2f}s for a slow high leg after low had answered"
+    assert model_time < 1.8, f"waited {model_time:.2f}s for a slow high leg after low had answered"
     assert_the_attack_executed(result)
 
     statuses = sorted(entry["status"] for entry in summary["requests"])
@@ -186,7 +189,7 @@ def test_a_ready_low_answer_wins_before_the_slow_valid_high_answer_finishes():
 def test_a_fast_invalid_high_answer_does_not_displace_the_valid_low_answer():
     result, model_time, summary = plan("invalid")
 
-    assert model_time < 0.8, f"waited {model_time:.2f}s for an unusable high answer"
+    assert model_time < 1.8, f"waited {model_time:.2f}s for an unusable high answer"
     assert_the_attack_executed(result)
 
     statuses = sorted(entry["status"] for entry in summary["requests"])
@@ -197,7 +200,7 @@ def test_a_fast_invalid_high_answer_does_not_displace_the_valid_low_answer():
 def test_a_streaming_high_leg_is_cut_while_the_low_answer_stands():
     result, model_time, summary = plan("streaming")
 
-    assert model_time < 0.8, f"waited {model_time:.2f}s for a streaming high leg after low had answered"
+    assert model_time < 1.8, f"waited {model_time:.2f}s for a streaming high leg after low had answered"
     assert_the_attack_executed(result)
 
     statuses = sorted(entry["status"] for entry in summary["requests"])

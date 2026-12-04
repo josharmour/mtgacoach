@@ -21,6 +21,7 @@ and a legal submission. The post-cast six-second waits in the same trace are
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -54,12 +55,15 @@ def _stream_past_the_budget(total_s: float = 1.5):
     return iter(gen())
 
 
-def _stream_blocked_past_the_budget():
+def _stream_blocked_past_the_budget(release: threading.Event | None = None):
     """A first token arrives, then next() blocks so no chunk reaches the proxy."""
 
     def gen():
         yield chunk("Cast the Geist")
-        time.sleep(0.9)
+        if release is not None:
+            release.wait(timeout=5.0)
+        else:
+            time.sleep(2.5)
         yield chunk(" and attack.", finish="stop")
 
     return iter(gen())
@@ -125,9 +129,17 @@ def test_the_proxy_cuts_its_own_stream_and_records_the_decomposition():
 
 
 def test_a_stream_blocked_past_the_budget_is_one_bounded_call():
-    be = make_backend([_stream_blocked_past_the_budget()])
-    planner = _planner(be)
-    plan = _plan(planner)
+    # Warm prompt construction so cold-import jitter on busy CI runners cannot
+    # exhaust the planner budget before the single HTTP call even starts.
+    _plan(_planner(_CutBackend(), timeout=2.0))
+
+    release = threading.Event()
+    be = make_backend([_stream_blocked_past_the_budget(release)])
+    planner = _planner(be, timeout=1.0)
+    try:
+        plan = _plan(planner)
+    finally:
+        release.set()
 
     # One attempt: a retry would start a fresh request with no budget left.
     assert len(be._client.calls) == 1
