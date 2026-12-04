@@ -86,11 +86,54 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_subscribers_key ON subscribers(license_key);
         """)
 
-        # Idempotent migration for the assigned_model column on existing DBs
-        # that were created before it was part of the schema.
+        # Idempotent migration for subscriber tier/seat columns on existing DBs.
         cols = [r[1] for r in conn.execute("PRAGMA table_info(subscribers)").fetchall()]
         if "assigned_model" not in cols:
             conn.execute("ALTER TABLE subscribers ADD COLUMN assigned_model TEXT")
+        if "tier_slug" not in cols:
+            conn.execute("ALTER TABLE subscribers ADD COLUMN tier_slug TEXT NOT NULL DEFAULT 'patron'")
+        if "max_seats" not in cols:
+            conn.execute("ALTER TABLE subscribers ADD COLUMN max_seats INTEGER NOT NULL DEFAULT 1")
+
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS subscriber_seats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subscriber_email TEXT NOT NULL,
+                seat_number INTEGER NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                license_key TEXT UNIQUE NOT NULL,
+                expected_arena_account TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at REAL NOT NULL,
+                revoked_at REAL,
+                UNIQUE(subscriber_email, seat_number)
+            );
+            CREATE INDEX IF NOT EXISTS idx_subscriber_seats_email ON subscriber_seats(subscriber_email);
+            CREATE INDEX IF NOT EXISTS idx_subscriber_seats_key ON subscriber_seats(license_key);
+
+            CREATE TABLE IF NOT EXISTS session_leases (
+                license_key TEXT PRIMARY KEY,
+                subscription_group TEXT NOT NULL,
+                install_id TEXT NOT NULL,
+                network_hash TEXT NOT NULL,
+                arena_account_id TEXT NOT NULL DEFAULT '',
+                last_seen REAL NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_leases_group ON session_leases(subscription_group, last_seen);
+
+            CREATE TABLE IF NOT EXISTS session_lease_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created REAL NOT NULL,
+                event TEXT NOT NULL,
+                subscription_group TEXT NOT NULL,
+                license_key_prefix TEXT NOT NULL DEFAULT '',
+                install_id TEXT NOT NULL DEFAULT '',
+                network_hash TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_lease_events_created ON session_lease_events(created);
+        """)
 
         conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_usage_key ON usage_log(license_key);
@@ -196,16 +239,68 @@ def create_subscriber(
 
 
 def check_license(key: str) -> Optional[dict]:
-    """Check a license key and return subscriber info."""
+    """Check a primary subscriber or multi-account seat license key."""
     with get_db() as conn:
         row = conn.execute(
             "SELECT * FROM subscribers WHERE license_key = ?", (key,)
         ).fetchone()
+        seat_row = None
+        if not row:
+            seat_row = conn.execute(
+                """
+                SELECT s.id AS seat_id, s.subscriber_email, s.seat_number, s.label AS seat_label,
+                       s.license_key AS seat_license_key, s.expected_arena_account,
+                       s.status AS seat_status, s.created_at AS seat_created_at,
+                       p.email, p.name, p.status AS parent_status, p.expires_at,
+                       p.notes, p.assigned_model, p.tier_slug, p.max_seats,
+                       p.license_key AS parent_license_key
+                FROM subscriber_seats s
+                JOIN subscribers p ON lower(p.email) = lower(s.subscriber_email)
+                WHERE s.license_key = ?
+                """,
+                (key,),
+            ).fetchone()
 
-    if not row:
+    if not row and not seat_row:
         return None
 
+    if seat_row is not None:
+        sd = dict(seat_row)
+        parent_status = sd["parent_status"]
+        if parent_status == "active" and sd.get("expires_at") and time.time() > sd["expires_at"]:
+            parent_status = "expired"
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE subscribers SET status = 'expired' WHERE license_key = ?",
+                    (sd["parent_license_key"],),
+                )
+        effective_status = sd["seat_status"] if parent_status == "active" else parent_status
+        return {
+            "id": sd["seat_id"],
+            "license_key": sd["seat_license_key"],
+            "email": sd["email"],
+            "name": sd["seat_label"] or f"{sd.get('name') or 'Patron'} (Seat {sd['seat_number']})",
+            "status": effective_status,
+            "created_at": sd["seat_created_at"],
+            "expires_at": sd.get("expires_at"),
+            "notes": sd.get("notes"),
+            "assigned_model": sd.get("assigned_model"),
+            "tier_slug": sd.get("tier_slug") or "patron",
+            "max_seats": int(sd.get("max_seats") or 1),
+            "is_seat": True,
+            "seat_number": int(sd["seat_number"]),
+            "parent_email": sd["subscriber_email"],
+            "parent_license_key": sd["parent_license_key"],
+            "expected_arena_account": sd.get("expected_arena_account") or "",
+        }
+
     result = dict(row)
+    result.setdefault("tier_slug", "patron")
+    result["max_seats"] = int(result.get("max_seats") or 1)
+    result["is_seat"] = False
+    result["seat_number"] = 1
+    result["parent_email"] = result.get("email") or ""
+    result["parent_license_key"] = result["license_key"]
 
     # Check expiration
     if result["status"] == "active" and result.get("expires_at"):
@@ -219,6 +314,73 @@ def check_license(key: str) -> Optional[dict]:
     return result
 
 
+def list_subscriber_seats(subscriber_email: str, *, include_revoked: bool = False) -> list[dict]:
+    """List additional seat keys belonging to *subscriber_email*."""
+    email = str(subscriber_email or "").strip().lower()
+    if not email:
+        return []
+    where = "lower(subscriber_email) = ?" + ("" if include_revoked else " AND status = 'active'")
+    with get_db() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM subscriber_seats WHERE {where} ORDER BY seat_number ASC",
+            (email,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def upsert_subscriber_seat(
+    subscriber_email: str,
+    seat_number: int,
+    license_key: str,
+    *,
+    label: str = "",
+    expected_arena_account: str = "",
+) -> dict:
+    """Create or replace an active seat key for *subscriber_email* at *seat_number* (>= 2)."""
+    email = str(subscriber_email or "").strip().lower()
+    now = time.time()
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO subscriber_seats
+                (subscriber_email, seat_number, label, license_key, expected_arena_account, status, created_at, revoked_at)
+            VALUES (?, ?, ?, ?, ?, 'active', ?, NULL)
+            ON CONFLICT(subscriber_email, seat_number) DO UPDATE SET
+                label = excluded.label,
+                license_key = excluded.license_key,
+                expected_arena_account = excluded.expected_arena_account,
+                status = 'active',
+                created_at = excluded.created_at,
+                revoked_at = NULL
+            """,
+            (email, int(seat_number), label.strip()[:40], license_key, expected_arena_account.strip()[:40], now),
+        )
+        row = conn.execute(
+            "SELECT * FROM subscriber_seats WHERE lower(subscriber_email) = ? AND seat_number = ?",
+            (email, int(seat_number)),
+        ).fetchone()
+    return dict(row)
+
+
+def revoke_subscriber_seat(subscriber_email: str, seat_number: int) -> Optional[dict]:
+    """Mark a seat revoked, clear its active session lease, and return its row."""
+    email = str(subscriber_email or "").strip().lower()
+    now = time.time()
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM subscriber_seats WHERE lower(subscriber_email) = ? AND seat_number = ? AND status = 'active'",
+            (email, int(seat_number)),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE subscriber_seats SET status = 'revoked', revoked_at = ? WHERE id = ?",
+            (now, row["id"]),
+        )
+        conn.execute("DELETE FROM session_leases WHERE license_key = ?", (row["license_key"],))
+        return dict(row)
+
+
 def list_subscribers() -> list[dict]:
     """List all subscribers."""
     with get_db() as conn:
@@ -230,7 +392,7 @@ def list_subscribers() -> list[dict]:
 
 def update_subscriber(key: str, **kwargs) -> bool:
     """Update subscriber fields."""
-    allowed = {"email", "name", "status", "expires_at", "notes", "assigned_model"}
+    allowed = {"email", "name", "status", "expires_at", "notes", "assigned_model", "tier_slug", "max_seats"}
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:
         return False
@@ -247,8 +409,12 @@ def update_subscriber(key: str, **kwargs) -> bool:
 
 
 def revoke_subscriber(key: str) -> bool:
-    """Revoke a subscriber's license."""
-    return update_subscriber(key, status="revoked")
+    """Revoke a subscriber's license and clear any active session lease."""
+    ok = update_subscriber(key, status="revoked")
+    if ok:
+        with get_db() as conn:
+            conn.execute("DELETE FROM session_leases WHERE license_key = ?", (key,))
+    return ok
 
 
 def extend_subscriber(key: str, days: int) -> bool:

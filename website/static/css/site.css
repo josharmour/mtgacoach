@@ -432,7 +432,7 @@ table.platforms { width: 100%; border-collapse: collapse; font-size: 0.95rem; mi
 }
 
 /* ---- pricing ------------------------------------------------------------------ */
-.plans { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; max-width: 900px; }
+.plans { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; max-width: 1120px; }
 .plan {
     border: 1px solid var(--rule);
     border-radius: 12px;
@@ -446,7 +446,7 @@ table.platforms { width: 100%; border-collapse: collapse; font-size: 0.95rem; mi
 .plan ul { list-style: none; display: grid; gap: 8px; color: var(--faint); font-size: 0.97rem; }
 .plan li::before { content: "\2014"; color: var(--accent-2); margin-right: 8px; }
 .plan .button { margin-top: auto; }
-@media (max-width: 720px) { .plans { grid-template-columns: minmax(0, 1fr); } .plan { padding: 22px 18px; } }
+@media (max-width: 860px) { .plans { grid-template-columns: minmax(0, 1fr); } .plan { padding: 22px 18px; } }
 
 /* ---- ArenaOnAir (in its own broadcast look) ----------------------------------- */
 .aoa {

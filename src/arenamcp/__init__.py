@@ -62,7 +62,7 @@ with contextlib.suppress(ImportError):
 
 from arenamcp.gamestate import load_match_state, mark_match_ended, save_match_state
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 
 def create_log_pipeline(

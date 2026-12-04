@@ -328,9 +328,143 @@
         }
     }
 
+    function loadSeats() {
+        var panel = document.getElementById("seats-panel");
+        if (!panel || PAGE !== "profile") return;
+        api("/v1/profile/seats").then(renderSeats).catch(function () {
+            var b = document.getElementById("seats-tier-badge");
+            if (b) b.textContent = "Unavailable";
+        });
+    }
+
+    function renderSeats(data) {
+        var badge = document.getElementById("seats-tier-badge");
+        var list = document.getElementById("seats-list");
+        var form = document.getElementById("create-seat-form");
+        var upg = document.getElementById("seats-upgrade-note");
+        if (!badge || !list) return;
+        var tier = (data && data.tier_slug) || "free";
+        var maxSeats = Number((data && data.max_seats) || 0);
+        var isPrimaryCaller = !(data && data.is_primary_caller === false);
+        var seats = (data && data.seats) || [];
+        var tierLabel = tier === "multi_account"
+            ? ("Multi-Account · " + seats.length + "/" + maxSeats + " seats")
+            : (tier === "og" ? "OG Tier · 1 seat" : (tier === "patron" ? "Patron · 1 seat" : "Free"));
+        badge.textContent = tierLabel;
+        list.innerHTML = "";
+        seats.forEach(function (s) {
+            var row = el("div", "row-actions seat-row");
+            var left = el("div", "");
+            var title = "Seat " + s.seat_number + " — " + (s.label || "Coach");
+            if (s.expected_arena_account) title += " (locked: " + s.expected_arena_account + ")";
+            left.appendChild(el("strong", "", title + " "));
+            left.appendChild(el("code", "small muted", s.key_hint || ""));
+            row.appendChild(left);
+            if (isPrimaryCaller && !s.is_primary) {
+                var rev = el("button", "mini-btn", "Revoke");
+                rev.type = "button";
+                rev.addEventListener("click", function () {
+                    rev.disabled = true;
+                    api("/v1/profile/seats/" + encodeURIComponent(s.seat_number), { method: "DELETE" })
+                        .then(function (res) {
+                            showToast("Seat " + s.seat_number + " revoked.");
+                            renderSeats(res);
+                        })
+                        .catch(function (err) { showToast(err.message, true); rev.disabled = false; });
+                });
+                row.appendChild(rev);
+            }
+            list.appendChild(row);
+        });
+        if (form) form.hidden = !(isPrimaryCaller && maxSeats > 1 && seats.length < maxSeats);
+        if (upg) upg.hidden = !(isPrimaryCaller && maxSeats <= 1);
+    }
+
+    var createSeatForm = document.getElementById("create-seat-form");
+    if (createSeatForm) {
+        createSeatForm.addEventListener("submit", function (e) {
+            e.preventDefault();
+            var btn = document.getElementById("create-seat-btn");
+            var labelEl = document.getElementById("new-seat-label");
+            var arenaEl = document.getElementById("new-seat-arena");
+            if (btn) btn.disabled = true;
+            api("/v1/profile/seats", {
+                method: "POST",
+                body: JSON.stringify({
+                    label: labelEl ? labelEl.value.trim() : "",
+                    expected_arena_account: arenaEl ? arenaEl.value.trim() : "",
+                }),
+            })
+                .then(function (res) {
+                    if (labelEl) labelEl.value = "";
+                    if (arenaEl) arenaEl.value = "";
+                    var box = document.getElementById("new-seat-key-box");
+                    var val = document.getElementById("new-seat-key-value");
+                    if (box && val && res.license_key) {
+                        val.textContent = res.license_key;
+                        box.hidden = false;
+                    }
+                    showToast("Minted Seat " + (res.seat && res.seat.seat_number) + " key!");
+                    renderSeats(res);
+                })
+                .catch(function (err) { showToast(err.message, true); })
+                .finally(function () { if (btn) btn.disabled = false; });
+        });
+    }
+
+    var copySeatBtn = document.getElementById("copy-new-seat-key-btn");
+    if (copySeatBtn) {
+        copySeatBtn.addEventListener("click", function () {
+            var val = document.getElementById("new-seat-key-value");
+            if (val && val.textContent && navigator.clipboard) {
+                navigator.clipboard.writeText(val.textContent).then(function () {
+                    copySeatBtn.textContent = "Copied!";
+                });
+            }
+        });
+    }
+
     function loadProfile() {
         if (PAGE !== "profile") return;
-        api("/v1/profile/me").then(renderProfile).catch(function (err) { showToast(err.message, true); });
+        loadSeats();
+        api("/v1/profile/me").then(function (data) {
+            renderProfile(data);
+            var banner = document.getElementById("discord-optin-banner");
+            var btn = document.getElementById("use-discord-handle-btn");
+            if (banner && btn && data && data.profile) {
+                var dh = (data.profile.discord_handle || "").trim();
+                var dn = (data.profile.display_name || "").trim();
+                if (dh && dn.toLowerCase() !== dh.toLowerCase()) {
+                    btn.dataset.discord = dh;
+                    btn.textContent = "Show @" + dh + " on leaderboard";
+                    banner.hidden = false;
+                } else {
+                    banner.hidden = true;
+                }
+            }
+        }).catch(function (err) { showToast(err.message, true); });
+    }
+
+    var useDiscordBtn = document.getElementById("use-discord-handle-btn");
+    if (useDiscordBtn) {
+        useDiscordBtn.addEventListener("click", function () {
+            useDiscordBtn.disabled = true;
+            api("/v1/profile/settings", {
+                method: "PATCH",
+                body: JSON.stringify({ use_discord_as_display_name: true, leaderboard_opt_in: true }),
+            })
+                .then(function (res) {
+                    var dn = (res.profile && res.profile.display_name) || useDiscordBtn.dataset.discord || "";
+                    var handleEl = document.getElementById("setting-handle");
+                    if (handleEl && dn) handleEl.value = dn;
+                    var optEl = document.getElementById("setting-opt-in");
+                    if (optEl) optEl.checked = true;
+                    showToast("Now showing @" + dn + " on the public leaderboard.");
+                    loadProfile();
+                })
+                .catch(function (err) { showToast(err.message, true); })
+                .finally(function () { useDiscordBtn.disabled = false; });
+        });
     }
 
     var settingsForm = document.getElementById("settings-form");

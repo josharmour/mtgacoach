@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Published v4.0.x release tag
+        description: Published v4.1.x release tag
         required: true
 
 env:
@@ -26,7 +26,7 @@ env:
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || (!github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v4.0.'))
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v4.1.'))
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ inputs.version || github.event.release.tag_name }}

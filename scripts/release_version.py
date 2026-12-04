@@ -13,12 +13,12 @@ PLATFORMS = ("osx-arm64", "win-x64", "linux-x64")
 def master_version(run_number: int) -> str:
     if run_number < 1:
         raise ValueError("The release run number must be positive")
-    return f"4.0.{run_number}"
+    return f"4.1.{run_number}"
 
 
 def tag_version(tag: str) -> str:
-    if not re.fullmatch(r"v4\.0\.(?:0|[1-9][0-9]*)", tag):
-        raise ValueError("Use a v4.0.x tag matching a published master build")
+    if not re.fullmatch(r"v4\.1\.(?:0|[1-9][0-9]*)", tag):
+        raise ValueError("Use a v4.1.x tag matching a published master build")
     return tag[1:]
 
 

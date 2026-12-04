@@ -265,6 +265,7 @@ textarea {
 .data-table tr.is-me td,
 .data-table tr.is-me th { background: rgba(212, 161, 60, 0.08); }
 .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.seat-row { justify-content: space-between; align-items: center; padding: 6px 0; }
 .mini-btn {
     padding: 5px 9px;
     font-family: var(--sans);

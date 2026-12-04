@@ -82,14 +82,50 @@ async def check_subscription(request: Request):
 
     _record_client_telemetry(request, sub["license_key"])
 
+    lease_info: dict[str, Any] = {"ok": True, "status": "ok", "event": ""}
+    if sub["status"] == "active":
+        import abuse_protection
+
+        meta = _extract_client_metadata(request)
+        origin = abuse_protection.request_origin(request)
+        # Only trust verified tunnel network_hash (never untrusted client_hash fallback).
+        net_hash = origin.get("network_hash") or ""
+        sub_group = str(sub.get("parent_email") or sub.get("email") or "").strip().lower()
+        lease_info = abuse_protection.check_and_record_session_lease(
+            _get_db().get_db,
+            license_key=sub["license_key"],
+            subscription_group=sub_group,
+            install_id=meta.get("install_id") or "",
+            network_hash=net_hash,
+            arena_account_id=str(request.headers.get("x-arena-account-id") or "").strip(),
+        )
+        if not lease_info.get("ok"):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "concurrent_use_blocked",
+                    "kind": "subscriber",
+                    "name": sub.get("name") or "",
+                    "message": lease_info.get("message") or "Subscription active from another location.",
+                    "tier_slug": sub.get("tier_slug") or "patron",
+                    "max_seats": int(sub.get("max_seats") or 1),
+                    "seat_number": int(sub.get("seat_number") or 1),
+                },
+            )
+
     messages = _get_db().get_messages_after(0)  # Client tracks last_seen_message_id
 
     result = {
         "status": sub["status"],
         "kind": "subscriber",
         "name": sub.get("name") or "",
-        "message": "",
+        "message": lease_info.get("message") or "",
         "expires_at": sub.get("expires_at"),
+        "tier_slug": sub.get("tier_slug") or "patron",
+        "max_seats": int(sub.get("max_seats") or 1),
+        "seat_number": int(sub.get("seat_number") or 1),
+        "expected_arena_account": sub.get("expected_arena_account") or "",
+        "lease_status": lease_info.get("status") or "ok",
         "messages": [
             {"id": m["id"], "title": m["title"], "body": m["body"],
              "priority": m["priority"], "created_at": m["created_at"]}
@@ -104,6 +140,45 @@ async def check_subscription(request: Request):
 
     status_code = 200 if sub["status"] in ("active", "trial") else 402
     return JSONResponse(status_code=status_code, content=result)
+
+
+@router.post("/v1/session/heartbeat")
+async def session_heartbeat(request: Request):
+    """Lightweight anti-sharing lease heartbeat for active Coach desktop instances."""
+    key = _extract_license_key(request)
+    if not key:
+        raise HTTPException(401, "Missing license key")
+    sub = _get_db().check_license(key)
+    if not sub or sub.get("status") != "active":
+        raise HTTPException(402, "License key is not active")
+
+    import abuse_protection
+
+    meta = _extract_client_metadata(request)
+    origin = abuse_protection.request_origin(request)
+    # Only trust verified tunnel network_hash (never untrusted client_hash fallback).
+    net_hash = origin.get("network_hash") or ""
+    sub_group = str(sub.get("parent_email") or sub.get("email") or "").strip().lower()
+    lease = abuse_protection.check_and_record_session_lease(
+        _get_db().get_db,
+        license_key=sub["license_key"],
+        subscription_group=sub_group,
+        install_id=meta.get("install_id") or "",
+        network_hash=net_hash,
+        arena_account_id=str(request.headers.get("x-arena-account-id") or "").strip(),
+    )
+    if not lease.get("ok"):
+        return JSONResponse(status_code=409, content={"ok": False, "kind": "subscriber", **lease})
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "tier_slug": sub.get("tier_slug") or "patron",
+            "max_seats": int(sub.get("max_seats") or 1),
+            "seat_number": int(sub.get("seat_number") or 1),
+            **lease,
+        },
+    )
 
 
 def _trial_status(trial: dict) -> JSONResponse:

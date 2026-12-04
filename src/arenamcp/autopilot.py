@@ -3308,6 +3308,22 @@ class AutopilotEngine(
             return True
 
         try:
+            from arenamcp.log_utils import expected_arena_account_mismatch
+
+            mismatch = expected_arena_account_mismatch()
+        except Exception:
+            mismatch = None
+        if mismatch:
+            now = time.monotonic()
+            if now - getattr(self, "_last_account_mismatch_log", 0.0) >= 15.0:
+                self._last_account_mismatch_log = now
+                logger.warning("Autopilot blocked (%s): %s", trigger, mismatch)
+                with contextlib.suppress(Exception):
+                    self._notify("AUTOPILOT", mismatch)
+            self._release_lock()
+            return True
+
+        try:
             self._progress_game_state = game_state
             self._last_plan_advice = None
             if self._abort_event.is_set():

@@ -136,6 +136,13 @@ class LeaderboardTab(QWidget):
         self.handle_input = QLineEdit()
         self.handle_input.setPlaceholderText("Public leaderboard handle (2–32 chars)")
         self.handle_input.setMaxLength(32)
+        self._discord_handle = ""
+        self.use_discord_btn = QPushButton("Use Discord name")
+        self.use_discord_btn.setToolTip(
+            "One-click opt-in: show your linked Discord username on the public leaderboard instead of Player #XXXX."
+        )
+        self.use_discord_btn.clicked.connect(self._use_discord_as_handle)
+        self.use_discord_btn.hide()
         self.opt_in_check = QCheckBox("Show me on leaderboard")
         self.replay_mode_combo = QComboBox()
         self.replay_mode_combo.setAccessibleName("Match replay opt-in")
@@ -149,6 +156,7 @@ class LeaderboardTab(QWidget):
         self.save_settings_btn = QPushButton("Save settings")
         self.save_settings_btn.clicked.connect(self.save_profile_settings)
         opt_row.addWidget(self.handle_input, 1)
+        opt_row.addWidget(self.use_discord_btn)
         opt_row.addWidget(self.opt_in_check)
         opt_row.addWidget(self.replay_mode_combo)
         opt_row.addWidget(self.save_settings_btn)
@@ -291,7 +299,15 @@ class LeaderboardTab(QWidget):
         prof_wrap = payload.get("profile") or {}
         if prof_wrap.get("ok") is True:
             prof = prof_wrap.get("profile") or {}
-            self.handle_input.setText(str(prof.get("display_name") or ""))
+            disp = str(prof.get("display_name") or "").strip()
+            disc = str(prof.get("discord_handle") or "").strip().lstrip("@")
+            self.handle_input.setText(disp)
+            self._discord_handle = disc
+            if disc and disp.lower() != disc.lower():
+                self.use_discord_btn.setText(f"Use @{disc}")
+                self.use_discord_btn.show()
+            else:
+                self.use_discord_btn.hide()
             self.opt_in_check.setChecked(bool(prof.get("leaderboard_opt_in")))
             is_patron = bool(prof.get("is_patron"))
             self.replay_mode_combo.setEnabled(is_patron)
@@ -473,6 +489,13 @@ class LeaderboardTab(QWidget):
         if slug:
             open_url(f"{cloud_sync._website_base()}/decks/{slug}")
 
+    def _use_discord_as_handle(self) -> None:
+        if not self._discord_handle:
+            return
+        self.handle_input.setText(self._discord_handle)
+        self.opt_in_check.setChecked(True)
+        self.save_profile_settings()
+
     def save_profile_settings(self) -> None:
         handle = self.handle_input.text().strip()
         opt_in = self.opt_in_check.isChecked()
@@ -493,6 +516,12 @@ class LeaderboardTab(QWidget):
         self.save_settings_btn.setEnabled(True)
         if res.get("ok") is True:
             self.standing_label.setText("Saved leaderboard settings.")
+            disp = self.handle_input.text().strip()
+            if self._discord_handle and disp.lower() != self._discord_handle.lower():
+                self.use_discord_btn.setText(f"Use @{self._discord_handle}")
+                self.use_discord_btn.show()
+            else:
+                self.use_discord_btn.hide()
             self.refresh_leaderboard_only()
         else:
             self.standing_label.setText(f"Could not save handle: {res.get('error', 'error')}")

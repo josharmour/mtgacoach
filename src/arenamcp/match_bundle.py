@@ -1132,6 +1132,15 @@ def upload_bundle(
     the bundle and the retry back-off both take long enough for the user to
     turn sharing off in the meantime); a False answer ends the upload.
     """
+    try:
+        from arenamcp.log_utils import expected_arena_account_mismatch
+
+        mismatch = expected_arena_account_mismatch()
+    except Exception:
+        mismatch = None
+    if mismatch:
+        logger.warning(f"[BUNDLE] skipped upload of {match_id}: {mismatch}")
+        return False
     url = (base_url or _website_base()).rstrip("/") + UPLOAD_PATH
     headers = {
         "Content-Type": "application/gzip",

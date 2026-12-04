@@ -4,8 +4,8 @@
 {% block description %}Your mtgacoach.com performance stats, wildcard deck builder, community deck discovery, and leaderboard.{% endblock %}
 
 {% block head %}
-    <link rel="stylesheet" href="/static/css/profile.css?v=8">
-    <script src="/static/js/profile.js?v=8" defer></script>
+    <link rel="stylesheet" href="/static/css/profile.css?v=9">
+    <script src="/static/js/profile.js?v=9" defer></script>
     <script src="/static/js/analytics.js?v=7" defer></script>
 {% endblock %}
 
@@ -121,7 +121,16 @@
                 <div class="two-col">
                     <article class="panel-card">
                         <h2>Leaderboard &amp; Privacy</h2>
-                        <p class="muted small">Your stats appear on the leaderboard by default under an anonymous handle (currently <strong>{{ summary.profile.effective_handle }}</strong>). Set a custom handle below, or uncheck the box to hide your profile.</p>
+                        <p class="muted small">Your stats appear on the leaderboard under an anonymous handle by default (currently <strong>{{ summary.profile.effective_handle }}</strong>). One click switches it to your Discord name, or enter any custom name below (never has to be your Arena name).</p>
+                        {% if summary.profile.discord_handle and summary.profile.display_name|lower != summary.profile.discord_handle|lower %}
+                            <div id="discord-optin-banner" class="row-actions">
+                                <button id="use-discord-handle-btn" type="button" class="button primary" data-discord="{{ summary.profile.discord_handle }}">Show @{{ summary.profile.discord_handle }} on leaderboard</button>
+                            </div>
+                        {% else %}
+                            <div id="discord-optin-banner" class="row-actions" hidden>
+                                <button id="use-discord-handle-btn" type="button" class="button primary" data-discord="{{ summary.profile.discord_handle or '' }}"></button>
+                            </div>
+                        {% endif %}
                         <form id="settings-form" class="stack-form">
                             <label for="setting-handle" class="field-label">Public Handle (2–32 chars)</label>
                             <input id="setting-handle" name="display_name" type="text" maxlength="32" value="{{ summary.profile.display_name }}" placeholder="e.g. ChandraMain">
@@ -170,6 +179,26 @@
                         </div>
                     </article>
                 </div>
+
+                <article class="panel-card" id="seats-panel">
+                    <div class="row-actions">
+                        <h2>Simultaneous Seats &amp; Keys</h2>
+                        <span class="badge" id="seats-tier-badge">Loading…</span>
+                    </div>
+                    <p class="muted small" id="seats-summary-copy">Each active Coach instance uses its own seat key (same household). Single-seat plans can still switch between Arena accounts one at a time.</p>
+                    <div id="new-seat-key-box" class="callout" hidden>
+                        <p class="small"><strong>New seat key minted — copy it now</strong> (shown once):</p>
+                        <p><code id="new-seat-key-value"></code></p>
+                        <button type="button" class="mini-btn accent" id="copy-new-seat-key-btn">Copy key</button>
+                    </div>
+                    <div id="seats-list" class="stack-form"></div>
+                    <form id="create-seat-form" class="row-actions" hidden>
+                        <input id="new-seat-label" type="text" maxlength="40" placeholder="Seat label (e.g. Alt Account)">
+                        <input id="new-seat-arena" type="text" maxlength="40" placeholder="Lock to Arena name (optional)">
+                        <button type="submit" class="button primary" id="create-seat-btn">Mint additional seat key</button>
+                    </form>
+                    <p class="muted small" id="seats-upgrade-note" hidden>Want to run 2–3 Arena + Coach instances at the same time? <a href="/subscribe">Upgrade to Multi-Account ($20/mo)</a> on Patreon for up to 3 simultaneous seats.</p>
+                </article>
 
                 <h2 id="recent-matches-caption" class="section-sub">Recent Matches</h2>
                 <div tabindex="0" role="region" aria-labelledby="recent-matches-caption" class="table-wrapper">

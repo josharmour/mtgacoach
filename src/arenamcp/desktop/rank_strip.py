@@ -384,15 +384,28 @@ class RankStrip(QWidget):
 
     def _render(self):
         name = " ".join(self._reader.account_name.split())
-        text = f"Arena account · {name}" if name else "Arena account · Not detected yet"
+        try:
+            from arenamcp.log_utils import expected_arena_account_mismatch, get_expected_arena_account
+
+            expected = get_expected_arena_account()
+            mismatch = expected_arena_account_mismatch(name, expected=expected) if name else None
+        except Exception:
+            expected = ""
+            mismatch = None
+        if mismatch:
+            text = f"⚠ Wrong Arena account · {name} (expected {expected})"
+            self.account_label.setStyleSheet(f"color: {theme.qcolor('bad').name()}; font-weight: 600;")
+            tooltip = f"{mismatch}\nAutoplay, auto-queue, and cloud uploads are blocked until you sign into '{expected}'."
+        else:
+            text = f"Arena account · {name}" if name else "Arena account · Not detected yet"
+            self.account_label.setStyleSheet("")
+            tooltip = text + "\nDetected from the active Arena log. Recent matches are stored on this device."
         dir_w = max(0, self.direction_label.sizeHint().width() + 8)
         avail_acct = max(1, self.width() - dir_w)
         self.account_label.setText(
             self.account_label.fontMetrics().elidedText(text, Qt.ElideRight, avail_acct)
         )
-        self.account_label.setToolTip(
-            text + "\nDetected from the active Arena log. Recent matches are stored on this device."
-        )
+        self.account_label.setToolTip(tooltip)
 
         # Event banner
         ev = self.active_event

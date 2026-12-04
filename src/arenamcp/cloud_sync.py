@@ -106,6 +106,16 @@ def _api_call(
     key = (license_key if license_key is not None else _license_key()).strip()
     if require_key and not key:
         return 401, {"ok": False, "error": "No license or trial key configured."}
+    if require_key and method.upper() != "GET" and path.startswith("/v1/sync/"):
+        try:
+            from arenamcp.log_utils import expected_arena_account_mismatch
+
+            mismatch = expected_arena_account_mismatch()
+        except Exception:
+            mismatch = None
+        if mismatch:
+            logger.warning("cloud_sync blocked (%s %s): %s", method, path, mismatch)
+            return 403, {"ok": False, "error": mismatch, "account_mismatch": True}
     base = (base_url or _website_base()).rstrip("/")
     headers = {"Accept": "application/json"}
     headers.update(get_client_headers())

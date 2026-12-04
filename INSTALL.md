@@ -41,9 +41,18 @@ WINEDLLOVERRIDES="winhttp=n,b" %command%
 
 This lets the BepInEx loader run inside the Windows game under Proton. Start Arena after repair and check that the bridge connects before enabling autoplay.
 
+## Multi-Account setup
+
+- **One account at a time (OG $10 / Patron $15):** You can switch between multiple Arena accounts on the same machine using a single license key. Coach automatically keeps each Arena account's decks, ranks, and leaderboard stats separate under your linked [mtgacoach.com/profile](https://mtgacoach.com/profile).
+- **Up to 3 simultaneous accounts (Multi-Account $20/mo):**
+  1. Open [mtgacoach.com/profile](https://mtgacoach.com/profile) and scroll to **Simultaneous Seats & Keys**.
+  2. Click **Mint additional seat key** (up to 3 total seats in one household). Optionally enter an **Expected Arena Account** name to lock that seat key so it pauses autoplay and blocks cloud uploads if the wrong Arena account signs in.
+  3. Paste Seat 1's key on your first PC/Mac/VM, Seat 2's key on your second PC/Mac/VM, and Seat 3's key on your third — all seats automatically link together in your profile switcher and track separately on the leaderboard.
+  4. *Note:* Running two Arena clients simultaneously on a single computer requires separate isolated OS/VM sessions; running across separate computers or VMs in your household works out of the box with zero extra setup.
+
 ## Updates and older installations
 
-Master and stable both use the **4.0.x** series. Stable promotion retains the version and commit of the qualified master build; the channels differ in when new builds are offered. Existing managed 1.0.x master and 3.8.x stable clients can update to the newer series normally.
+Master and stable both use the **4.1.x** series (upgrading seamlessly from 4.0.x, 3.8.x, and 1.0.x). Stable promotion retains the version and commit of the qualified master build; the channels differ in when new builds are offered.
 
 Coach checks for updates at launch. Compatible updates can apply between matches after post-match work finishes. For a runtime or bridge update, finish your match and use **Update** in the fixed footer. Close Arena when bridge deployment requires it. [Update details](RELEASE.md#what-happens-after-installation).
 

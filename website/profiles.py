@@ -117,6 +117,7 @@ def init_db() -> None:
                 collection_card_count INTEGER NOT NULL DEFAULT 0,
                 collection_updated_at REAL,
                 discord_handle TEXT NOT NULL DEFAULT '',
+                discord_user_id TEXT NOT NULL DEFAULT '',
                 replay_mode TEXT NOT NULL DEFAULT 'off',
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
@@ -257,6 +258,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE player_profiles ADD COLUMN replay_mode TEXT NOT NULL DEFAULT 'off'")
         if "arena_account_id" not in prof_cols:
             conn.execute("ALTER TABLE player_profiles ADD COLUMN arena_account_id TEXT NOT NULL DEFAULT ''")
+        if "discord_user_id" not in prof_cols:
+            conn.execute("ALTER TABLE player_profiles ADD COLUMN discord_user_id TEXT NOT NULL DEFAULT ''")
         sess_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(web_sessions)").fetchall()}
         if "active_owner" not in sess_cols:
             conn.execute("ALTER TABLE web_sessions ADD COLUMN active_owner TEXT NOT NULL DEFAULT ''")
@@ -835,6 +838,37 @@ def ensure_profile(conn, owner: str, *, auth_source: str = "", default_opt_in: b
         )
         row = conn.execute("SELECT * FROM player_profiles WHERE owner = ?", (owner,)).fetchone()
     return dict(row)
+
+
+def record_discord_identity(
+    owner: str,
+    *,
+    discord_user_id: str = "",
+    discord_handle: str = "",
+    auth_source: str = "",
+) -> dict[str, Any]:
+    """Privately store a verified Discord user ID and/or username on *owner*'s profile.
+
+    Never alters ``display_name`` or ``leaderboard_opt_in`` — users stay under
+    their anonymous ``Player #XXXX`` handle on the public leaderboard until
+    they explicitly opt in.
+    """
+    uid = str(discord_user_id or "").strip()[:40]
+    handle = str(discord_handle or "").strip().lstrip("@")[:40]
+    with _get_db().get_db() as conn:
+        prof = ensure_profile(conn, owner, auth_source=auth_source)
+        updates: dict[str, Any] = {}
+        if uid and str(prof.get("discord_user_id") or "") != uid:
+            updates["discord_user_id"] = uid
+        if handle and str(prof.get("discord_handle") or "") != handle:
+            updates["discord_handle"] = handle
+        if updates:
+            updates["updated_at"] = time.time()
+            cols = ", ".join(f"{k} = ?" for k in updates)
+            vals = list(updates.values()) + [owner]
+            conn.execute(f"UPDATE player_profiles SET {cols} WHERE owner = ?", vals)
+            prof.update(updates)
+        return prof
 
 
 def create_web_session(owner: str, auth_source: str) -> tuple[str, str]:
@@ -1839,6 +1873,7 @@ def _build_profile_summary(conn, owner: str, *, include_private_replays: bool = 
             "leaderboard_opt_in": bool(prof["leaderboard_opt_in"]),
             "is_patron": bool(prof["is_patron"]),
             "discord_handle": prof["discord_handle"] or "",
+            "discord_user_id": prof.get("discord_user_id") or "",
             "replay_mode": normalize_replay_mode(prof.get("replay_mode"), is_patron=bool(prof["is_patron"])),
             "constructed_rank": constructed_label,
             "constructed_rank_score": float(prof.get("constructed_rank_score") or 0.0),
@@ -2632,6 +2667,7 @@ async def api_profile_settings(request: Request):
         raise HTTPException(400, "Body must be a JSON object")
 
     updates: dict[str, Any] = {}
+    use_discord_as_display_name = bool(body.get("use_discord_as_display_name"))
     if "display_name" in body:
         name = " ".join(str(body.get("display_name") or "").split())
         if name and not _DISPLAY_NAME_RE.fullmatch(name):
@@ -2655,6 +2691,23 @@ async def api_profile_settings(request: Request):
 
     now = time.time()
     with _get_db().get_db() as conn:
+        if use_discord_as_display_name and "display_name" not in updates:
+            row = conn.execute(
+                "SELECT discord_handle FROM player_profiles WHERE owner = ?",
+                (auth["owner"],),
+            ).fetchone()
+            candidate = " ".join(
+                str(updates.get("discord_handle") or (row["discord_handle"] if row else "") or "").lstrip("@").split()
+            )
+            if not candidate:
+                raise HTTPException(422, "No Discord username is linked to this profile yet.")
+            if not _DISPLAY_NAME_RE.fullmatch(candidate):
+                raise HTTPException(
+                    422,
+                    "Discord username contains characters not allowed in a leaderboard handle; enter a custom handle instead.",
+                )
+            updates["display_name"] = candidate
+            updates.setdefault("leaderboard_opt_in", 1)
         if "replay_mode" in updates and updates["replay_mode"] != "off":
             prof_row = conn.execute(
                 "SELECT is_patron FROM player_profiles WHERE owner = ?",
@@ -2682,6 +2735,303 @@ async def api_profile_settings(request: Request):
     if "display_name" in updates or "leaderboard_opt_in" in updates:
         _notify_discord_feed()
     return JSONResponse({"ok": True, "profile": summary["profile"]})
+
+
+def _mask_key_hint(key: str) -> str:
+    k = str(key or "").strip()
+    if len(k) <= 10:
+        return "sk-..."
+    return f"{k[:6]}…{k[-4:]}"
+
+
+_SEAT_MINT_LOCKS: dict[str, Any] = {}
+
+
+def _seat_mint_lock(email: str):
+    import asyncio
+
+    key = str(email or "").strip().lower()
+    lock = _SEAT_MINT_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SEAT_MINT_LOCKS[key] = lock
+    return lock
+
+
+def _find_primary_subscriber_for_owner(conn, owner: str) -> Optional[dict[str, Any]]:
+    """Resolve ONLY the primary Seat 1 ``subscribers`` row matching *owner*."""
+    target = str(owner or "").strip()
+    if not target:
+        return None
+    for row in conn.execute("SELECT * FROM subscribers WHERE status = 'active'").fetchall():
+        d = dict(row)
+        if match_bundles.owner_of(d["license_key"]) == target:
+            return d
+    return None
+
+
+def _find_parent_subscriber_for_owner(conn, owner: str) -> Optional[dict[str, Any]]:
+    """Resolve the active primary ``subscribers`` row for *owner* (primary key or any seat key)."""
+    primary = _find_primary_subscriber_for_owner(conn, owner)
+    if primary is not None:
+        return primary
+    target = str(owner or "").strip()
+    if not target:
+        return None
+    for row in conn.execute(
+        """
+        SELECT p.*, s.license_key AS _seat_key, s.seat_number AS _caller_seat_number
+        FROM subscriber_seats s
+        JOIN subscribers p ON lower(p.email) = lower(s.subscriber_email)
+        WHERE s.status = 'active' AND p.status = 'active'
+        """
+    ).fetchall():
+        d = dict(row)
+        if match_bundles.owner_of(d["_seat_key"]) == target:
+            d.pop("_seat_key", None)
+            return d
+    return None
+
+
+def _seat_summary_payload(
+    conn,
+    sub: Optional[dict[str, Any]],
+    *,
+    is_primary_caller: bool = True,
+    caller_owner: str = "",
+) -> dict[str, Any]:
+    if not sub:
+        return {"ok": True, "tier_slug": "free", "max_seats": 0, "is_primary_caller": False, "seats": []}
+    tier_slug = str(sub.get("tier_slug") or "patron")
+    max_seats = max(1, int(sub.get("max_seats") or 1))
+    primary_owner = match_bundles.owner_of(sub["license_key"])
+    seats: list[dict[str, Any]] = []
+    if is_primary_caller:
+        seats.append(
+            {
+                "seat_number": 1,
+                "is_primary": True,
+                "label": str(sub.get("name") or "Primary Seat"),
+                "key_hint": _mask_key_hint(sub["license_key"]),
+                "expected_arena_account": "",
+                "owner": primary_owner,
+                "created_at": sub.get("created_at"),
+            }
+        )
+    email = str(sub.get("email") or "").strip().lower()
+    if email:
+        for s in conn.execute(
+            "SELECT * FROM subscriber_seats WHERE lower(subscriber_email) = ? AND status = 'active' ORDER BY seat_number ASC",
+            (email,),
+        ).fetchall():
+            sd = dict(s)
+            s_owner = match_bundles.owner_of(sd["license_key"])
+            if not is_primary_caller and s_owner != caller_owner:
+                continue
+            seats.append(
+                {
+                    "seat_number": int(sd["seat_number"]),
+                    "is_primary": False,
+                    "label": sd.get("label") or f"Seat {sd['seat_number']}",
+                    "key_hint": _mask_key_hint(sd["license_key"]),
+                    "expected_arena_account": sd.get("expected_arena_account") or "",
+                    "owner": s_owner,
+                    "created_at": sd.get("created_at"),
+                }
+            )
+    return {
+        "ok": True,
+        "tier_slug": tier_slug,
+        "max_seats": max_seats,
+        "is_primary_caller": is_primary_caller,
+        "seats": seats,
+    }
+
+
+@router.get("/v1/profile/seats")
+async def api_list_seats(request: Request):
+    """Return the signed-in subscriber's tier, seat quota, and masked seat keys."""
+    auth = await resolve_auth(request, required=True)
+    primary = auth.get("primary_owner") or auth["owner"]
+    with _get_db().get_db() as conn:
+        primary_sub = _find_primary_subscriber_for_owner(conn, primary)
+        if primary_sub is not None:
+            return JSONResponse(
+                _seat_summary_payload(conn, primary_sub, is_primary_caller=True, caller_owner=primary)
+            )
+        parent_sub = _find_parent_subscriber_for_owner(conn, primary)
+        return JSONResponse(
+            _seat_summary_payload(conn, parent_sub, is_primary_caller=False, caller_owner=primary)
+        )
+
+
+@router.post("/v1/profile/seats")
+async def api_create_seat(request: Request):
+    """Mint an additional simultaneous seat key for Multi-Account ($20/mo) patrons.
+
+    Strictly restricted to the primary Seat 1 Patron principal (secondary seat
+    keys cannot mint additional seats or view other seats' keys).
+    """
+    auth = await resolve_auth(request, required=True, check_csrf=True)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Body must be a JSON object")
+
+    label = " ".join(str(body.get("label") or "").split())[:40]
+    expected_arena = " ".join(str(body.get("expected_arena_account") or "").split())[:40]
+
+    primary = auth.get("primary_owner") or auth["owner"]
+    with _get_db().get_db() as conn:
+        sub = _find_primary_subscriber_for_owner(conn, primary)
+        if not sub:
+            raise HTTPException(403, "Only the primary Patron license key can create additional seats.")
+        email = str(sub.get("email") or "").strip().lower()
+        if not email:
+            raise HTTPException(403, "An active Patreon subscription is required to manage seats.")
+
+    import patreon as _patreon
+
+    async with _seat_mint_lock(email):
+        with _get_db().get_db() as conn:
+            sub = _find_primary_subscriber_for_owner(conn, primary)
+            if not sub:
+                raise HTTPException(403, "Only the primary Patron license key can create additional seats.")
+            max_seats = max(1, int(sub.get("max_seats") or 1))
+            if max_seats < 2:
+                raise HTTPException(
+                    403,
+                    "Additional simultaneous seats require the Multi-Account ($20/mo) Patreon tier.",
+                )
+            active_seats = {
+                int(r["seat_number"])
+                for r in conn.execute(
+                    "SELECT seat_number FROM subscriber_seats WHERE lower(subscriber_email) = ? AND status = 'active'",
+                    (email,),
+                ).fetchall()
+            }
+            next_seat = next((n for n in range(2, max_seats + 1) if n not in active_seats), None)
+            if next_seat is None:
+                raise HTTPException(409, f"All {max_seats} simultaneous seats are already active.")
+            primary_owner = match_bundles.owner_of(sub["license_key"])
+            parent_prof = conn.execute(
+                "SELECT discord_handle, discord_user_id, replay_mode FROM player_profiles WHERE owner = ?",
+                (primary_owner,),
+            ).fetchone()
+
+        try:
+            new_key = await _patreon.mint_seat_litellm_key(
+                email,
+                str(sub.get("name") or ""),
+                next_seat,
+                label=label,
+            )
+        except Exception as exc:
+            logger.error("Failed to mint seat %s key for %s: %s", next_seat, email, exc)
+            raise HTTPException(503, "Gateway key minting failed; please try again shortly.") from exc
+
+        # Re-check atomically that next_seat is still free before persisting; roll back gateway key if conflicted.
+        with _get_db().get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            clash = conn.execute(
+                "SELECT id FROM subscriber_seats WHERE lower(subscriber_email) = ? AND seat_number = ? AND status = 'active'",
+                (email, next_seat),
+            ).fetchone()
+            if clash is not None:
+                conn.rollback()
+                await _patreon.delete_litellm_key(new_key)
+                raise HTTPException(409, f"Seat {next_seat} is already active; please retry.")
+
+        seat_row = _get_db().upsert_subscriber_seat(
+            email,
+            next_seat,
+            new_key,
+            label=label or f"Seat {next_seat}",
+            expected_arena_account=expected_arena,
+        )
+        seat_owner = match_bundles.owner_of(new_key)
+
+        with _get_db().get_db() as conn:
+            ensure_profile(conn, seat_owner, auth_source="subscriber")
+            if parent_prof:
+                conn.execute(
+                    """
+                    UPDATE player_profiles
+                    SET discord_handle = COALESCE(NULLIF(discord_handle, ''), ?),
+                        discord_user_id = COALESCE(NULLIF(discord_user_id, ''), ?),
+                        replay_mode = ?,
+                        updated_at = ?
+                    WHERE owner = ?
+                    """,
+                    (
+                        parent_prof["discord_handle"] or "",
+                        parent_prof["discord_user_id"] or "",
+                        parent_prof["replay_mode"] or "off",
+                        time.time(),
+                        seat_owner,
+                    ),
+                )
+            group = _resolve_group_owner(conn, primary_owner)
+            conn.execute(
+                """
+                INSERT INTO linked_accounts (group_owner, target_owner, label, arena_account_id, created_at)
+                VALUES (?, ?, ?, '', ?)
+                ON CONFLICT(group_owner, target_owner) DO UPDATE SET label = excluded.label
+                """,
+                (group, seat_owner, seat_row["label"], time.time()),
+            )
+            summary = _seat_summary_payload(conn, sub, is_primary_caller=True, caller_owner=primary)
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "license_key": new_key,
+            "seat": {
+                "seat_number": next_seat,
+                "label": seat_row["label"],
+                "key_hint": _mask_key_hint(new_key),
+                "expected_arena_account": seat_row["expected_arena_account"],
+                "owner": seat_owner,
+            },
+            **summary,
+        }
+    )
+
+
+@router.delete("/v1/profile/seats/{seat_number}")
+async def api_revoke_seat(seat_number: int, request: Request):
+    """Revoke an additional simultaneous seat key (Seat 2 or 3) and delete it from LiteLLM.
+
+    Strictly restricted to the primary Seat 1 Patron principal.
+    """
+    if seat_number < 2:
+        raise HTTPException(400, "Primary seat (Seat 1) cannot be revoked here.")
+    auth = await resolve_auth(request, required=True, check_csrf=True)
+    primary = auth.get("primary_owner") or auth["owner"]
+    with _get_db().get_db() as conn:
+        sub = _find_primary_subscriber_for_owner(conn, primary)
+        if not sub or not sub.get("email"):
+            raise HTTPException(403, "Only the primary Patron license key can revoke seats.")
+        email = str(sub["email"]).strip().lower()
+        row = conn.execute(
+            "SELECT * FROM subscriber_seats WHERE lower(subscriber_email) = ? AND seat_number = ? AND status = 'active'",
+            (email, seat_number),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, f"Seat {seat_number} is not active.")
+        seat_key = str(row["license_key"] or "")
+
+    import patreon as _patreon
+
+    if seat_key.startswith("sk-"):
+        if not await _patreon.delete_litellm_key(seat_key):
+            raise HTTPException(503, "Gateway seat revocation failed; retry shortly.")
+    _get_db().revoke_subscriber_seat(email, seat_number)
+    with _get_db().get_db() as conn:
+        summary = _seat_summary_payload(conn, sub, is_primary_caller=True, caller_owner=primary)
+    return JSONResponse(summary)
 
 
 @router.post("/v1/profile/switch-account")

@@ -43,6 +43,7 @@ class SubscriptionStatus:
     TRIAL = "trial"
     EXPIRED = "expired"
     INVALID = "invalid"
+    CONCURRENT_USE = "concurrent_use_blocked"
     UNKNOWN = "unknown"  # Could not reach server
 
     def __init__(
@@ -53,6 +54,10 @@ class SubscriptionStatus:
         messages: list[dict] | None = None,
         kind: str = "",
         name: str = "",
+        tier_slug: str = "",
+        max_seats: int = 1,
+        seat_number: int = 1,
+        expected_arena_account: str = "",
     ):
         self.status = status
         self.message = message
@@ -60,6 +65,10 @@ class SubscriptionStatus:
         self.messages = messages or []
         self.kind = kind  # "subscriber" | "trial" | "" (older servers)
         self.name = name
+        self.tier_slug = tier_slug
+        self.max_seats = max(1, int(max_seats or 1))
+        self.seat_number = max(1, int(seat_number or 1))
+        self.expected_arena_account = str(expected_arena_account or "").strip()
 
     @property
     def is_valid(self) -> bool:
@@ -71,6 +80,16 @@ class SubscriptionStatus:
 
     def __repr__(self) -> str:
         return f"SubscriptionStatus(status={self.status!r}, message={self.message!r})"
+
+
+def _sync_server_expected_arena_account(account_name: str, license_key: str) -> None:
+    """Push or clear the server-assigned Arena account lock for *license_key*."""
+    try:
+        from arenamcp.log_utils import set_server_expected_arena_account
+
+        set_server_expected_arena_account(account_name, license_key=license_key)
+    except Exception:
+        pass
 
 
 def check_subscription(license_key: str, force: bool = False) -> SubscriptionStatus:
@@ -96,6 +115,7 @@ def check_subscription(license_key: str, force: bool = False) -> SubscriptionSta
     if not force:
         cached = _load_cache(license_key)
         if cached:
+            _sync_server_expected_arena_account(cached.expected_arena_account, license_key)
             return cached
 
     # Call the API
@@ -122,7 +142,12 @@ def check_subscription(license_key: str, force: bool = False) -> SubscriptionSta
             messages=data.get("messages", []),
             kind=data.get("kind", ""),
             name=data.get("name", ""),
+            tier_slug=data.get("tier_slug", ""),
+            max_seats=data.get("max_seats", 1),
+            seat_number=data.get("seat_number", 1),
+            expected_arena_account=data.get("expected_arena_account", ""),
         )
+        _sync_server_expected_arena_account(result.expected_arena_account, license_key)
         _save_cache(license_key, result)
         return result
 
@@ -136,12 +161,24 @@ def check_subscription(license_key: str, force: bool = False) -> SubscriptionSta
                 status=SubscriptionStatus.INVALID,
                 message="Invalid license key.",
             )
+            _sync_server_expected_arena_account("", license_key)
         elif e.code == 402:
             result = SubscriptionStatus(
                 status=SubscriptionStatus.EXPIRED,
                 message=data.get("message") or "Subscription expired. Renew at mtgacoach.com/subscribe",
                 expires_at=data.get("expires_at"),
                 kind=data.get("kind", ""),
+            )
+            _sync_server_expected_arena_account("", license_key)
+        elif e.code == 409:
+            return SubscriptionStatus(
+                status=SubscriptionStatus.CONCURRENT_USE,
+                message=data.get("message") or "This subscription is currently active from another location.",
+                kind=data.get("kind", "") or "subscriber",
+                name=data.get("name", ""),
+                tier_slug=data.get("tier_slug", ""),
+                max_seats=data.get("max_seats", 1),
+                seat_number=data.get("seat_number", 1),
             )
         else:
             result = SubscriptionStatus(
@@ -157,6 +194,7 @@ def check_subscription(license_key: str, force: bool = False) -> SubscriptionSta
         cached = _load_cache(license_key, ignore_ttl=True)
         if cached and cached.is_valid:
             logger.info("Using expired subscription cache (server unreachable)")
+            _sync_server_expected_arena_account(cached.expected_arena_account, license_key)
             return cached
         return SubscriptionStatus(
             status=SubscriptionStatus.UNKNOWN,
@@ -245,6 +283,13 @@ def describe_access(
         trial_expires_at
     )
 
+    if st == SubscriptionStatus.CONCURRENT_USE:
+        return (
+            "Active elsewhere",
+            "bad",
+            status.message or "This subscription is currently active from another location.",
+            False,
+        )
     if is_trial:
         if st in (SubscriptionStatus.EXPIRED, SubscriptionStatus.INVALID) or (expires and expires <= now):
             return (
@@ -301,6 +346,10 @@ def _load_cache(license_key: str, ignore_ttl: bool = False) -> SubscriptionStatu
             expires_at=data.get("expires_at"),
             kind=data.get("kind", ""),
             name=data.get("name", ""),
+            tier_slug=data.get("tier_slug", ""),
+            max_seats=data.get("max_seats", 1),
+            seat_number=data.get("seat_number", 1),
+            expected_arena_account=data.get("expected_arena_account", ""),
         )
     except Exception:
         return None
@@ -317,12 +366,61 @@ def _save_cache(license_key: str, result: SubscriptionStatus) -> None:
             "expires_at": result.expires_at,
             "kind": result.kind,
             "name": result.name,
+            "tier_slug": result.tier_slug,
+            "max_seats": result.max_seats,
+            "seat_number": result.seat_number,
+            "expected_arena_account": result.expected_arena_account,
             "checked_at": time.time(),
         }
         with open(_SUB_CACHE_FILE, "w") as f:
             json.dump(data, f, indent=2)
     except Exception as e:
         logger.debug(f"Could not cache subscription status: {e}")
+
+
+def send_session_heartbeat(license_key: str) -> dict:
+    """Send a lightweight session lease heartbeat to mtgacoach.com. Never raises."""
+    key = str(license_key or "").strip()
+    if not key:
+        return {"ok": True, "status": "no_key"}
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {key}",
+    }
+    headers.update(get_client_headers())
+    try:
+        from arenamcp.cloud_sync import _current_arena_account_hash
+
+        acct_hash = _current_arena_account_hash()
+        if acct_hash:
+            headers["X-Arena-Account-Id"] = acct_hash
+    except Exception:
+        pass
+    req = urllib.request.Request(
+        f"{SUBSCRIPTION_BASE}/v1/session/heartbeat",
+        data=b"{}",
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read() or b"{}")
+        except Exception:
+            body = {}
+        if e.code == 409:
+            return {
+                "ok": False,
+                "status": SubscriptionStatus.CONCURRENT_USE,
+                "message": body.get("message")
+                or "This subscription is currently active from another location.",
+            }
+        return {"ok": True, "status": f"http_{e.code}"}
+    except Exception as exc:
+        logger.debug(f"Session heartbeat skipped: {exc}")
+        return {"ok": True, "status": "unreachable"}
 
 
 # ── Free trial provisioning ──────────────────────────────────────────────

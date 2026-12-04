@@ -15,7 +15,7 @@ on:
         options: [master, stable]
         default: master
       version:
-        description: Existing v4.0.x tag matching a published master build (stable only)
+        description: Existing v4.1.x tag matching a published master build (stable only)
         required: false
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"

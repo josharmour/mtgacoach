@@ -8,13 +8,21 @@ logger = logging.getLogger(__name__)
 
 _AUTH_RESPONSE_BYTES = b"authenticateResponse"
 _AUTH_CLIENT_ID_RE = re.compile(r'"authenticateResponse"\s*:\s*\{[^}]*"clientId"\s*:\s*"([^"]+)"')
+_AUTH_SCREEN_NAME_RE = re.compile(r'"authenticateResponse"\s*:\s*\{[^}]*"screenName"\s*:\s*"([^"]+)"')
 _LOGIN_MARKER = "[Accounts - Login] Logged in successfully"
+_LOGIN_DISPLAY_NAME_MARKER = "[Accounts - Login] Logged in successfully. Display Name: "
+_LOGOUT_MARKER = "[Accounts - Logout]"
+_ACCOUNT_NAME_BYTES = (b"Display Name:", b"authenticateResponse", b"[Accounts - Logout]")
 _SCAN_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming window (avoids loading 200+ MB logs into RAM)
 _SCAN_OVERLAP_BYTES = 8192
 
 _PLAYER_ID_CACHE_LOCK = threading.Lock()
 # (path, st_ino, st_dev, scanned_offset, st_mtime_ns, client_id)
 _PLAYER_ID_CACHE: tuple[str, int, int, int, int, str | None] | None = None
+
+_ACCOUNT_NAME_CACHE_LOCK = threading.Lock()
+# (path, st_ino, st_dev, scanned_offset, st_mtime_ns, account_name)
+_ACCOUNT_NAME_CACHE: tuple[str, int, int, int, int, str | None] | None = None
 
 
 def _resolve_player_log_path() -> str:
@@ -261,6 +269,238 @@ def get_local_player_id():
         logger.error(f"Error scanning for local player ID: {e}")
 
     return None
+
+
+def _extract_account_name_from_text(content: str) -> tuple[bool, str | None]:
+    """Return ``(found_event, account_name)`` for the latest local login/logout in *content*.
+
+    ``found_event`` is True when a login, authenticateResponse screenName, or
+    logout marker appears; on logout ``account_name`` is ``None`` so callers
+    clear any cached previous login.
+    """
+    best_pos = -1
+    best_name: str | None = None
+
+    pos = content.rfind(_LOGOUT_MARKER)
+    if pos > best_pos:
+        best_pos = pos
+        best_name = None
+
+    pos = content.rfind(_LOGIN_DISPLAY_NAME_MARKER)
+    if pos > best_pos:
+        tail = content[pos + len(_LOGIN_DISPLAY_NAME_MARKER) :]
+        line_val = tail.splitlines()[0].strip() if tail else ""
+        if line_val:
+            best_pos = pos
+            best_name = line_val
+
+    for match in _AUTH_SCREEN_NAME_RE.finditer(content):
+        if match.start() > best_pos:
+            val = match.group(1).strip()
+            if val:
+                best_pos = match.start()
+                best_name = val
+
+    return (best_pos != -1), best_name
+
+
+def _scan_account_name_range(path: str, start_offset: int, end_offset: int) -> tuple[bool, str | None]:
+    """Scan ``[start_offset, end_offset)`` backwards in bounded binary chunks for local login name."""
+    if end_offset <= start_offset:
+        return False, None
+    with open(path, "rb") as f:
+        pos = end_offset
+        trailing = b""
+        while pos > start_offset:
+            read_start = max(start_offset, pos - _SCAN_CHUNK_BYTES)
+            f.seek(read_start)
+            chunk = f.read(pos - read_start)
+            window = chunk + trailing
+            if any(marker in window for marker in _ACCOUNT_NAME_BYTES):
+                text = window.decode("utf-8", errors="ignore")
+                found, name = _extract_account_name_from_text(text)
+                if found:
+                    return True, name
+            trailing = chunk[:_SCAN_OVERLAP_BYTES]
+            pos = read_start
+    return False, None
+
+
+def get_local_account_name(log_path: str | None = None) -> str | None:
+    """Return the currently signed-in local Arena display/screen name from Player.log.
+
+    Stat-cached with incremental tail scanning so mid-session account switches
+    or logouts are detected immediately in <1 ms without re-reading large logs.
+    """
+    global _ACCOUNT_NAME_CACHE
+
+    path = log_path or PLAYER_LOG_PATH
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+
+    size = st.st_size
+    mtime_ns = st.st_mtime_ns
+    ino = getattr(st, "st_ino", 0)
+    dev = getattr(st, "st_dev", 0)
+
+    with _ACCOUNT_NAME_CACHE_LOCK:
+        cached = _ACCOUNT_NAME_CACHE
+        if cached is not None:
+            c_path, c_ino, c_dev, c_off, c_mtime, c_name = cached
+            same_file = c_path == path and c_ino == ino and c_dev == dev
+            if same_file and size == c_off and mtime_ns == c_mtime:
+                return c_name
+        else:
+            same_file = False
+            c_off = 0
+            c_name = None
+
+    try:
+        if same_file and size > c_off:
+            delta_start = max(0, c_off - _SCAN_OVERLAP_BYTES)
+            found, name = _scan_account_name_range(path, delta_start, size)
+            result = name if found else c_name
+        else:
+            found, name = _scan_account_name_range(path, 0, size)
+            result = name if found else None
+
+        with _ACCOUNT_NAME_CACHE_LOCK:
+            _ACCOUNT_NAME_CACHE = (path, ino, dev, size, mtime_ns, result)
+        return result
+    except Exception as e:
+        logger.debug(f"Error scanning for local Arena account name: {e}")
+        return None
+
+
+_SERVER_EXPECTED_ARENA_ACCOUNT: tuple[str, str] | None = None
+_SUB_CACHE_EXPECTED_LOCK = threading.Lock()
+_SUB_CACHE_EXPECTED: tuple[str, int, str, str] | None = None
+
+
+def set_server_expected_arena_account(account_name: str, license_key: str | None = None) -> None:
+    """Cache the server-assigned expected Arena account for a specific license key."""
+    global _SERVER_EXPECTED_ARENA_ACCOUNT, _SUB_CACHE_EXPECTED
+    acct = str(account_name or "").strip()
+    if license_key is None:
+        key = ""
+        try:
+            from arenamcp.settings import get_settings
+
+            key = str(get_settings().get("license_key", "") or "").strip()
+        except Exception:
+            key = ""
+    else:
+        key = str(license_key or "").strip()
+    if not key and not acct:
+        _SERVER_EXPECTED_ARENA_ACCOUNT = None
+    else:
+        _SERVER_EXPECTED_ARENA_ACCOUNT = (key, acct)
+    with _SUB_CACHE_EXPECTED_LOCK:
+        _SUB_CACHE_EXPECTED = None
+
+
+def get_expected_arena_account() -> str:
+    """Return the configured expected Arena account name, or '' if unrestricted.
+
+    Checks ``MTGACOACH_EXPECTED_ARENA_ACCOUNT`` first, then settings key
+    ``expected_arena_account``, then any server-pushed seat lock matching the
+    currently active license key (in-memory or stat-cached from
+    ``subscription_cache.json``).
+    """
+    global _SUB_CACHE_EXPECTED
+    env_val = os.environ.get("MTGACOACH_EXPECTED_ARENA_ACCOUNT", "").strip()
+    if env_val:
+        return env_val
+    current_key = ""
+    try:
+        from arenamcp.settings import get_settings
+
+        settings = get_settings()
+        val = settings.get("expected_arena_account", "")
+        if val and str(val).strip():
+            return str(val).strip()
+        current_key = str(settings.get("license_key", "") or "").strip()
+    except Exception:
+        pass
+    if _SERVER_EXPECTED_ARENA_ACCOUNT is not None:
+        cached_key, cached_acct = _SERVER_EXPECTED_ARENA_ACCOUNT
+        if cached_key == current_key:
+            return cached_acct
+    if not current_key:
+        return ""
+    try:
+        from arenamcp.subscription import _SUB_CACHE_FILE
+
+        cache_path = str(_SUB_CACHE_FILE)
+        st = os.stat(cache_path)
+        mtime_ns = st.st_mtime_ns
+        with _SUB_CACHE_EXPECTED_LOCK:
+            cached = _SUB_CACHE_EXPECTED
+            if (
+                cached is not None
+                and cached[0] == cache_path
+                and cached[1] == mtime_ns
+                and cached[2] == current_key
+            ):
+                return cached[3]
+        data = json.loads(_SUB_CACHE_FILE.read_text(encoding="utf-8"))
+        if str(data.get("license_key") or "").strip() == current_key:
+            expected = str(data.get("expected_arena_account") or "").strip()
+        else:
+            expected = ""
+        with _SUB_CACHE_EXPECTED_LOCK:
+            _SUB_CACHE_EXPECTED = (cache_path, mtime_ns, current_key, expected)
+        return expected
+    except Exception:
+        return ""
+
+
+def arena_account_matches_expected(observed: str | None, expected: str | None) -> bool:
+    """Compare an observed Arena display name against an expected account name.
+
+    Case-insensitive. When *expected* has no ``#digits`` discriminator (e.g.
+    ``armour``), it also matches ``armour#12345``, while strictly distinguishing
+    different base names (e.g. ``armour`` vs ``armour.tv``).
+    """
+    exp = " ".join(str(expected or "").split()).casefold()
+    if not exp:
+        return True
+    obs = " ".join(str(observed or "").split()).casefold()
+    if not obs:
+        return True
+    if obs == exp:
+        return True
+    if "#" not in exp and "#" in obs:
+        return obs.split("#", 1)[0].strip() == exp
+    return False
+
+
+def expected_arena_account_mismatch(
+    observed_name: str | None = None,
+    *,
+    expected: str | None = None,
+    log_path: str | None = None,
+) -> str | None:
+    """Return a user-facing mismatch message if Arena is signed into the wrong account.
+
+    Returns ``None`` when no expected account is configured, when no signed-in
+    Arena account has been observed yet, or when the observed account matches.
+    """
+    exp = (expected if expected is not None else get_expected_arena_account()).strip()
+    if not exp:
+        return None
+    obs = (
+        str(observed_name).strip()
+        if observed_name is not None
+        else str(get_local_account_name(log_path) or "").strip()
+    )
+    if not obs:
+        return None
+    if arena_account_matches_expected(obs, exp):
+        return None
+    return f"Wrong Arena account signed in: expected '{exp}', saw '{obs}'. Sign into '{exp}' to resume."
 
 
 def get_seat_mapping():

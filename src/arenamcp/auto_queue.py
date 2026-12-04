@@ -1011,6 +1011,17 @@ class AutoQueueNavigator:
         with self._lock:
             if not self.enabled or not self.active:
                 return False
+            try:
+                from arenamcp.log_utils import expected_arena_account_mismatch
+
+                mismatch = expected_arena_account_mismatch()
+            except Exception:
+                mismatch = None
+            if mismatch:
+                if self.paused_reason != mismatch:
+                    logger.warning("Auto-queue paused: %s", mismatch)
+                    self._pause(mismatch, retry=False)
+                return True
             if self._new_match(state):
                 self._handoff()
                 return False
