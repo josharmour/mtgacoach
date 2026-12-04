@@ -311,6 +311,7 @@ class AutopilotEngine(
         # Retry suppression for actions that failed to advance the GRE state
         self._blocked_action_keys: set[tuple[Any, ...]] = set()
         self._blocked_action_window_sig: tuple[Any, ...] | None = None
+        self._blocked_action_match_key: tuple[Any, ...] | None = None
         # Bug-report dedup for repeated failures in the same priority window.
         self._reported_bridge_bug_keys: set[tuple[Any, ...]] = set()
         self._reported_bridge_bug_window_sig: tuple[Any, ...] | None = None
@@ -1587,14 +1588,36 @@ class AutopilotEngine(
         self._state = AutopilotState.IDLE
 
     def _refresh_blocked_action_window(self, game_state: dict[str, Any]) -> None:
-        """Reset blocked-action suppression when the priority window changes.
+        """Reset blocked-action suppression when the priority window or match changes.
 
-        Actions that have hit the persistent-failure threshold survive the
-        reset — see #231. Without this, an action that the bridge can't
-        handle (e.g. a SelectTargets sub-type with no bridge serializer)
-        keeps getting retried every time MTGA re-issues the same logical
-        decision with a new gameStateId, locking up gameplay.
+        Actions that have hit the persistent-failure threshold survive window
+        resets within the same match — see #231. Without this, an action that
+        the bridge can't handle (e.g. a SelectTargets sub-type with no bridge
+        serializer) keeps getting retried every time MTGA re-issues the same
+        logical decision with a new gameStateId, locking up gameplay.
+        Match/game boundaries always wipe persistent failure counts so a prior
+        game can never poison a fresh match.
         """
+        match_id = game_state.get("match_id")
+        if match_id:
+            curr_game = game_state.get("game_number")
+            prev_key = getattr(self, "_blocked_action_match_key", None)
+            if prev_key is not None:
+                prev_match, prev_game = prev_key
+                match_changed = match_id != prev_match
+                # Only treat game_number change as a new Bo3 game when both
+                # sides are non-None/truthy (early snapshots can have None -> 1).
+                game_changed = bool(prev_game and curr_game and curr_game != prev_game)
+                if match_changed or game_changed:
+                    self._blocked_action_keys.clear()
+                    self._persistent_failure_counts.clear()
+                    self._blocked_action_window_sig = None
+                    self._blocked_action_match_key = (match_id, curr_game)
+                elif curr_game and not prev_game:
+                    self._blocked_action_match_key = (match_id, curr_game)
+            else:
+                self._blocked_action_match_key = (match_id, curr_game)
+
         sig = self._priority_window_signature(game_state)
         if sig != self._blocked_action_window_sig:
             self._blocked_action_window_sig = sig
@@ -1647,6 +1670,31 @@ class AutopilotEngine(
             sorted((name.lower(), amount) for name, amount in (action.distribution or {}).items())
         )
 
+        # Generic flow/UI buttons (click_button | done, pass, resolve) carry no
+        # card/instance identity and are reused across completely unrelated
+        # windows (e.g. SelectN, DeclareAttackers, DeclareBlockers). Scope their
+        # block key to the logical decision window (excluding gameStateId) so
+        # a repeated failure still breaks loops in one stuck prompt without
+        # poisoning future combat steps or turns.
+        window_scope: tuple[Any, ...] = ()
+        if action.action_type in (
+            ActionType.CLICK_BUTTON,
+            ActionType.PASS_PRIORITY,
+            ActionType.RESOLVE,
+        ):
+            turn = game_state.get("turn", {}) or {}
+            rtype = self._normalize_request_type(
+                game_state.get("_bridge_request_type")
+                or game_state.get("_bridge_request_class")
+                or game_state.get("pending_decision")
+            )
+            window_scope = (
+                turn.get("turn_number", 0),
+                turn.get("phase", ""),
+                turn.get("step", ""),
+                rtype,
+            )
+
         return (
             action.action_type.value,
             instance_id,
@@ -1661,6 +1709,7 @@ class AutopilotEngine(
             action.modal_index,
             action.numeric_value,
             action.play_or_draw.lower() if action.play_or_draw else "",
+            window_scope,
         )
 
     def _mark_action_blocked(self, action: GameAction, game_state: dict[str, Any], reason: str) -> None:
@@ -3144,6 +3193,10 @@ class AutopilotEngine(
         self._current_plan = None
         self._given_up_semantics = None
         self._given_up_window_sig = None
+        self._blocked_action_keys.clear()
+        self._persistent_failure_counts.clear()
+        self._blocked_action_window_sig = None
+        self._blocked_action_match_key = None
         self._state = AutopilotState.IDLE
         if hasattr(self, "_progress_guard"):
             self._progress_guard.reset()
@@ -3402,6 +3455,9 @@ class AutopilotEngine(
                 self._self_cancelled_payment_budgets = {}
                 self._last_typed_play = None
                 self._runaway_tripped_turn = None
+                self._blocked_action_keys.clear()
+                self._persistent_failure_counts.clear()
+                self._blocked_action_window_sig = None
                 self._request_tracker.reset()
                 if hasattr(self, "_blind_select_n_auto_responded"):
                     self._blind_select_n_auto_responded.clear()
@@ -4730,9 +4786,20 @@ class AutopilotEngine(
                     # request. If the blocked action is a pass/resolve the GRE
                     # won't accept here, submit a typed safe default instead of
                     # halting the turn forever.
-                    if action.action_type in (
-                        ActionType.PASS_PRIORITY,
-                        ActionType.RESOLVE,
+                    is_passive_confirm_click = (
+                        action.action_type == ActionType.CLICK_BUTTON
+                        and (action.card_name or "").strip().lower()
+                        in ("", "done", "pass", "resolve", "skip", "no blocks")
+                        and self._normalize_request_type(
+                            game_state.get("_bridge_request_type")
+                            or game_state.get("_bridge_request_class")
+                            or game_state.get("pending_decision")
+                        )
+                        != "DeclareAttackers"
+                    )
+                    if (
+                        action.action_type in (ActionType.PASS_PRIORITY, ActionType.RESOLVE)
+                        or is_passive_confirm_click
                     ) and self._is_non_passable_interactive(game_state):
                         net = self._try_interactive_safe_default(game_state, trigger)
                         if net:

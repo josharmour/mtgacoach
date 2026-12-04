@@ -278,13 +278,22 @@ def effect_mentions_harm(oracle: str) -> bool:
 # Wording that can help what an effect targets: the mirror of _TARGET_HARM. It
 # never classifies; it only vetoes keeping a pick of an opponent's permanent
 # (or player) when the effect's polarity is unknown and the text could buff it.
+# Controller-side draw/lifegain ("You draw a card", "Draw a card", "You gain 2
+# life") helps the caster, not the target — e.g. Urza's/Mishra's Bauble ("Look
+# at ... target player's hand. You draw a card..."). Third-person draws and
+# life gain ("target player draws", "its controller draws", "each draw") still
+# veto picking an opposing target.
 _TARGET_BENEFIT = re.compile(
     r"\+(?:\d+|x)/\+(?:\d+|x)|\+1/\+1 counters?"
     r"|\b(?:gains?|has|have)\b[^.]*?\b(?:hexproof|indestructible|shroud|flying|lifelink|vigilance|trample"
     r"|haste|first strike|double strike|protection|ward|menace|reach|deathtouch)\b"
     r"|\b(?:has|have|gains?) [\"“]"
     r"|\buntap\b|\brole token\b|\bearthbend\b|\bphases? out\b"
-    r"|\bdraws?\b|\bgains? (?:\d+ |x )?life\b|\bits controller (?:adds|gains|draws|creates)\b"
+    r"|\bdraws\b"
+    r"|\b(?:players|each|they)\s+(?:may\s+)?(?:draw\b|gain\b[^.;]*?\blife\b)"
+    r"|\b(?:target|that|each|chosen)\s+(?:player|opponent)\b(?:(?!\byou\b)[^.;])*?\bmay\s+(?:draw\b|gain\b[^.;]*?\blife\b)"
+    r"|\bgains\b[^.;]*?\blife\b"
+    r"|\b(?:its|their|(?:that|target)\s+\w+(?:['’]s)?)\s+controller\b[^.;]*?\b(?:may\s+)?(?:adds?|gains?|draws?|creates?)\b"
 )
 
 

@@ -933,6 +933,7 @@ class Release:
     target_id: int
     damage: int
     why: str
+    kick: bool = False
 
 
 @dataclass
@@ -972,6 +973,88 @@ def _most_face(options: list[tuple[Any, dict, int]], mana: int) -> list[tuple[An
             if key > best[0]:
                 best = (key, list(subset))
     return best[1]
+
+
+_KICKER_MANA_LINE_RE = re.compile(r"\bkicker\s+((?:\{[^}]+\})+)", re.IGNORECASE)
+_GENERIC_PIP_RE = re.compile(r"^\{o?\d+\}$", re.IGNORECASE)
+_KICKED_FACE_DMG_RE = re.compile(
+    r"\bif this spell was kicked\b[^.;\n]*?\bdeals?\s+(\d+)\s+damage"
+    r"(?:\s+to\s+(?:any target|target player or planeswalker|target player|target opponent|each opponent))?"
+    r"\s+instead\b",
+    re.IGNORECASE,
+)
+
+
+def _kicked_face_variant(card: dict, mana: int, base_face: int) -> tuple[int, int] | None:
+    """Return ``(total_cost, kicked_damage)`` for a generic-kicker face-burn spell when affordable.
+
+    Only explicit ``Kicker {N}`` (generic mana only, so Arena's ``payable=True``
+    on the base cast already proves colored pips) paired with an explicit
+    ``if this spell was kicked ... deals N damage instead`` clause qualifies.
+    Non-kicker conditional ``instead`` spells (Galvanic Blast, Slaying Fire,
+    Brimstone Volley) and colored kickers whose extra pips aren't verified here
+    are excluded.
+    """
+    if base_face <= 0:
+        return None
+    oracle = _text(card)
+    kicker_match = _KICKER_MANA_LINE_RE.search(oracle)
+    if kicker_match is None:
+        return None
+    symbols = re.findall(r"\{[^}]+\}", kicker_match.group(1))
+    if not symbols or not all(_GENERIC_PIP_RE.match(sym) for sym in symbols):
+        return None
+    kicked_dmgs = [int(n) for n in _KICKED_FACE_DMG_RE.findall(oracle)]
+    if not kicked_dmgs:
+        return None
+    kicked_dmg = max(kicked_dmgs)
+    if kicked_dmg <= base_face:
+        return None
+    from arenamcp.decision_memory import _cmc
+
+    total_cost = _cost(card) + _cmc(kicker_match.group(1))
+    if total_cost > mana:
+        return None
+    return (total_cost, kicked_dmg)
+
+
+def _most_face_with_kicker(
+    options: list[tuple[Any, dict, int]], mana: int
+) -> list[tuple[Any, dict, int, int, bool]]:
+    """Like :func:`_most_face`, including affordable generic-kicker face-burn variants.
+
+    Uses O(n * mana) 0/1 multiple-choice knapsack DP so large hands never blow up.
+    Returns ``[(option, card, cost_used, damage, kicked), ...]``.
+    """
+    # dp[spent] = (total_dmg, picked)
+    dp: dict[int, tuple[int, list[tuple[Any, dict, int, int, bool]]]] = {0: (0, [])}
+    for option, card, face in options:
+        variants: list[tuple[int, int, bool]] = [(_cost(card), face, False)]
+        kicked = _kicked_face_variant(card, mana, face)
+        if kicked is not None:
+            variants.append((kicked[0], kicked[1], True))
+        next_dp = dict(dp)
+        for spent, (dmg_so_far, picked) in dp.items():
+            for need, dmg, is_kicked in variants:
+                new_spent = spent + need
+                if new_spent > mana:
+                    continue
+                new_dmg = dmg_so_far + dmg
+                prev = next_dp.get(new_spent)
+                if prev is None or new_dmg > prev[0]:
+                    next_dp[new_spent] = (new_dmg, [*picked, (option, card, need, dmg, is_kicked)])
+        dp = next_dp
+
+    best_key = (0, 0)
+    best_picked: list[tuple[Any, dict, int, int, bool]] = []
+    for spent, (total_dmg, picked) in dp.items():
+        if not picked:
+            continue
+        key = (total_dmg, -spent)
+        if key > best_key:
+            best_key = key
+            best_picked = picked
+    return best_picked
 
 
 def end_step_release(decision: Any, state: dict) -> EndStepPlan | None:
@@ -1018,12 +1101,13 @@ def end_step_release(decision: Any, state: dict) -> EndStepPlan | None:
     if not candidates:
         return None
     mana = mana_available(state)
-    lethal = _most_face([(o, c, f) for o, c, _n, f, _b in candidates if f], mana)
-    if lethal and sum(f for _o, _c, f in lethal) >= life:
-        option, card, damage = max(lethal, key=lambda item: (_cost(item[1]), item[2]))
+    lethal = _most_face_with_kicker([(o, c, f) for o, c, _n, f, _b in candidates if f], mana)
+    if lethal and sum(d for _o, _c, _u, d, _k in lethal) >= life:
+        total = sum(d for _o, _c, _u, d, _k in lethal)
+        option, card, _used, damage, kick = max(lethal, key=lambda item: (item[2], item[3]))
         name = str(card.get("name") or option.label)
-        why = f"{sum(f for _o, _c, f in lethal)} face damage now is lethal (they are at {life})"
-        return EndStepPlan(Release(option.option_id, name, "opponent", 0, damage, why), [], damage)
+        why = f"{total} face damage now is lethal (they are at {life})"
+        return EndStepPlan(Release(option.option_id, name, "opponent", 0, damage, why, kick=kick), [], total)
 
     step, best = None, None
     try:

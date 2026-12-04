@@ -6393,6 +6393,8 @@ class ActionPlanner(_ActionLegalityMixin):
         marked = self._state_with_our_burn_marks(game_state)
         if decision.request_type == "SelectTargets":
             return decision, self._release_target_pick(decision, marked)
+        if decision.request_type == "CastingTimeOptions":
+            return decision, self._release_kicker_pick(decision, marked)
         if decision.request_type != "ActionsAvailable":
             return decision, []
         from dataclasses import replace
@@ -7616,6 +7618,7 @@ class ActionPlanner(_ActionLegalityMixin):
                 "card": pick.name,
                 "line_target": pick.target,
                 "line_target_id": pick.target_id,
+                "kick": bool(pick.kick),
             }
             self._last_decision_option_ids = [pick.option_id]
             self._last_decision_reasoning = f"End-step release: {pick.name} at {where}: {pick.why}."
@@ -7675,6 +7678,39 @@ class ActionPlanner(_ActionLegalityMixin):
         }
         logger.info("End-step release: %s at %s (%s)", intent["card"], where, wanted)
         return [wanted]
+
+    def _release_kicker_pick(self, decision: Any, game_state: dict[str, Any]) -> list[str]:
+        """The kicker step of an end-step release: pay the kicker when the release chose kicked lethal."""
+        intent = self._cast_intent_for(decision)
+        if intent is None:
+            raw = getattr(self, "_cast_intent", None)
+            if raw and time.monotonic() - raw["at"] <= self._CAST_INTENT_TTL_S:
+                from arenamcp.casting_options import casting_spell
+
+                spell_name = str(casting_spell(decision, game_state).get("name") or "").strip().casefold()
+                if spell_name and spell_name == str(raw.get("card") or "").casefold():
+                    intent = raw
+        if not intent or intent.get("policy") != "end_step_release" or not intent.get("kick"):
+            return []
+        for option in getattr(decision, "options", ()) or ():
+            if (
+                (option.meta or {}).get("choiceKind") == "kicker"
+                and option.payable is not False
+                and decision.selection_is_valid([option.option_id])
+            ):
+                self._last_decision_option_ids = [option.option_id]
+                self._last_decision_reasoning = (
+                    f"End-step release: kicking {intent['card']} for lethal face damage."
+                )
+                self._last_decision_trace = {
+                    "policy": "end_step_release",
+                    "validated_ids": [option.option_id],
+                    "card": intent["card"],
+                    "kick": True,
+                }
+                logger.info("End-step release: kicking %s (%s)", intent["card"], option.option_id)
+                return [option.option_id]
+        return []
 
     def _instant_timing_note(self, decision: Any, game_state: dict[str, Any]) -> str:
         """The typed prompt's word on burn timing, or ''.
@@ -10374,6 +10410,7 @@ class ActionPlanner(_ActionLegalityMixin):
                 "said": " ".join(str(reasoning or "").split()[: self._MEMORY_REASONING_WORDS]),
                 "line_target": release["line_target"],
                 "line_target_id": release["line_target_id"],
+                "kick": bool(release.get("kick")),
                 "at": time.monotonic(),
                 "policy": "end_step_release",
             }
