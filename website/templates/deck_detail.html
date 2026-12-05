@@ -4,8 +4,8 @@
 {% block description %}{{ deck.format | title }} deck by {{ deck.author_name or 'Coach Player' }} on mtgacoach.com.{% endblock %}
 
 {% block head %}
-    <link rel="stylesheet" href="/static/css/profile.css?v=5">
-    <script src="/static/js/profile.js?v=5" defer></script>
+    <link rel="stylesheet" href="/static/css/profile.css?v=10">
+    <script src="/static/js/profile.js?v=10" defer></script>
 {% endblock %}
 
 {% block nav %}
@@ -20,11 +20,19 @@
      class="wrap profile-shell"
      data-page="deck_detail"
      data-csrf="{{ csrf_token }}"
-     data-deck-id="{{ deck.id }}">
+     data-deck-id="{{ deck.id }}"
+     data-deck-name="{{ deck.name }}"
+     data-deck-format="{{ deck.format }}">
 
     <header class="profile-hero">
         <div>
-            <p class="kicker">{{ deck.format | title }} {% if deck.archetype %}&middot; {{ deck.archetype }}{% endif %}</p>
+            <p class="kicker">
+                {{ deck.format | title }}
+                {% if deck.archetype %}&middot; {{ deck.archetype }}{% endif %}
+                {% if deck.legality %}
+                    <span id="detail-legality-pill" class="legality-pill {{ 'good' if deck.legality.tone == 'good' else ('bad' if deck.legality.tone == 'bad' else 'warn') }}">{{ deck.legality.pill_label }}</span>
+                {% endif %}
+            </p>
             <h1 id="detail-deck-name">{{ deck.name }}</h1>
             {% if not is_source and canonical and canonical.canonical_name %}
             <p class="muted small" id="detail-canonical-meta">
@@ -66,9 +74,11 @@
             <button type="button" class="button" id="detail-copy-btn">Copy Arena Export</button>
             {% if signed_in %}
                 {% if is_owner %}
+                    <button type="button" class="button" id="detail-show-mods-btn" data-deck-id="{{ deck.id }}">Show Modifications</button>
                     <button type="button" class="button" id="detail-rename-btn" data-deck-id="{{ deck.id }}" data-deck-name="{{ deck.name }}" data-canonical-name="{{ canonical.canonical_name if canonical else deck.name }}" data-is-canonical-owner="{{ '1' if (canonical and canonical.is_canonical_owner) else '0' }}">{% if canonical and canonical.is_canonical_owner %}Rename{% else %}Set Nickname{% endif %}</button>
                     <button type="button" class="button primary" id="detail-queue-btn" data-deck-id="{{ deck.id }}">Send to Coach &amp; Arena</button>
                 {% else %}
+                    <button type="button" class="button accent" id="detail-adapt-btn" data-deck-id="{{ deck.id }}">Adapt to My Collection (0 WC)</button>
                     <button type="button" class="button" id="detail-save-profile-btn" data-deck-id="{{ deck.id }}">Add to My Profile</button>
                     <button type="button" class="button primary" id="detail-clone-btn" data-deck-id="{{ deck.id }}">Add &amp; Send to Coach / Arena</button>
                 {% endif %}
@@ -79,6 +89,53 @@
     </header>
 
     <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+    {% if deck.revision_progression and deck.revision_progression.has_progression %}
+    <div id="detail-revision-progression" class="cost-banner">
+        <strong>Revision Progression:</strong> {{ deck.revision_progression.summary_text }}
+    </div>
+    {% else %}
+    <div id="detail-revision-progression" class="cost-banner" hidden></div>
+    {% endif %}
+
+    {% if signed_in and is_owner %}
+    <article id="detail-modifications-panel" class="panel-card modifications-panel">
+        <div class="toolbar">
+            <div>
+                <h2 id="detail-mod-deck-name">Show Modifications — {{ deck.name }}</h2>
+                {% if deck.legality %}
+                    <span id="detail-mod-legality-pill" class="legality-pill {{ 'good' if deck.legality.tone == 'good' else ('bad' if deck.legality.tone == 'bad' else 'warn') }}">{{ deck.legality.pill_label }}</span>
+                {% else %}
+                    <span id="detail-mod-legality-pill" class="legality-pill warn">Checking…</span>
+                {% endif %}
+            </div>
+        </div>
+        <div class="mod-controls">
+            <div class="mod-goal-wrap">
+                <label for="detail-mod-goal" class="field-label">Tuning Goal (optional)</label>
+                <input id="detail-mod-goal" type="text" maxlength="300" placeholder="e.g. Fix commander legality, lower curve, beat control...">
+            </div>
+            <label class="check-row">
+                <input id="detail-mod-owned-only" type="checkbox" checked>
+                <span>Owned cards only</span>
+            </label>
+            <button type="button" class="button primary small-btn" id="detail-mod-run-btn">Run Coach Review</button>
+        </div>
+        <div id="detail-mod-warning" class="alert-box" hidden></div>
+        <div id="detail-mod-diagnosis" class="cost-banner" hidden></div>
+        <ul id="detail-mod-list" class="mod-list" aria-label="Suggested deck modifications"></ul>
+        <div class="mod-footer">
+            <div id="detail-mod-wc-summary" class="muted small">0 wildcards needed</div>
+            <label id="detail-mod-wc-confirm-row" class="check-row mod-wc-confirm" hidden>
+                <input id="detail-mod-wc-confirm" type="checkbox">
+                <span id="detail-mod-wc-confirm-label">Confirm wildcard spend</span>
+            </label>
+            <button type="button" class="button primary" id="detail-mod-apply-btn">Save &amp; Queue for Arena (In Place)</button>
+        </div>
+    </article>
+    {% elif signed_in %}
+    <section id="detail-adapt-result" class="brew-finish-bar" hidden></section>
+    {% endif %}
 
     {% if performance.community and performance.community.all_time.games > 0 %}
     <h2 class="section-sub">All Pilots Using This Deck ({{ performance.community.pilots }} {{ 'pilot' if performance.community.pilots == 1 else 'pilots' }} &middot; {{ performance.community.copies }} {{ 'copy' if performance.community.copies == 1 else 'copies' }})</h2>
@@ -203,7 +260,7 @@
     <p class="lede small">{{ deck.description }}</p>
     {% endif %}
 
-    <div class="two-col deck-piles-grid">
+    <div id="detail-piles-grid" class="two-col deck-piles-grid">
         {% if deck.commander %}
         <article class="panel-card">
             <h2>Commander</h2>

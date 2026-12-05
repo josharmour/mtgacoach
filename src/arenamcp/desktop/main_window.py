@@ -12,6 +12,7 @@ from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QGuiApplication, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -43,7 +44,13 @@ from .ui_watchdog import UiAnrWatchdog, WatchdogPingBridge
 logger = logging.getLogger(__name__)
 
 
-def _build_page(title: str, body: QWidget, on_back) -> QWidget:
+def _build_page(
+    title: str,
+    body: QWidget,
+    on_back,
+    *,
+    extra_header: QWidget | None = None,
+) -> QWidget:
     """A secondary page: shared header (back + title) above a scrolling body."""
     page = QWidget()
     layout = QVBoxLayout(page)
@@ -59,6 +66,8 @@ def _build_page(title: str, body: QWidget, on_back) -> QWidget:
     heading = QLabel(title)
     heading.setProperty("role", "title")
     header.addWidget(heading, 1)
+    if extra_header is not None:
+        header.addWidget(extra_header)
     layout.addLayout(header)
 
     scroll = QScrollArea()
@@ -115,7 +124,7 @@ class MainWindow(QMainWindow):
         from .limited_preview import LimitedDeckPreview
 
         self._limited_preview = LimitedDeckPreview(self)
-        self._session.limitedDeckPreviewChanged.connect(self._limited_preview.set_preview)
+        self._session.limitedDeckPreviewChanged.connect(self._on_limited_deck_preview)
         self._build_dev_commit_button()
         self._build_access_badge()
         self._apply_window_geometry()
@@ -156,19 +165,90 @@ class MainWindow(QMainWindow):
         open_choose = getattr(self, "_open_choose_better_deck", None)
         if hasattr(self.coach_panel, "choose_deck_requested") and callable(open_choose):
             self.coach_panel.choose_deck_requested.connect(open_choose)
+        if hasattr(self.coach_panel, "limited_builder_requested"):
+            self.coach_panel.limited_builder_requested.connect(self._open_limited_builder)
+
+        container = QWidget(self)
+        self._central_container = container
+        container_layout = QVBoxLayout(container)
+        container_layout.setContentsMargins(0, 0, 0, 0)
+        container_layout.setSpacing(0)
+
+        self._nav_bar = QFrame(container)
+        self._nav_bar.setObjectName("topNavBar")
+        nav_layout = QHBoxLayout(self._nav_bar)
+        nav_layout.setContentsMargins(8, 4, 8, 4)
+        nav_layout.setSpacing(4)
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+
+        self.nav_coach_btn = QPushButton("Coach")
+        self.nav_coach_btn.setObjectName("navCoachButton")
+        self.nav_coach_btn.setToolTip("Live Coach HUD")
+        self.nav_coach_btn.setChecked(True)
+        self.nav_coach_btn.clicked.connect(self._show_coach_view)
+
+        self.nav_decks_btn = QPushButton("Decks")
+        self.nav_decks_btn.setObjectName("navDecksButton")
+        self.nav_decks_btn.setToolTip("My Decks, Build a Deck, Limited 40-Card Builder & Strategy")
+        self.nav_decks_btn.clicked.connect(self._show_decks_view)
+
+        self.nav_history_btn = QPushButton("History")
+        self.nav_history_btn.setObjectName("navHistoryButton")
+        self.nav_history_btn.setToolTip("Match History & Community Leaderboard")
+        self.nav_history_btn.clicked.connect(lambda: self._show_performance_view())
+
+        self.nav_settings_btn = QPushButton("Settings")
+        self.nav_settings_btn.setObjectName("navSettingsButton")
+        self.nav_settings_btn.setToolTip("Setup, License & Repair")
+        self.nav_settings_btn.clicked.connect(self._show_repair_view)
+
+        for btn in (
+            self.nav_coach_btn,
+            self.nav_decks_btn,
+            self.nav_history_btn,
+            self.nav_settings_btn,
+        ):
+            btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            self._nav_group.addButton(btn)
+            nav_layout.addWidget(btn, 1)
 
         self._stack = QStackedWidget()
         self._stack.addWidget(self.coach_panel)  # Index 0
         self._stack.addWidget(_build_page("Setup & Repair", self.repair_tab, self._show_coach_view))  # 1
         self.performance_tab = PerformanceTab()
-        self._stack.addWidget(_build_page("Match History", self.performance_tab, self._show_coach_view))  # 2
+        self._history_page_switcher, self._history_page_perf_btn, self._history_page_lb_btn = (
+            self._build_history_switcher(active="history")
+        )
+        self._stack.addWidget(
+            _build_page(
+                "Match History",
+                self.performance_tab,
+                self._show_coach_view,
+                extra_header=self._history_page_switcher,
+            )
+        )  # 2
         self.decks_tab = DecksTab(session=self._session)
         self._stack.addWidget(_build_page("Decks", self.decks_tab, self._show_coach_view))  # 3
         self.leaderboard_tab = LeaderboardTab(session=self._session)
+        self._lb_page_switcher, self._lb_page_perf_btn, self._lb_page_lb_btn = self._build_history_switcher(
+            active="leaderboard"
+        )
         self._stack.addWidget(
-            _build_page("Leaderboard & Community", self.leaderboard_tab, self._show_coach_view)
+            _build_page(
+                "Leaderboard & Community",
+                self.leaderboard_tab,
+                self._show_coach_view,
+                extra_header=self._lb_page_switcher,
+            )
         )  # 4
-        self.setCentralWidget(self._stack)
+        self._stack.currentChanged.connect(self._sync_nav_bar)
+        self._sync_nav_bar(0)
+
+        container_layout.addWidget(self._nav_bar)
+        container_layout.addWidget(self._stack, 1)
+        self.setCentralWidget(container)
         self._session.adviceReceived.connect(self._on_deck_invitation)
         intervention_sig = getattr(self._session, "deckInterventionRequested", None)
         on_intervention = getattr(self, "_on_deck_intervention", None)
@@ -241,8 +321,6 @@ class MainWindow(QMainWindow):
         # menus only *display* them (text after a tab lands in the shortcut
         # column) instead of registering a second, ambiguous QAction shortcut.
         tools_menu = menu_bar.addMenu("Tools")
-        preview_act = tools_menu.addAction("Draft deck recommendation…")
-        preview_act.triggered.connect(lambda: self._limited_preview.show())
         if os.environ.get("MTGACOACH_DEV_DIRECT_CHALLENGE") == "1":
             from arenamcp.dev_challenge_pair import source_enabled
 
@@ -263,17 +341,8 @@ class MainWindow(QMainWindow):
                         accept.triggered.connect(
                             lambda: self._session.send_command("dev_challenge_verify_offer")
                         )
-        repair_act = tools_menu.addAction("Setup && Repair…")
-        repair_act.triggered.connect(self._show_repair_view)
-        perf_act = tools_menu.addAction("Match History…")
-        perf_act.triggered.connect(lambda: self._show_performance_view())
-        decks_act = tools_menu.addAction("Decks…")
-        decks_act.triggered.connect(self._show_decks_view)
-        lb_act = tools_menu.addAction("Leaderboard && Community…")
-        lb_act.triggered.connect(self._show_leaderboard_view)
-        web_profile_act = tools_menu.addAction("Open mtgacoach.com Profile ↗")
-        web_profile_act.triggered.connect(lambda: self.leaderboard_tab.open_web_profile())
-        tools_menu.addSeparator()
+        if tools_menu.actions():
+            tools_menu.addSeparator()
         advice_act = tools_menu.addAction("Get Advice Now\tF5")
         advice_act.triggered.connect(lambda: self._session.send_command("force_advice"))
         replay_act = tools_menu.addAction("Repeat Last Advice\tF10")
@@ -436,12 +505,21 @@ class MainWindow(QMainWindow):
         gear_menu.addAction(share_logs_act)
         gear_menu.addAction(debug_logging_act)
         gear_menu.addSeparator()
-        gear_menu.addAction(decks_act)
-        gear_menu.addAction(perf_act)
-        gear_menu.addAction(lb_act)
-        gear_menu.addAction(repair_act)
-        gear_menu.addAction(preview_act)
-        gear_menu.addAction(web_profile_act)
+        gear_decks_act = QAction("Decks…", self)
+        gear_decks_act.triggered.connect(self._show_decks_view)
+        gear_perf_act = QAction("Match History…", self)
+        gear_perf_act.triggered.connect(lambda: self._show_performance_view())
+        gear_lb_act = QAction("Leaderboard && Community…", self)
+        gear_lb_act.triggered.connect(self._show_leaderboard_view)
+        gear_repair_act = QAction("Setup && Repair…", self)
+        gear_repair_act.triggered.connect(self._show_repair_view)
+        gear_profile_act = QAction("Open mtgacoach.com Profile ↗", self)
+        gear_profile_act.triggered.connect(lambda: self.leaderboard_tab.open_web_profile())
+        gear_menu.addAction(gear_decks_act)
+        gear_menu.addAction(gear_perf_act)
+        gear_menu.addAction(gear_lb_act)
+        gear_menu.addAction(gear_repair_act)
+        gear_menu.addAction(gear_profile_act)
         gear_menu.addSeparator()
         gear_menu.addAction(advice_act)
         gear_menu.addAction(replay_act)
@@ -649,8 +727,75 @@ class MainWindow(QMainWindow):
             # outside test models. The engine ignores the command for customers.
             self._hotkeys.register("Ctrl+Shift+M", lambda: self._session.send_command("cycle_model"))
 
+    def _build_history_switcher(self, *, active: str) -> tuple[QWidget, QPushButton, QPushButton]:
+        """Compact sub-header switcher toggling Match History [2] and Community Leaderboard [4]."""
+        holder = QWidget()
+        lay = QHBoxLayout(holder)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        group = QButtonGroup(holder)
+        group.setExclusive(True)
+
+        perf_btn = QPushButton("Match History")
+        perf_btn.setCheckable(True)
+        perf_btn.setChecked(active == "history")
+        perf_btn.setProperty("seg", "left")
+        perf_btn.setToolTip("Show local Match History")
+        perf_btn.clicked.connect(lambda: self._show_performance_view())
+
+        lb_btn = QPushButton("Community Leaderboard")
+        lb_btn.setCheckable(True)
+        lb_btn.setChecked(active == "leaderboard")
+        lb_btn.setProperty("seg", "right")
+        lb_btn.setToolTip("Show Community Leaderboard & Profiles")
+        lb_btn.clicked.connect(self._show_leaderboard_view)
+
+        group.addButton(perf_btn)
+        group.addButton(lb_btn)
+        lay.addWidget(perf_btn)
+        lay.addWidget(lb_btn)
+        return holder, perf_btn, lb_btn
+
+    def _sync_nav_bar(self, index: int | None = None) -> None:
+        if index is None and hasattr(self, "_stack"):
+            index = self._stack.currentIndex()
+        btn_map = {
+            0: getattr(self, "nav_coach_btn", None),
+            1: getattr(self, "nav_settings_btn", None),
+            2: getattr(self, "nav_history_btn", None),
+            3: getattr(self, "nav_decks_btn", None),
+            4: getattr(self, "nav_history_btn", None),
+        }
+        target = btn_map.get(index)
+        if target is not None:
+            target.setChecked(True)
+        if hasattr(self, "_history_page_perf_btn") and hasattr(self, "_history_page_lb_btn"):
+            self._history_page_perf_btn.setChecked(True)
+            self._history_page_lb_btn.setChecked(False)
+        if hasattr(self, "_lb_page_perf_btn") and hasattr(self, "_lb_page_lb_btn"):
+            self._lb_page_perf_btn.setChecked(False)
+            self._lb_page_lb_btn.setChecked(True)
+
+    def _on_limited_deck_preview(self, data: dict | None = None) -> None:
+        payload = dict(data) if isinstance(data, dict) else {}
+        load_fn = getattr(self.decks_tab, "load_limited_preview", None)
+        if callable(load_fn):
+            load_fn(payload)
+        self.coach_panel.show_limited_pool_prompt(payload)
+
+    def _open_limited_builder(self, data: dict | None = None) -> None:
+        payload = dict(data) if isinstance(data, dict) else {}
+        self._stack.setCurrentIndex(3)
+        self._sync_nav_bar(3)
+        open_fn = getattr(self.decks_tab, "open_limited_builder", None)
+        if callable(open_fn):
+            open_fn(payload)
+        else:
+            self._show_decks_view()
+
     def _show_coach_view(self) -> None:
         self._stack.setCurrentIndex(0)
+        self._sync_nav_bar(0)
 
     def _show_subtitles_view(self) -> None:
         self._show_coach_view()
@@ -658,20 +803,24 @@ class MainWindow(QMainWindow):
 
     def _show_repair_view(self) -> None:
         self._stack.setCurrentIndex(1)
+        self._sync_nav_bar(1)
 
     def _show_performance_view(self, ladder: str | None = None) -> None:
         self.performance_tab.set_ladder(ladder)
         self._stack.setCurrentIndex(2)
+        self._sync_nav_bar(2)
 
     def _show_decks_view(self) -> None:
         """The Decks page; lists the decks on first open."""
         self._stack.setCurrentIndex(3)
+        self._sync_nav_bar(3)
         if not self.decks_tab._decks:
             self.decks_tab.refresh()
 
     def _show_leaderboard_view(self) -> None:
         """The Community Leaderboard & Web Deck Sync page."""
         self._stack.setCurrentIndex(4)
+        self._sync_nav_bar(4)
         self.leaderboard_tab.refresh()
 
     def _close_intervention_dialogs(self) -> None:
@@ -695,10 +844,17 @@ class MainWindow(QMainWindow):
         # Switch directly to Decks without double-refreshing; open_editor_for_deck refreshes if needed.
         if hasattr(self, "_stack"):
             self._stack.setCurrentIndex(3)
+            self._sync_nav_bar(3)
         self.decks_tab.open_editor_for_deck(
             deck_id=str(info.get("deck_id") or ""),
-            deck_name=str(info.get("deck_name") or ""),
-            format_name=str(info.get("format_name") or ""),
+            deck_name=str(info.get("deck_name") or info.get("name") or ""),
+            format_name=str(
+                info.get("format_name")
+                or info.get("format_label")
+                or info.get("format_key")
+                or info.get("format")
+                or ""
+            ),
             auto_tune=True,
         )
 
@@ -1128,6 +1284,20 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_ui_watchdog") and self._ui_watchdog:
             self._ui_watchdog.stop()
 
+        for child_name in ("decks_tab", "leaderboard_tab", "coach_panel"):
+            child = getattr(self, child_name, None)
+            if child is not None:
+                disconn = getattr(child, "_disconnect_signals", None)
+                if callable(disconn):
+                    try:
+                        disconn()
+                    except Exception:
+                        pass
+                try:
+                    child.close()
+                except Exception:
+                    pass
+
         self._session.shutdown()
         self._hotkeys.unregister_all()
 
@@ -1243,6 +1413,20 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "_ui_watchdog") and self._ui_watchdog:
             self._ui_watchdog.stop()
+
+        for child_name in ("decks_tab", "leaderboard_tab", "coach_panel"):
+            child = getattr(self, child_name, None)
+            if child is not None:
+                disconn = getattr(child, "_disconnect_signals", None)
+                if callable(disconn):
+                    try:
+                        disconn()
+                    except Exception:
+                        pass
+                try:
+                    child.close()
+                except Exception:
+                    pass
 
         self._session.shutdown()
         self._hotkeys.unregister_all()

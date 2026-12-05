@@ -24,6 +24,7 @@ from arenamcp.deck_legality import (
     canonical_format,
     check_deck_legality,
     format_display_name,
+    get_active_banlists,
     normalize_card_name,
 )
 
@@ -190,6 +191,30 @@ def _deterministic_legality_changes(report: LegalityReport) -> list[dict[str, An
                     "add_card": "",
                     "add_grp_id": 0,
                     "count": max(1, int(getattr(issue, "count", 1) or 1)),
+                    "reason": issue.message,
+                    "owned": True,
+                    "rarity": "",
+                    "wildcard_cost": 0,
+                    "source": "legality",
+                    "default_checked": True,
+                }
+            )
+        elif issue.code == "copy_limit" and issue.card_name:
+            is_brawl_fmt = report.format_key in {"competitive_brawl", "brawl", "standardbrawl"}
+            is_restricted_msg = "restricted" in str(issue.message or "").lower()
+            max_allowed = 1 if (is_brawl_fmt or is_restricted_msg) else 4
+            cut_count = max(
+                1, int(getattr(issue, "count", max_allowed + 1) or (max_allowed + 1)) - max_allowed
+            )
+            changes.append(
+                {
+                    "kind": "cut",
+                    "pile": issue.pile or "main",
+                    "cut_card": issue.card_name,
+                    "cut_grp_id": int(issue.grp_id or 0),
+                    "add_card": "",
+                    "add_grp_id": 0,
+                    "count": cut_count,
                     "reason": issue.message,
                     "owned": True,
                     "rarity": "",
@@ -399,13 +424,28 @@ def validate_tune_changes(
     legality_report: LegalityReport,
     card_db: Any = None,
     collection: dict[int, int] | None = None,
+    wildcards: dict[str, int] | None = None,
     owned_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Resolve and verify LLM-proposed changes against card_db, format rules, and collection."""
     in_deck = _deck_name_map(deck, card_db)
     total_copies = _deck_total_copies_by_name(deck, card_db)
+    running_copies = dict(total_copies)
+    running_pile_avail: dict[str, int] = {norm: qty for norm, (_gid, _disp, _pile, qty) in in_deck.items()}
+    remaining_wc: dict[str, int] | None = (
+        {str(k).lower(): max(0, int(v or 0)) for k, v in wildcards.items()}
+        if isinstance(wildcards, dict)
+        else None
+    )
     is_brawl = legality_report.format_key in {"competitive_brawl", "brawl", "standardbrawl"}
     is_comp_brawl = legality_report.format_key == "competitive_brawl"
+    fmt_rules = (get_active_banlists().get("formats") or {}).get(legality_report.format_key) or {}
+    banned_set = {normalize_card_name(x) for x in (fmt_rules.get("banned") or [])}
+    banned_as_cmd_set = {normalize_card_name(x) for x in (fmt_rules.get("banned_as_commander") or [])}
+    restricted_set = {normalize_card_name(x) for x in (fmt_rules.get("restricted") or [])}
+    if is_comp_brawl:
+        banned_set |= set(COMPETITIVE_BRAWL_BANNED_CARDS)
+        banned_as_cmd_set |= set(COMPETITIVE_BRAWL_BANNED_AS_COMMANDER)
     scryfall_fmt = {
         "standard": "standard",
         "alchemy": "alchemy",
@@ -462,20 +502,25 @@ def validate_tune_changes(
             count = 1
 
         cut_gid = 0
+        norm_cut = ""
         if kind in {"cut", "swap", "swap_commander"}:
             norm_cut = normalize_card_name(cut_name)
             if norm_cut not in in_deck:
                 continue
-            cut_gid, cut_name, detected_pile, available_qty = in_deck[norm_cut]
+            cut_gid, cut_name, detected_pile, _initial_qty = in_deck[norm_cut]
+            available_qty = running_pile_avail.get(norm_cut, 0)
             if kind == "swap_commander":
                 if norm_cut not in cmd_norms:
                     continue
                 pile = "command_zone"
             else:
+                if available_qty <= 0:
+                    continue
                 pile = detected_pile
-                count = min(count, max(1, available_qty))
+                count = min(count, available_qty)
 
         add_gid = 0
+        norm_add = ""
         rarity = ""
         owned = True
         wildcard_cost = 0
@@ -483,13 +528,9 @@ def validate_tune_changes(
             norm_add = normalize_card_name(add_name)
             if not norm_add:
                 continue
-            if is_comp_brawl and norm_add in COMPETITIVE_BRAWL_BANNED_CARDS:
+            if norm_add in banned_set:
                 continue
-            if (
-                kind == "swap_commander"
-                and is_comp_brawl
-                and norm_add in COMPETITIVE_BRAWL_BANNED_AS_COMMANDER
-            ):
+            if kind == "swap_commander" and norm_add in banned_as_cmd_set:
                 continue
 
             if kind == "swap_commander" and norm_add in in_deck:
@@ -509,10 +550,13 @@ def validate_tune_changes(
             rarity = str(getattr(info, "rarity", "") or "").lower()
 
             # Check Scryfall format legality when populated
+            legalities = getattr(info, "legalities", None) or {}
             if scryfall_fmt:
-                legalities = getattr(info, "legalities", None) or {}
                 status = str(legalities.get(scryfall_fmt) or "").lower()
                 if status in ("banned", "not_legal"):
+                    continue
+            elif is_comp_brawl and isinstance(legalities, dict):
+                if str(legalities.get("brawl") or "").lower() == "not_legal":
                     continue
 
             if kind == "swap_commander":
@@ -523,11 +567,17 @@ def validate_tune_changes(
                     continue
             else:
                 unlimited = _is_unlimited_copy_card(info, norm_add)
-                existing_copies = total_copies.get(norm_add, 0)
+                existing_copies = running_copies.get(norm_add, 0)
                 if is_brawl and not unlimited and existing_copies >= 1:
                     continue
                 if not is_brawl and not unlimited:
-                    room = 4 - existing_copies
+                    is_restricted = norm_add in restricted_set or (
+                        bool(scryfall_fmt)
+                        and isinstance(legalities, dict)
+                        and str(legalities.get(scryfall_fmt) or "").lower() == "restricted"
+                    )
+                    max_copies = 1 if is_restricted else 4
+                    room = max_copies - existing_copies
                     if room <= 0:
                         continue
                     count = min(count, room)
@@ -544,15 +594,30 @@ def validate_tune_changes(
                     owned_copies, best_gid = _owned_copies_by_name(collection, card_db, norm_add, add_gid)
                     if best_gid:
                         add_gid = best_gid
-                    owned = owned_copies >= count
-                    wildcard_cost = max(0, count - owned_copies)
-                if owned_only and not owned:
+                    existing_need = running_copies.get(norm_add, 0)
+                    shortfall = max(0, existing_need + count - owned_copies)
+                    wildcard_cost = min(count, shortfall)
+                    owned = wildcard_cost == 0
+                if owned_only and wildcard_cost > 0:
                     continue
+                if wildcard_cost > 0 and remaining_wc is not None and rarity in remaining_wc:
+                    if remaining_wc[rarity] < wildcard_cost:
+                        continue
 
         dedup_key = (kind, normalize_card_name(cut_name), normalize_card_name(add_name))
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
+
+        # Commit running batch state for cumulative validation across subsequent proposals
+        if kind in {"cut", "swap"} and norm_cut:
+            running_pile_avail[norm_cut] = max(0, running_pile_avail.get(norm_cut, 0) - count)
+            running_copies[norm_cut] = max(0, running_copies.get(norm_cut, 0) - count)
+        if kind in {"add", "swap"} and norm_add:
+            running_copies[norm_add] = running_copies.get(norm_add, 0) + count
+        if wildcard_cost > 0 and remaining_wc is not None and rarity in remaining_wc:
+            remaining_wc[rarity] = max(0, remaining_wc[rarity] - wildcard_cost)
+
         default_checked = True
         if kind == "swap_commander":
             default_checked = not has_swap_commander
@@ -706,6 +771,7 @@ def tune_deck(
                             legality_report=legality,
                             card_db=card_db,
                             collection=collection,
+                            wildcards=wildcards,
                             owned_only=owned_only,
                         )
                 else:

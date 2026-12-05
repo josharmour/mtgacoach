@@ -1,55 +1,64 @@
-"""Decks page: every constructed deck, with a "Deck strategy" button that builds its playbook.
-
-The coach keeps one Oracle-grounded playbook per deck (archetype, how it
-wins, the engines, the decision rules). Until 2026-10-11 it was built only
-in the background when a match started with an unknown deck. This page
-lists the decks the bridge or Player.log has seen, shows which have a
-strategy on disk, and builds the missing ones before a match, so the
-expensive analysis never runs while the first turns are being played.
-"""
+"""Decks hub page: My Decks (with embedded 3-tab DeckDetailWorkspace) & Build a Deck Studio."""
 
 from __future__ import annotations
 
+import os
 import re
+import threading
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from arenamcp.deck_legality import (
+    banlist_alerts_for_decks,
+    refresh_banlists_async,
+    summarize_deck_health,
+)
+from arenamcp.deck_lineage import revision_win_rate_progression
 from arenamcp.deck_strategy import clean_deck_prose
 
-from . import theme
-from .deck_editor import DeckEditorDialog, NewDeckDialog
+from . import deck_editor, theme
+from .build_deck_studio import BuildDeckStudio, ensure_named_arena_export
+from .deck_detail_workspace import DeckDetailWorkspace, _load_match_records
+from .deck_editor import NewDeckDialog
 
-_COLUMNS = ["Deck", "Format", "Cards", "Strategy", "Last played", "Win rate"]
+_COLUMNS = ["Deck", "Format", "Cards", "Strategy", "Last played", "Win rate", "Legality & Health"]
 
 
-def _fmt_win_rate(deck: dict[str, Any]) -> tuple[str, str]:
+def _fmt_win_rate(deck: dict[str, Any], *, recent_form: list[str] | None = None) -> tuple[str, str]:
     """(label, tone) for the Win rate column and macOS deck row."""
     wins = int(deck.get("wins") or 0)
     losses = int(deck.get("losses") or 0)
     total = wins + losses
     is_pick = bool(deck.get("is_winning_pick"))
+    form_str = "".join(str(c or "").strip().upper() for c in (recent_form or [])[-5:])
+    form_suffix = f" · {form_str}" if form_str else ""
     if total > 0:
         pct = round(100 * wins / total)
-        text = f"{pct}% ({wins}W-{losses}L)"
+        text = f"{pct}% ({wins}W-{losses}L){form_suffix}"
         if is_pick:
             return (f"★ {text}", "good")
         return (text, "good" if wins >= losses else "warn")
     if is_pick:
-        return ("★ Best pick", "accent")
+        return (f"★ Best pick{form_suffix}", "accent")
+    if form_str:
+        return (form_str, "muted")
     return ("—", "muted")
 
 
@@ -213,7 +222,10 @@ def report_html(report: dict[str, Any], name: str = "") -> str:
 
 
 class DecksTab(QWidget):
-    """Lists the decks the coach can see and builds their strategies on demand."""
+    """2-tab Decks hub: My Decks (list + embedded 3-tab DeckDetailWorkspace) & Build a Deck."""
+
+    _pendingWebDecksLoaded = Signal(list)
+    _matchHistoryLoaded = Signal(list)
 
     def __init__(self, session: Any = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -226,21 +238,66 @@ class DecksTab(QWidget):
         self._names: dict[str, str] = {}
         self._collection: dict[int, int] = {}
         self._wildcards: dict[str, int] = {}
-        self._editor: DeckEditorDialog | None = None
+        self._editor: DeckDetailWorkspace | None = None
         self._pending_editor_request: dict[str, Any] | None = None
         self._card_study = None
+        self._banlist_alerts: list[dict[str, Any]] = []
+        self._pending_web_decks: list[dict[str, Any]] = []
+        self._match_records_cache: list[Any] = []
+        self._session_connected = False
+        self._pendingWebDecksLoaded.connect(self.set_pending_web_decks)
+        self._matchHistoryLoaded.connect(self._on_match_history_loaded)
         self._build_ui()
         if session is not None:
             session.deckListChanged.connect(self.set_decks)
             session.deckAnalysisChanged.connect(self.on_analysis)
             session.collectionChanged.connect(self.on_collection)
             session.deckOpResult.connect(self.on_deck_op)
+            self._session_connected = True
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                refresh_banlists_async()
+            except Exception:
+                pass
+
+    def _disconnect_signals(self) -> None:
+        if hasattr(self, "_detail_workspace") and hasattr(self._detail_workspace, "_disconnect_signals"):
+            self._detail_workspace._disconnect_signals()
+        if hasattr(self, "build_studio") and hasattr(self.build_studio, "_disconnect_signals"):
+            self.build_studio._disconnect_signals()
+        if self._session is not None and getattr(self, "_session_connected", False):
+            for sig_name, slot in (
+                ("deckListChanged", self.set_decks),
+                ("deckAnalysisChanged", self.on_analysis),
+                ("collectionChanged", self.on_collection),
+                ("deckOpResult", self.on_deck_op),
+            ):
+                sig = getattr(self._session, sig_name, None)
+                if sig is not None and hasattr(sig, "disconnect"):
+                    try:
+                        sig.disconnect(slot)
+                    except (RuntimeError, TypeError):
+                        pass
+            self._session_connected = False
+
+    def closeEvent(self, event: Any) -> None:
+        self._disconnect_signals()
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(2, 0, 2, 8)
-        lay.setSpacing(8)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(2, 0, 2, 8)
+        root.setSpacing(6)
+
+        self.hub_tabs = QTabWidget()
+        root.addWidget(self.hub_tabs, 1)
+
+        # ==== Tab 0: My Decks ===============================================
+        my_decks_page = QWidget()
+        lay = QVBoxLayout(my_decks_page)
+        lay.setContentsMargins(4, 6, 4, 4)
+        lay.setSpacing(6)
 
         header = QHBoxLayout()
         self._summary = QLabel(
@@ -268,9 +325,10 @@ class DecksTab(QWidget):
         self.starter_toggle_btn.clicked.connect(self._toggle_starter_decks)
         header.addWidget(self.starter_toggle_btn, 0, Qt.AlignTop)
         lay.addLayout(header)
+
         builder_row = QHBoxLayout()
         self.builder_btn = QPushButton("Build a stronger deck")
-        self.builder_btn.setToolTip("Find source decks using owned cards or your wildcard balance")
+        self.builder_btn.setToolTip("Open the Build a Deck studio using owned cards or your wildcard balance")
         self.builder_btn.clicked.connect(self.open_builder)
         builder_row.addWidget(self.builder_btn, 1)
         self.web_builder_btn = QPushButton("Web Deck Builder ↗")
@@ -280,6 +338,51 @@ class DecksTab(QWidget):
         self.web_builder_btn.clicked.connect(self.open_web_builder)
         builder_row.addWidget(self.web_builder_btn)
         lay.addLayout(builder_row)
+
+        # Banlist alert banner (hidden when 0 affected decks)
+        self.banlist_alert_banner = QFrame()
+        self.banlist_alert_banner.setProperty("card", True)
+        ban_lay = QHBoxLayout(self.banlist_alert_banner)
+        ban_lay.setContentsMargins(10, 6, 10, 6)
+        ban_lay.setSpacing(8)
+        self.banlist_alert_label = QLabel("")
+        self.banlist_alert_label.setWordWrap(True)
+        self.banlist_alert_label.setTextFormat(Qt.RichText)
+        ban_lay.addWidget(self.banlist_alert_label, 1)
+        self.banlist_fix_btn = QPushButton("Show Modifications")
+        self.banlist_fix_btn.setProperty("variant", "primary")
+        self.banlist_fix_btn.clicked.connect(self._jump_to_banlist_fix)
+        ban_lay.addWidget(self.banlist_fix_btn)
+        self.banlist_alert_banner.hide()
+        lay.addWidget(self.banlist_alert_banner)
+
+        # Pending Web Decks strip (hidden when 0 pending decks)
+        self.pending_web_frame = QFrame()
+        self.pending_web_frame.setProperty("card", True)
+        pend_lay = QHBoxLayout(self.pending_web_frame)
+        pend_lay.setContentsMargins(10, 6, 10, 6)
+        pend_lay.setSpacing(8)
+        self.pending_web_label = QLabel("")
+        self.pending_web_label.setWordWrap(True)
+        self.pending_web_label.setTextFormat(Qt.RichText)
+        pend_lay.addWidget(self.pending_web_label, 1)
+        self.pending_send_btn = QPushButton("Send to Arena")
+        self.pending_send_btn.setProperty("variant", "primary")
+        self.pending_send_btn.clicked.connect(self._send_first_pending_web_deck)
+        self.pending_copy_btn = QPushButton("Copy Export")
+        self.pending_copy_btn.clicked.connect(self._copy_first_pending_web_deck)
+        pend_lay.addWidget(self.pending_send_btn)
+        pend_lay.addWidget(self.pending_copy_btn)
+        self.pending_web_frame.hide()
+        lay.addWidget(self.pending_web_frame)
+
+        splitter = QSplitter(Qt.Vertical)
+        lay.addWidget(splitter, 1)
+
+        top_section = QWidget()
+        top_lay = QVBoxLayout(top_section)
+        top_lay.setContentsMargins(0, 0, 0, 0)
+        top_lay.setSpacing(6)
 
         self._deck_buttons: dict[str, QPushButton] = {}
         self._selected_id = None
@@ -294,7 +397,7 @@ class DecksTab(QWidget):
             self._deck_rows = QVBoxLayout(body)
             self._deck_rows.setAlignment(Qt.AlignTop)
             scroll.setWidget(body)
-            lay.addWidget(scroll, 1)
+            top_lay.addWidget(scroll, 1)
         else:
             self._table = QTableWidget(0, len(_COLUMNS))
             self._table.setHorizontalHeaderLabels(_COLUMNS)
@@ -304,18 +407,18 @@ class DecksTab(QWidget):
             self._table.setSelectionMode(QTableWidget.SingleSelection)
             self._table.setShowGrid(False)
             self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-            for column in (1, 2, 4, 5):
+            for column in (1, 2, 4, 5, 6):
                 self._table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
             self._table.itemSelectionChanged.connect(self._on_selection_changed)
-            lay.addWidget(self._table, 1)
+            top_lay.addWidget(self._table, 1)
 
         actions = QHBoxLayout()
         self.edit_btn = QPushButton("Edit / modify deck")
         self.edit_btn.setToolTip(
-            "Modify this deck in place (including commander), check legality, or ask Coach to tune it"
+            "Modify this deck in place (including commander), check legality, or ask Coach for swaps"
         )
         self.edit_btn.clicked.connect(self._edit_selected)
-        self.tune_btn = QPushButton("Tune with Coach")
+        self.tune_btn = QPushButton("Show Modifications")
         self.tune_btn.setToolTip(
             "Ask Coach to review this deck's legality, curve, and losses and propose concrete swaps"
         )
@@ -350,52 +453,137 @@ class DecksTab(QWidget):
             button.setEnabled(False)
             actions.addWidget(button)
         actions.addStretch(1)
-        lay.addLayout(actions)
+        top_lay.addLayout(actions)
+        splitter.addWidget(top_section)
 
-        self._detail = QLabel(theme.span("Select a deck.", "muted"))
-        self._detail.setWordWrap(True)
-        self._detail.setTextFormat(Qt.RichText)
-        self._detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self._detail.setProperty("card", True)
-        self._detail.setContentsMargins(8, 6, 8, 6)
-        self._detail.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        lay.addWidget(self._detail)
+        self._detail_workspace = DeckDetailWorkspace(session=self._session, parent=self)
+        self._detail_workspace.strategyRequested.connect(lambda: self._analyze_selected(refresh=False))
+        self._detail_workspace.rebuildRequested.connect(lambda: self._analyze_selected(refresh=True))
+        self._detail_workspace.cardStudyRequested.connect(self._open_card_study)
+        self._detail = self._detail_workspace.playbook_detail
+        splitter.addWidget(self._detail_workspace)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+
+        self.hub_tabs.addTab(my_decks_page, "My Decks")
+
+        # ==== Tab 1: Build a Deck Studio ====================================
+        self.build_studio = BuildDeckStudio(session=self._session, parent=self)
+        self.hub_tabs.addTab(self.build_studio, "Build a Deck")
 
     # ------------------------------------------------------------------
     def refresh(self) -> None:
         if self._session is not None:
             self._summary.setText("Reading decks…")
             self._session.request_deck_list()
+        self.refresh_pending_web_decks()
+        self.refresh_match_history()
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                refresh_banlists_async()
+            except Exception:
+                pass
+
+    def refresh_match_history(self) -> None:
+        """Load MatchHistory records asynchronously off the Qt UI thread."""
+
+        def _work() -> None:
+            records = _load_match_records()
+            try:
+                self._matchHistoryLoaded.emit(list(records or []))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_work, name="load-deck-match-history", daemon=True).start()
+
+    def _on_match_history_loaded(self, records: list[Any]) -> None:
+        self._match_records_cache = list(records or [])
+        if self._decks:
+            self._render_deck_list()
+
+    def refresh_pending_web_decks(self) -> None:
+        """Fetch pending web-synced decks asynchronously without blocking the UI."""
+
+        def _work() -> None:
+            try:
+                from arenamcp import cloud_sync
+
+                pending = cloud_sync.fetch_pending_arena_decks()
+            except Exception:
+                pending = []
+            try:
+                self._pendingWebDecksLoaded.emit(list(pending or []))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_work, name="fetch-pending-web-decks", daemon=True).start()
+
+    def set_pending_web_decks(self, decks: list[dict[str, Any]]) -> None:
+        self._pending_web_decks = [d for d in (decks or []) if isinstance(d, dict)]
+        if not self._pending_web_decks:
+            self.pending_web_frame.hide()
+            return
+        first = self._pending_web_decks[0]
+        name = str(first.get("name") or "Synced Web Deck")
+        fmt = str(first.get("format") or "").strip()
+        extra = f" (+{len(self._pending_web_decks) - 1} more)" if len(self._pending_web_decks) > 1 else ""
+        fmt_part = f" ({fmt})" if fmt else ""
+        self.pending_web_label.setText(
+            theme.span(f"Web Deck Ready: {name}{fmt_part}{extra}", "accent", weight=600)
+        )
+        self.pending_web_frame.show()
+
+    def _send_first_pending_web_deck(self) -> None:
+        if not self._pending_web_decks:
+            return
+        deck = self._pending_web_decks[0]
+        if self._session is not None and hasattr(self._session, "request_import_synced_deck"):
+            self._session.request_import_synced_deck(deck)
+            self._summary.setText(f"Sending '{deck.get('name', 'Deck')}' from Web Builder to Arena…")
+        else:
+            self._copy_first_pending_web_deck()
+
+    def _copy_first_pending_web_deck(self) -> None:
+        if not self._pending_web_decks:
+            return
+        from arenamcp import cloud_sync
+
+        deck = self._pending_web_decks[0]
+        raw_text = cloud_sync.build_arena_export_text(deck)
+        text = ensure_named_arena_export(str(deck.get("name") or "Web Deck"), raw_text)
+        if text and QApplication.instance() is not None:
+            QApplication.clipboard().setText(text)
+            self._summary.setText(
+                f"Copied '{deck.get('name', 'Deck')}' with About / Name header to clipboard."
+            )
 
     def open_builder(self, *, prefer_wildcard_filter: bool = False, target_format: str = "") -> None:
-        from .deck_builder import DeckBuilderDialog
-
-        builder = getattr(self, "_builder", None)
-        if builder is None:
-            builder = self._builder = DeckBuilderDialog(self._session, parent=self.window())
+        self.hub_tabs.setCurrentIndex(1)
+        self.build_studio.set_mode(0)
+        builder = self.build_studio.collection_view
+        self._builder = builder
         if prefer_wildcard_filter:
             builder.mode.setCurrentIndex(1)
         if target_format and hasattr(builder, "set_target_format"):
             builder.set_target_format(target_format)
-        if self._session is not None:
+        if self._session is not None and hasattr(self._session, "set_auto_queue"):
             self._session.set_auto_queue(False)
-        builder.show()
-        builder.raise_()
-        builder.activateWindow()
         if builder._collection is None and self._collection:
-            builder._collection = dict(self._collection)
-            builder._wildcards = dict(self._wildcards)
-            balance_summary = ", ".join(
-                f"{int(builder._wildcards.get(r) or 0)} {r}" for r in ("common", "uncommon", "rare", "mythic")
-            )
-            builder.balance_label.setText(f"Your wildcard balance: {balance_summary}")
+            builder.set_collection_cache(self._collection, self._wildcards)
             builder.browse_without_collection()
         elif builder._collection is None:
             builder.refresh()
 
-    def open_web_builder(self) -> None:
-        import threading
+    def open_limited_builder(self, preview_data: dict[str, Any] | None = None) -> None:
+        self.hub_tabs.setCurrentIndex(1)
+        self.build_studio.set_mode(2)
+        if preview_data is not None:
+            self.build_studio.load_limited_preview(preview_data)
 
+    def load_limited_preview(self, preview_data: dict[str, Any]) -> None:
+        self.build_studio.load_limited_preview(preview_data)
+
+    def open_web_builder(self) -> None:
         from arenamcp import cloud_sync
 
         from .runtime import open_url
@@ -430,19 +618,49 @@ class DecksTab(QWidget):
             f"{len(self._collection)} printings owned · wildcards: {balance}"
             f" · gold {payload.get('gold', 0)} · gems {payload.get('gems', 0)}"
         )
-        if self._editor is not None:
+        self._detail_workspace.set_collection(self._collection, self._wildcards)
+        self.build_studio.set_collection(self._collection, self._wildcards)
+        if self._editor is not None and self._editor is not self._detail_workspace:
             self._editor._collection = dict(self._collection)
             self._editor._wildcards = dict(self._wildcards)
             self._editor._reload()
+        if self._decks:
+            self._render_deck_list()
 
     def on_deck_op(self, payload: dict[str, Any]) -> None:
         """Result of an update_deck / create_deck / craft bridge command."""
-        if self._editor is not None:
+        self._detail_workspace.on_deck_op(payload)
+        if self._editor is not None and self._editor is not self._detail_workspace:
             self._editor.on_deck_op(payload)
+        if payload.get("submitted_type") == "SyncedDeckImport":
+            name = str(payload.get("name") or "Deck")
+            if payload.get("ok") is True:
+                mode = payload.get("mode")
+                if mode in ("bridge", "bridge_in_place"):
+                    missing = int(payload.get("missing_count") or 0)
+                    msg = (
+                        f"Updated '{name}' in place in Arena!"
+                        if mode == "bridge_in_place"
+                        else f"Created '{name}' in Arena!"
+                    )
+                    if missing > 0:
+                        msg += f" ({missing} missing copies — no wildcards spent automatically.)"
+                    self._summary.setText(msg)
+                    self.refresh()
+                else:
+                    export_text = str(payload.get("export_text") or "")
+                    if export_text and QApplication.instance() is not None:
+                        QApplication.clipboard().setText(export_text)
+                    self._summary.setText(f"Copied '{name}' to clipboard — in Arena, open Decks → Import.")
+                    self.refresh_pending_web_decks()
+            else:
+                self._summary.setText(
+                    f"Could not sync '{name}' to Arena: {payload.get('error') or 'unknown error'}"
+                )
+            return
         if payload.get("ok") is True and payload.get("submitted_type") in ("DeckCreate", "DeckUpdate"):
             self.refresh()
         elif payload.get("ok") is True and payload.get("submitted_type") == "WildcardRedeem":
-            # The spend lands asynchronously; re-read the balances.
             self.refresh_collection()
 
     def _open_editor_dialog(
@@ -457,36 +675,17 @@ class DecksTab(QWidget):
         if not deck.get("complete") or not deck.get("main"):
             self._summary.setText("This deck's card list is unknown; open it in Arena once, then refresh.")
             return
-        if self._editor is not None:
-            try:
-                self._editor.close()
-            except RuntimeError:
-                pass
-            self._editor = None
-        record = {
-            "deck_id": deck["deck_id"],
-            "name": deck.get("name", ""),
-            "format": format_name or deck.get("format", ""),
-            **{pile: deck.get(pile) or [] for pile in ("main", "sideboard", "command_zone", "companions")},
-        }
-        editor = DeckEditorDialog(
-            self._session,
-            record,
+        self.hub_tabs.setCurrentIndex(0)
+        self._detail_workspace.load_deck(
+            deck,
             collection=self._collection,
             wildcards=self._wildcards,
-            parent=self.window(),
-            format_name=format_name or deck.get("format", ""),
+            format_name=format_name or str(deck.get("format") or ""),
             auto_tune=auto_tune,
+            match_records=self._match_records_cache or None,
         )
-        editor.finished.connect(lambda _code, dlg=editor: self._on_editor_closed(dlg))
-        self._editor = editor
-        editor.show()
-        editor.raise_()
-        editor.activateWindow()
-
-    def _on_editor_closed(self, dialog: DeckEditorDialog) -> None:
-        if self._editor is dialog:
-            self._editor = None
+        self._detail_workspace.tabs.setCurrentIndex(0)
+        self._editor = self._detail_workspace
 
     def _edit_selected(self, *, auto_tune: bool = False) -> None:
         deck_id = self.selected_deck_id()
@@ -516,7 +715,7 @@ class DecksTab(QWidget):
         format_name: str = "",
         auto_tune: bool = True,
     ) -> bool:
-        """Open the in-place DeckEditorDialog for a deck (refreshing first if not loaded yet)."""
+        """Load the deck into the embedded DeckDetailWorkspace (refreshing first if not loaded yet)."""
         if not self._collection and self._session is not None:
             self.refresh_collection()
         deck = self._find_deck_record(deck_id=deck_id, deck_name=deck_name)
@@ -532,16 +731,25 @@ class DecksTab(QWidget):
                 "auto_tune": auto_tune,
             }
         else:
-            self._summary.setText("Select a deck below and click Tune with Coach or Edit / modify deck.")
+            self._summary.setText("Select a deck below and click Show Modifications or Edit / modify deck.")
         if self._session is not None:
             self.refresh()
         return False
 
+    def _jump_to_banlist_fix(self) -> None:
+        if not self._banlist_alerts:
+            return
+        first = self._banlist_alerts[0]
+        self.open_editor_for_deck(
+            deck_id=str(first.get("deck_id") or ""),
+            deck_name=str(first.get("deck_name") or ""),
+            format_name=str(first.get("format_key") or ""),
+            auto_tune=True,
+        )
+
     def _duplicate_deck(self) -> None:
         if self._session is None or not self._decks:
             return
-        # Non-modal: the create goes out when the user presses Create; a modal
-        # exec() would block the coach's event loop while Arena answers.
         NewDeckDialog(self._session, self._decks, parent=self.window()).show()
 
     def selected_deck_id(self) -> str | None:
@@ -580,6 +788,21 @@ class DecksTab(QWidget):
                     "This deck's card list is unknown; open it in Arena once, then refresh."
                 )
 
+    def _update_banlist_banner(self, db: Any) -> None:
+        alerts = banlist_alerts_for_decks(self._decks, card_db=db)
+        self._banlist_alerts = alerts
+        if not alerts:
+            self.banlist_alert_banner.hide()
+            return
+        noun = "deck" if len(alerts) == 1 else "decks"
+        first_msg = str(alerts[0].get("message") or alerts[0].get("deck_name") or "")
+        extra = f" (+{len(alerts) - 1} more)" if len(alerts) > 1 else ""
+        self.banlist_alert_label.setText(
+            theme.span(f"Banlist alert ({len(alerts)} {noun}): ", "bad", weight=700)
+            + theme.span(f"{first_msg}{extra}", "bad")
+        )
+        self.banlist_alert_banner.show()
+
     def _render_deck_list(self) -> None:
         selected = self.selected_deck_id()
         hidden_starters = sum(1 for d in self._all_decks if _is_starter_precon(d))
@@ -605,6 +828,11 @@ class DecksTab(QWidget):
             report = (deck.get("strategy") or {}).get("report")
             if report:
                 self._reports[deck["deck_id"]] = report
+
+        raw_db = deck_editor._database()
+        db = raw_db if raw_db else None
+        self._update_banlist_banner(db)
+
         if self._table is None:
             ids = {deck["deck_id"] for deck in self._decks}
             if selected not in ids:
@@ -617,7 +845,7 @@ class DecksTab(QWidget):
         else:
             self._table.setRowCount(len(self._decks))
         for row, deck in enumerate(self._decks):
-            self._set_row(row, deck)
+            self._set_row(row, deck, card_db=db)
         complete = sum(1 for d in self._decks if d.get("complete"))
         ready = sum(1 for d in self._decks if (d.get("strategy") or {}).get("status") == "ready")
         summary = f"{len(self._decks)} decks, {complete} with card lists, {ready} with a strategy."
@@ -646,9 +874,36 @@ class DecksTab(QWidget):
                     break
         self._on_selection_changed()
 
-    def _set_row(self, row: int, deck: dict[str, Any]) -> None:
+    def _recent_form_for_deck(self, deck: dict[str, Any]) -> list[str]:
+        explicit = deck.get("recent_form")
+        if isinstance(explicit, list) and explicit:
+            return [str(x) for x in explicit[-5:]]
+        if not self._match_records_cache and not deck.get("match_records"):
+            return []
+        recs = list(deck.get("match_records") or self._match_records_cache)
+        prog = revision_win_rate_progression(
+            str(deck.get("deck_id") or ""),
+            str(deck.get("identity") or ""),
+            recs,
+            path=deck.get("lineage_path"),
+            deck_name=str(deck.get("name") or ""),
+        )
+        return list(prog.get("recent_form") or [])
+
+    def _set_row(self, row: int, deck: dict[str, Any], *, card_db: Any = None) -> None:
+        if card_db is None:
+            raw_db = deck_editor._database()
+            card_db = raw_db if raw_db else None
         label, tone = _status_text(deck.get("strategy") or {})
-        wr_label, wr_tone = _fmt_win_rate(deck)
+        recent_form = self._recent_form_for_deck(deck)
+        wr_label, wr_tone = _fmt_win_rate(deck, recent_form=recent_form)
+        health = summarize_deck_health(
+            deck,
+            card_db=card_db,
+            collection=self._collection if self._collection else None,
+        )
+        health_label = str(health.get("pill_label") or "Unknown")
+        health_tone = str(health.get("tone") or "muted")
         cells = [
             deck.get("name", ""),
             deck.get("format", ""),
@@ -656,6 +911,7 @@ class DecksTab(QWidget):
             label,
             _fmt_when(deck.get("last_played", "")),
             wr_label,
+            health_label,
         ]
         if self._table is None:
             key = deck["deck_id"]
@@ -665,7 +921,6 @@ class DecksTab(QWidget):
                 button.setCheckable(True)
                 self._deck_group.addButton(button)
                 button.setFocusPolicy(Qt.StrongFocus)
-                # Cocoa accessibility can set the checked value without a clicked event.
                 button.toggled.connect(lambda checked, deck_id=key: checked and self._select_deck(deck_id))
                 self._deck_buttons[key] = button
             if self._deck_rows.indexOf(button) != row:
@@ -673,7 +928,8 @@ class DecksTab(QWidget):
                 self._deck_rows.insertWidget(row, button)
             wr_part = f" · {wr_label}" if wr_label != "—" else ""
             when_part = f" · {cells[4]}" if cells[4] else ""
-            text = f"{cells[0]} · {cells[1]} · {cells[2]} cards{wr_part}\n{label}{when_part}"
+            health_part = f" · [{health_label}]" if health_label != "Unknown" else ""
+            text = f"{cells[0]} · {cells[1]} · {cells[2]} cards{wr_part}{health_part}\n{label}{when_part}"
             button.setText(text.replace("&", "&&"))
             button.setAccessibleName(text)
             button.setChecked(key == self._selected_id)
@@ -685,14 +941,26 @@ class DecksTab(QWidget):
                 item.setForeground(theme.qcolor(tone))
             elif column == 5:
                 item.setForeground(theme.qcolor(wr_tone))
+            elif column == 6:
+                item.setForeground(theme.qcolor(health_tone))
+                issues = health.get("issues") or []
+                if issues:
+                    item.setToolTip("\n".join(str(i.get("message") or "") for i in issues))
             if column == 0:
                 item.setToolTip(f"{deck.get('source', '')} · {deck.get('deck_id', '')}")
             self._table.setItem(row, column, item)
 
     def _select_deck(self, deck_id: str) -> None:
-        if self._deck_at(deck_id) is not None:
-            self._selected_id = deck_id
-            self._on_selection_changed()
+        found = self._deck_at(deck_id)
+        if found is None:
+            return
+        row, _deck = found
+        self._selected_id = deck_id
+        if self._table is not None:
+            self._table.blockSignals(True)
+            self._table.selectRow(row)
+            self._table.blockSignals(False)
+        self._on_selection_changed()
 
     def _deck_at(self, deck_id: str) -> tuple[int, dict[str, Any]] | None:
         for row, deck in enumerate(self._decks):
@@ -716,13 +984,19 @@ class DecksTab(QWidget):
         deck["strategy"] = status
         self._set_row(row, deck)
         if self.selected_deck_id() == deck_id:
-            self._on_selection_changed()  # buttons follow the new status
+            self._on_selection_changed()
 
     def _on_selection_changed(self) -> None:
         deck_id = self.selected_deck_id()
         found = self._deck_at(deck_id) if deck_id else None
         if found is None:
-            self._detail.setText(theme.span("Select a deck.", "muted"))
+            self._detail_workspace.clear()
+            self._detail_workspace.set_playbook_html(theme.span("Select a deck.", "muted"))
+            self._detail_workspace.set_strategy_actions(
+                can_build=False,
+                can_rebuild=False,
+                can_study=False,
+            )
             self.edit_btn.setEnabled(False)
             self.tune_btn.setEnabled(False)
             self.strategy_btn.setEnabled(False)
@@ -732,11 +1006,27 @@ class DecksTab(QWidget):
         _row, deck = found
         strategy = deck.get("strategy") or {}
         building = strategy.get("status") == "building"
+        can_build = bool(deck.get("complete")) and not building
+        can_rebuild = strategy.get("status") == "ready"
+        can_study = bool(deck.get("identity") and deck.get("complete"))
         self.edit_btn.setEnabled(bool(deck.get("complete")))
         self.tune_btn.setEnabled(bool(deck.get("complete")))
-        self.strategy_btn.setEnabled(bool(deck.get("complete")) and not building)
-        self.rebuild_btn.setEnabled(strategy.get("status") == "ready")
-        self.card_study_btn.setEnabled(bool(deck.get("identity") and deck.get("complete")))
+        self.strategy_btn.setEnabled(can_build)
+        self.rebuild_btn.setEnabled(can_rebuild)
+        self.card_study_btn.setEnabled(can_study)
+        self._detail_workspace.set_strategy_actions(
+            can_build=can_build,
+            can_rebuild=can_rebuild,
+            can_study=can_study,
+        )
+        self._detail_workspace.load_deck(
+            deck,
+            collection=self._collection,
+            wildcards=self._wildcards,
+            match_records=self._match_records_cache or None,
+        )
+        if deck.get("complete") and deck.get("main"):
+            self._editor = self._detail_workspace
         self._show_deck(deck)
 
     def _show_deck(self, deck: dict[str, Any]) -> None:
@@ -780,6 +1070,11 @@ class DecksTab(QWidget):
             self._show_deck(deck)
             self.strategy_btn.setEnabled(False)
             self.rebuild_btn.setEnabled(False)
+            self._detail_workspace.set_strategy_actions(
+                can_build=False,
+                can_rebuild=False,
+                can_study=bool(deck.get("identity") and deck.get("complete")),
+            )
         self._session.analyze_deck(deck_id, refresh=refresh)
 
     def _analyze_all(self) -> None:

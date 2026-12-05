@@ -284,6 +284,53 @@ def _serialize_match(rec: Any) -> dict[str, Any]:
     }
 
 
+def _catalog_entry_from_info(name: str, rarity: str, gid: int, info: Any) -> dict[str, Any]:
+    colors = "".join(c for c in (getattr(info, "colors", None) or []) if str(c).upper() in "WUBRG")
+    entry: dict[str, Any] = {
+        "name": name,
+        "rarity": rarity if rarity in RARITIES else "",
+        "grp_id": gid,
+        "colors": colors,
+    }
+    raw_ci = getattr(info, "color_identity", None)
+    if isinstance(raw_ci, (list, tuple, set)):
+        ci_str = "".join(
+            sorted({str(c).upper() for c in raw_ci if str(c).upper() in {"W", "U", "B", "R", "G"}})
+        )
+        # Preserve explicit colorless ("C") when Scryfall explicitly supplied []
+        if ci_str:
+            entry["color_identity"] = ci_str
+        elif str(getattr(info, "source", "") or "").lower() == "scryfall":
+            entry["color_identity"] = "C"
+    mana_cost = str(getattr(info, "mana_cost", "") or "").strip()
+    if mana_cost:
+        entry["mana_cost"] = mana_cost[:60]
+    type_line = " ".join(str(getattr(info, "type_line", "") or "").split())
+    if type_line:
+        entry["type_line"] = type_line[:120]
+    raw_legalities = getattr(info, "legalities", None)
+    if isinstance(raw_legalities, dict) and raw_legalities:
+        compact_leg = {
+            str(k).lower(): str(v).lower()
+            for k, v in raw_legalities.items()
+            if str(k).lower()
+            in {
+                "standard",
+                "alchemy",
+                "historic",
+                "pioneer",
+                "explorer",
+                "timeless",
+                "brawl",
+                "standardbrawl",
+            }
+            and str(v).lower() in {"legal", "banned", "restricted", "not_legal"}
+        }
+        if compact_leg:
+            entry["legalities"] = compact_leg
+    return entry
+
+
 def _serialize_collection_and_catalog(
     collection_payload: dict[str, Any], database: Any = None
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -310,15 +357,7 @@ def _serialize_collection_and_catalog(
         if k not in seen_catalog:
             seen_catalog.add(k)
             rarity = str(getattr(info, "rarity", "") or "").lower()
-            colors = "".join(getattr(info, "colors", None) or [])
-            catalog_entries.append(
-                {
-                    "name": name,
-                    "rarity": rarity if rarity in RARITIES else "",
-                    "grp_id": gid,
-                    "colors": colors,
-                }
-            )
+            catalog_entries.append(_catalog_entry_from_info(name, rarity, gid, info))
 
     col_out = {
         "cards_by_name": cards_by_name,
@@ -356,14 +395,7 @@ def _serialize_decks(decks: Any, database: Any = None) -> tuple[list[dict[str, A
             converted.append({"name": name, "count": count, "grp_id": gid, "rarity": rarity})
             if info is not None and name.casefold() not in seen_catalog:
                 seen_catalog.add(name.casefold())
-                catalog_entries.append(
-                    {
-                        "name": name,
-                        "rarity": rarity,
-                        "grp_id": gid,
-                        "colors": "".join(getattr(info, "colors", None) or []),
-                    }
-                )
+                catalog_entries.append(_catalog_entry_from_info(name, rarity, gid, info))
         return converted
 
     def _convert_singles(singles: Any) -> list[dict[str, Any]]:
@@ -796,6 +828,31 @@ def fetch_discover_decks(
     )
     if status != 200:
         return {"ok": False, "error": data.get("detail") or data.get("error") or f"HTTP {status}"}
+    return data
+
+
+def fetch_meta_banlists(
+    *,
+    license_key: str | None = None,
+    base_url: str | None = None,
+    opener: Opener | None = None,
+) -> dict[str, Any]:
+    """Fetch public format banlists from ``GET /v1/meta/banlists`` (fail-open)."""
+    try:
+        status, data = _api_call(
+            "GET",
+            "/v1/meta/banlists",
+            license_key=license_key,
+            base_url=base_url,
+            opener=opener,
+            require_key=False,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if status != 200:
+        return {"ok": False, "error": data.get("detail") or data.get("error") or f"HTTP {status}"}
+    if "ok" not in data:
+        return {"ok": True, **data}
     return data
 
 

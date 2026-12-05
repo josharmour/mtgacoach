@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 from collections import Counter
@@ -18,6 +21,8 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 
+import deck_rules
+import httpx
 import match_bundles
 import state
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -32,7 +37,17 @@ RARITIES = ("common", "uncommon", "rare", "mythic")
 BASIC_LANDS = frozenset({"Plains", "Island", "Swamp", "Mountain", "Forest"})
 FORMAT_BUCKETS = ("standard", "brawl", "historic", "alchemy", "limited", "other")
 ALLOWED_DECK_FORMATS = frozenset(
-    {"standard", "brawl", "historic", "alchemy", "explorer", "timeless", "limited"}
+    {
+        "standard",
+        "brawl",
+        "competitive_brawl",
+        "standardbrawl",
+        "historic",
+        "alchemy",
+        "explorer",
+        "timeless",
+        "limited",
+    }
 )
 MIN_WINRATE_GAMES = 20
 MIN_DECK_WINRATE_GAMES = 10
@@ -206,8 +221,10 @@ def init_db() -> None:
                 rarity TEXT NOT NULL DEFAULT '',
                 grp_id INTEGER NOT NULL DEFAULT 0,
                 colors TEXT NOT NULL DEFAULT '',
+                color_identity TEXT NOT NULL DEFAULT '',
                 mana_cost TEXT NOT NULL DEFAULT '',
                 type_line TEXT NOT NULL DEFAULT '',
+                legalities_json TEXT NOT NULL DEFAULT '{}',
                 updated_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_card_catalog_name
@@ -252,6 +269,18 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_linked_accounts_arena
                 ON linked_accounts(group_owner, arena_account_id)
                 WHERE arena_account_id != '';
+
+            CREATE TABLE IF NOT EXISTS deck_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner TEXT NOT NULL,
+                deck_id TEXT NOT NULL,
+                old_identity TEXT NOT NULL DEFAULT '',
+                new_identity TEXT NOT NULL DEFAULT '',
+                changes_summary TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_deck_revisions_owner_deck
+                ON deck_revisions(owner, deck_id, created_at DESC);
             """
         )
         prof_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(player_profiles)").fetchall()}
@@ -276,6 +305,11 @@ def init_db() -> None:
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(synced_decks)").fetchall()}
         if "list_hash" not in cols:
             conn.execute("ALTER TABLE synced_decks ADD COLUMN list_hash TEXT NOT NULL DEFAULT ''")
+        cat_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(card_catalog_cache)").fetchall()}
+        if "color_identity" not in cat_cols:
+            conn.execute("ALTER TABLE card_catalog_cache ADD COLUMN color_identity TEXT NOT NULL DEFAULT ''")
+        if "legalities_json" not in cat_cols:
+            conn.execute("ALTER TABLE card_catalog_cache ADD COLUMN legalities_json TEXT NOT NULL DEFAULT '{}'")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_synced_decks_list_hash ON synced_decks(list_hash)")
         for r in conn.execute(
             "SELECT id, main_json, sideboard_json, commander_json, companion_json FROM synced_decks WHERE list_hash = ''"
@@ -351,8 +385,12 @@ def canonical_format_bucket(format_name: str) -> str:
 
 
 def normalize_deck_format(fmt: str) -> str:
-    folded = " ".join(str(fmt or "").replace("_", " ").lower().split())
+    folded = " ".join(str(fmt or "").replace("_", " ").replace("-", " ").lower().split())
     if "brawl" in folded:
+        if "standard" in folded:
+            return "standardbrawl"
+        if "competitive" in folded or "ranked" in folded or "ladder" in folded:
+            return "competitive_brawl"
         return "brawl"
     if "alchemy" in folded:
         return "alchemy"
@@ -608,6 +646,274 @@ def _catalog_rarities_for_cards(conn, names: set[str]) -> dict[str, str]:
         if r in RARITIES:
             out[row["name_key"]] = r
     return out
+
+
+def _catalog_by_name(conn) -> dict[str, dict[str, Any]]:
+    """Load card metadata from ``card_catalog_cache`` keyed by normalized card name."""
+    out: dict[str, dict[str, Any]] = {}
+    rows = conn.execute(
+        "SELECT name_key, name, rarity, grp_id, colors, color_identity, mana_cost, type_line, legalities_json FROM card_catalog_cache"
+    ).fetchall()
+    for row in rows:
+        disp_name = str(row["name"] or "").strip()
+        key = deck_rules.normalize_card_name(disp_name or str(row["name_key"] or ""))
+        if not key:
+            continue
+        ci_raw = str(row["color_identity"] or "").strip().upper()
+        try:
+            leg_raw = json.loads(row["legalities_json"] or "{}")
+            legalities = leg_raw if isinstance(leg_raw, dict) else {}
+        except Exception:
+            legalities = {}
+        entry: dict[str, Any] = {
+            "name": disp_name or str(row["name_key"] or ""),
+            "rarity": str(row["rarity"] or "").strip().lower(),
+            "grp_id": int(row["grp_id"] or 0),
+            "colors": str(row["colors"] or "").strip().upper(),
+            "mana_cost": str(row["mana_cost"] or "").strip(),
+            "type_line": str(row["type_line"] or "").strip(),
+            "legalities": legalities,
+        }
+        if ci_raw:
+            entry["color_identity"] = ci_raw
+        out[key] = entry
+    return out
+
+
+def _record_deck_revision(
+    conn,
+    owner: str,
+    deck_id: str,
+    old_identity: str,
+    new_identity: str,
+    changes_summary: str = "",
+) -> None:
+    """Record a deck list revision entry in ``deck_revisions``."""
+    if not owner or not deck_id:
+        return
+    old_id = str(old_identity or "").strip()[:128]
+    new_id = str(new_identity or "").strip()[:128]
+    summary = " ".join(str(changes_summary or "").split())[:500]
+    conn.execute(
+        """
+        INSERT INTO deck_revisions (owner, deck_id, old_identity, new_identity, changes_summary, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (owner, deck_id, old_id, new_id, summary, time.time()),
+    )
+
+
+def _recent_form_and_lineage(
+    conn,
+    owner: str,
+    deck_id: str,
+    current_identity: str,
+) -> tuple[list[str], Optional[dict[str, Any]]]:
+    """Compute last-5 match form and before/after revision progression for one deck."""
+    deck_row = conn.execute(
+        "SELECT name, deck_identity FROM synced_decks WHERE id = ? AND owner = ?",
+        (deck_id, owner),
+    ).fetchone()
+    deck_name_lc = str(deck_row["name"] or "").strip().lower() if deck_row is not None else ""
+    cur_ident = str(current_identity or (deck_row["deck_identity"] if deck_row else "") or "").strip()
+
+    revs = conn.execute(
+        """
+        SELECT old_identity, new_identity, changes_summary, created_at
+        FROM deck_revisions
+        WHERE owner = ? AND deck_id = ?
+        ORDER BY created_at DESC, id DESC
+        """,
+        (owner, deck_id),
+    ).fetchall()
+
+    all_idents: set[str] = {cur_ident}
+    for rev in revs:
+        all_idents.add(str(rev["old_identity"] or "").strip())
+        all_idents.add(str(rev["new_identity"] or "").strip())
+    all_idents.discard("")
+
+    match_rows = conn.execute(
+        """
+        SELECT played_at, result, deck_identity, deck_name
+        FROM player_matches
+        WHERE owner = ? AND lower(result) IN ('win', 'loss')
+        ORDER BY played_at DESC, id DESC
+        """,
+        (owner,),
+    ).fetchall()
+
+    deck_matches: list[Any] = []
+    for m in match_rows:
+        m_ident = str(m["deck_identity"] or "").strip()
+        m_name = str(m["deck_name"] or "").strip().lower()
+        if (m_ident and m_ident in all_idents) or (not m_ident and deck_name_lc and m_name == deck_name_lc):
+            deck_matches.append(m)
+
+    recent_form = ["W" if str(m["result"] or "").lower() == "win" else "L" for m in deck_matches[:5]]
+
+    if not revs:
+        return recent_form, None
+
+    latest = revs[0]
+    rev_ts = float(latest["created_at"] or 0.0)
+    old_id = str(latest["old_identity"] or "").strip()
+    new_id = str(latest["new_identity"] or "").strip()
+    changes_summary = str(latest["changes_summary"] or "").strip()
+
+    before_matches: list[Any] = []
+    after_matches: list[Any] = []
+    for m in deck_matches:
+        m_ident = str(m["deck_identity"] or "").strip()
+        m_ts = float(m["played_at"] or 0.0)
+        if new_id and old_id and new_id != old_id:
+            if m_ident == new_id or (not m_ident and m_ts >= rev_ts):
+                after_matches.append(m)
+            else:
+                before_matches.append(m)
+        elif m_ts >= rev_ts:
+            after_matches.append(m)
+        else:
+            before_matches.append(m)
+
+    def _wl(items: list[Any]) -> dict[str, Any]:
+        w = sum(1 for item in items if str(item["result"] or "").lower() == "win")
+        l = sum(1 for item in items if str(item["result"] or "").lower() == "loss")
+        g = w + l
+        return {
+            "wins": w,
+            "losses": l,
+            "games": g,
+            "win_rate": round(w / g, 4) if g > 0 else None,
+        }
+
+    before_stats = _wl(before_matches)
+    after_stats = _wl(after_matches)
+    if before_stats["games"] > 0 and after_stats["games"] > 0:
+        b_pct = round((before_stats["win_rate"] or 0.0) * 100.0, 1)
+        a_pct = round((after_stats["win_rate"] or 0.0) * 100.0, 1)
+        summary_text = (
+            f"Before edit: {before_stats['wins']}W-{before_stats['losses']}L ({b_pct}%) "
+            f"→ After edit: {after_stats['wins']}W-{after_stats['losses']}L ({a_pct}%)"
+        )
+    elif before_stats["games"] > 0:
+        b_pct = round((before_stats["win_rate"] or 0.0) * 100.0, 1)
+        summary_text = (
+            f"Before edit: {before_stats['wins']}W-{before_stats['losses']}L ({b_pct}%) "
+            "· 0 matches since edit"
+        )
+    elif after_stats["games"] > 0:
+        a_pct = round((after_stats["win_rate"] or 0.0) * 100.0, 1)
+        summary_text = f"Since edit: {after_stats['wins']}W-{after_stats['losses']}L ({a_pct}%)"
+    else:
+        summary_text = changes_summary or "Deck revised; no matches recorded yet."
+
+    progression = {
+        "has_progression": True,
+        "before": before_stats,
+        "after": after_stats,
+        "summary_text": summary_text,
+        "changes_summary": changes_summary,
+        "revision_count": len(revs),
+    }
+    return recent_form, progression
+
+
+_DECK_AI_RATE_LOCK = threading.Lock()
+_DECK_AI_RATE_BUCKETS: dict[str, list[float]] = {}
+
+
+def _check_deck_ai_rate_limit(owner: str, *, limit: int = 10, window_s: float = 60.0) -> None:
+    """Enforce a per-owner sliding-window rate limit for AI deck actions."""
+    key = str(owner or "").strip() or "_anon"
+    now = time.time()
+    cutoff = now - window_s
+    with _DECK_AI_RATE_LOCK:
+        bucket = [ts for ts in _DECK_AI_RATE_BUCKETS.get(key, []) if ts > cutoff]
+        if len(bucket) >= limit:
+            _DECK_AI_RATE_BUCKETS[key] = bucket
+            raise HTTPException(429, "Rate limit exceeded for AI deck actions. Please wait a minute.")
+        bucket.append(now)
+        _DECK_AI_RATE_BUCKETS[key] = bucket
+
+
+async def _call_strategic_llm(system_prompt: str, user_prompt: str) -> Optional[str]:
+    """Call strategic LLM (thinking ON, background.deck_study, 1536t budget). Fails open to None."""
+    router_obj = getattr(state, "provider_router", None) or getattr(state, "router", None)
+    if router_obj is None:
+        return None
+    provider = None
+    if hasattr(router_obj, "select_provider"):
+        provider = router_obj.select_provider("current")
+    if provider is None:
+        providers_list = getattr(router_obj, "providers", None) or []
+        provider = next((p for p in providers_list if getattr(p, "available", True)), None)
+    if provider is None:
+        return None
+
+    body: dict[str, Any] = {
+        "model": "current",
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 3500,
+        "metadata": {"call_class": "background.deck_study"},
+        "extra_body": {
+            "chat_template_kwargs": {"enable_thinking": True},
+            "thinking_token_budget": 1536,
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            if hasattr(provider, "forward_chat"):
+                resp = await provider.forward_chat(body, client)
+            else:
+                base_url = str(getattr(provider, "base_url", "") or "").rstrip("/")
+                if not base_url:
+                    return None
+                api_key = str(getattr(provider, "api_key", "") or "")
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    json=body,
+                    headers=headers,
+                    timeout=45.0,
+                )
+        if getattr(resp, "status_code", 0) != 200:
+            return None
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return None
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        return None
+    except Exception as exc:
+        logger.warning("Strategic deck LLM request failed: %s", exc)
+        return None
+
+
+async def _run_deck_ai_sync(fn, *args, **kwargs):
+    """Run synchronous deck_rules AI helper in a worker thread with async LLM bridging."""
+    loop = asyncio.get_running_loop()
+
+    async def _invoke(sys_p: str, usr_p: str) -> Optional[str]:
+        res = _call_strategic_llm(sys_p, usr_p)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
+    def _llm_complete_fn(sys_p: str, usr_p: str, **_opts: Any) -> Optional[str]:
+        fut = asyncio.run_coroutine_threadsafe(_invoke(sys_p, usr_p), loop)
+        return fut.result(timeout=60.0)
+
+    return await asyncio.to_thread(fn, *args, llm_complete_fn=_llm_complete_fn, **kwargs)
 
 
 def evaluate_deck_craftability(
@@ -1413,6 +1719,9 @@ def _deck_row_to_dict(
     collection: Optional[dict[str, int]] = None,
     wildcards: Optional[dict[str, int]] = None,
     catalog_rarities: Optional[dict[str, str]] = None,
+    catalog_by_name: Optional[dict[str, dict[str, Any]]] = None,
+    recent_form: Optional[list[str]] = None,
+    revision_progression: Optional[dict[str, Any]] = None,
     author_name: str = "",
     author_is_patron: bool = False,
     canonical_info: Optional[dict[str, Any]] = None,
@@ -1480,6 +1789,15 @@ def _deck_row_to_dict(
         deck_dict["author_name"] = author_name
         deck_dict["author_is_patron"] = bool(author_is_patron)
     deck_dict["export_text"] = format_arena_export(deck_dict)
+    deck_dict["legality"] = deck_rules.check_deck_legality_web(
+        deck_dict,
+        format_name=str(row["format"] or ""),
+        catalog_by_name=catalog_by_name,
+    )
+    if recent_form is not None:
+        deck_dict["recent_form"] = list(recent_form)
+    if revision_progression is not None:
+        deck_dict["revision_progression"] = revision_progression
     if collection is not None or wildcards is not None:
         deck_dict["craftability"] = evaluate_deck_craftability(
             deck_dict, collection or {}, wildcards or {}, catalog_rarities
@@ -1843,18 +2161,27 @@ def _build_profile_summary(conn, owner: str, *, include_private_replays: bool = 
         if isinstance(c, dict)
     }
     catalog_rarities = _catalog_rarities_for_cards(conn, all_card_names)
+    catalog_by_name = _catalog_by_name(conn)
     canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(conn, deck_rows, viewer_owner=owner)
-    decks = [
-        _deck_row_to_dict(
-            r,
-            collection=collection,
-            wildcards=wildcards,
-            catalog_rarities=catalog_rarities,
-            canonical_info=canon_by_hash.get(_deck_row_list_hash(r)),
-            community_summary=comm_by_hash.get(_deck_row_list_hash(r)),
+    decks = []
+    for r in deck_rows:
+        rf, rev_prog = _recent_form_and_lineage(
+            conn, owner, str(r["id"]), str(r["deck_identity"] or "")
         )
-        for r in deck_rows
-    ]
+        decks.append(
+            _deck_row_to_dict(
+                r,
+                collection=collection,
+                wildcards=wildcards,
+                catalog_rarities=catalog_rarities,
+                catalog_by_name=catalog_by_name,
+                recent_form=rf,
+                revision_progression=rev_prog,
+                canonical_info=canon_by_hash.get(_deck_row_list_hash(r)),
+                community_summary=comm_by_hash.get(_deck_row_list_hash(r)),
+            )
+        )
+    banlist_alerts = deck_rules.build_banlist_alerts(decks, catalog_by_name=catalog_by_name)
 
     constructed_label = format_rank_label(
         prof.get("constructed_rank_class", ""),
@@ -1920,6 +2247,7 @@ def _build_profile_summary(conn, owner: str, *, include_private_replays: bool = 
             ],
         },
         "decks": decks,
+        "banlist_alerts": banlist_alerts,
         "recent_matches": recent_matches,
         "linked_accounts": list_linked_accounts(conn, owner),
         "discord": {
@@ -2437,6 +2765,10 @@ async def deck_detail_page(request: Request, slug: str):
         canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(
             conn, [row], viewer_owner=auth["owner"] if auth else None
         )
+        catalog_by_name = _catalog_by_name(conn)
+        recent_form, revision_progression = _recent_form_and_lineage(
+            conn, row_owner, str(row["id"]), str(row["deck_identity"] or "")
+        )
         lh = _deck_row_list_hash(row)
         canon_info = canon_by_hash.get(lh)
         comm_info = comm_by_hash.get(lh)
@@ -2445,6 +2777,9 @@ async def deck_detail_page(request: Request, slug: str):
             collection=collection,
             wildcards=wildcards,
             catalog_rarities=catalog_rarities,
+            catalog_by_name=catalog_by_name,
+            recent_form=recent_form,
+            revision_progression=revision_progression,
             author_name=author_display,
             author_is_patron=bool(row["author_is_patron"]),
             canonical_info=canon_info,
@@ -2461,6 +2796,9 @@ async def deck_detail_page(request: Request, slug: str):
         name="deck_detail.html",
         context={
             "deck": deck,
+            "legality": deck["legality"],
+            "recent_form": recent_form,
+            "revision_progression": revision_progression,
             "performance": performance,
             "canonical": canon_info
             or {
@@ -2543,6 +2881,7 @@ async def player_profile_page(request: Request, handle: str):
                     if isinstance(c, dict)
                 }
                 viewer_rarities = _catalog_rarities_for_cards(conn, names)
+        catalog_by_name = _catalog_by_name(conn)
         canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(
             conn, public_rows, viewer_owner=auth["owner"] if auth else None
         )
@@ -2552,6 +2891,7 @@ async def player_profile_page(request: Request, handle: str):
                 collection=viewer_col,
                 wildcards=viewer_wc,
                 catalog_rarities=viewer_rarities,
+                catalog_by_name=catalog_by_name,
                 canonical_info=canon_by_hash.get(_deck_row_list_hash(r)),
                 community_summary=comm_by_hash.get(_deck_row_list_hash(r)),
             )
@@ -3228,18 +3568,59 @@ async def api_sync_push(request: Request):
                     rarity = ""
                 grp_id = int(entry.get("grp_id") or 0) if str(entry.get("grp_id") or "").isdigit() else 0
                 colors = "".join(c for c in str(entry.get("colors") or "").upper() if c in "WUBRG")[:5]
+                raw_ci = entry.get("color_identity")
+                if isinstance(raw_ci, (list, tuple, set)):
+                    ci_str = "".join(sorted({str(c).upper() for c in raw_ci if str(c).upper() in "WUBRG"}))[:5]
+                    if not ci_str and len(raw_ci) == 0:
+                        ci_str = ""
+                else:
+                    ci_text = str(raw_ci or "").strip().upper()
+                    if ci_text == "C":
+                        ci_str = "C"
+                    else:
+                        ci_str = "".join(c for c in ci_text if c in "WUBRG")[:5]
+                mana_cost = str(entry.get("mana_cost") or "").strip()[:60]
+                type_line = " ".join(str(entry.get("type_line") or "").split())[:120]
+                raw_leg = entry.get("legalities")
+                if isinstance(raw_leg, dict):
+                    compact_leg = {
+                        str(k).lower(): str(v).lower()
+                        for k, v in raw_leg.items()
+                        if str(v).lower() in {"legal", "banned", "restricted", "not_legal"}
+                    }
+                    legalities_json = json.dumps(compact_leg, separators=(",", ":"))
+                else:
+                    legalities_json = "{}"
                 conn.execute(
                     """
-                    INSERT INTO card_catalog_cache (name_key, name, rarity, grp_id, colors, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO card_catalog_cache (
+                        name_key, name, rarity, grp_id, colors, color_identity,
+                        mana_cost, type_line, legalities_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(name_key) DO UPDATE SET
                         name = excluded.name,
                         rarity = CASE WHEN excluded.rarity != '' THEN excluded.rarity ELSE card_catalog_cache.rarity END,
                         grp_id = CASE WHEN excluded.grp_id > 0 THEN excluded.grp_id ELSE card_catalog_cache.grp_id END,
                         colors = CASE WHEN excluded.colors != '' THEN excluded.colors ELSE card_catalog_cache.colors END,
+                        color_identity = CASE WHEN excluded.color_identity != '' THEN excluded.color_identity ELSE card_catalog_cache.color_identity END,
+                        mana_cost = CASE WHEN excluded.mana_cost != '' THEN excluded.mana_cost ELSE card_catalog_cache.mana_cost END,
+                        type_line = CASE WHEN excluded.type_line != '' THEN excluded.type_line ELSE card_catalog_cache.type_line END,
+                        legalities_json = CASE WHEN excluded.legalities_json != '{}' THEN excluded.legalities_json ELSE card_catalog_cache.legalities_json END,
                         updated_at = excluded.updated_at
                     """,
-                    (_name_key(cname), cname, rarity, grp_id, colors, now),
+                    (
+                        _name_key(cname),
+                        cname,
+                        rarity,
+                        grp_id,
+                        colors,
+                        ci_str,
+                        mana_cost,
+                        type_line,
+                        legalities_json,
+                        now,
+                    ),
                 )
                 if grp_id > 0:
                     conn.execute(
@@ -3553,6 +3934,14 @@ async def api_ack_pending_deck(request: Request, deck_id: str):
     return JSONResponse({"ok": True, "status": status})
 
 
+@router.get("/v1/meta/banlists")
+async def api_meta_banlists():
+    return JSONResponse(
+        deck_rules.get_banlists_payload(),
+        headers={"Cache-Control": "public, max-age=300"},
+    )
+
+
 @router.get("/v1/decks")
 async def api_my_decks(request: Request):
     auth = await resolve_auth(request, required=True)
@@ -3575,21 +3964,33 @@ async def api_my_decks(request: Request):
             if isinstance(c, dict)
         }
         rarities = _catalog_rarities_for_cards(conn, names)
+        catalog_by_name = _catalog_by_name(conn)
         canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(
             conn, rows, viewer_owner=auth["owner"]
         )
-        decks = [
-            _deck_row_to_dict(
-                r,
-                collection=collection,
-                wildcards=wildcards,
-                catalog_rarities=rarities,
-                canonical_info=canon_by_hash.get(_deck_row_list_hash(r)),
-                community_summary=comm_by_hash.get(_deck_row_list_hash(r)),
+        decks = []
+        for r in rows:
+            rf, rev_prog = _recent_form_and_lineage(
+                conn, auth["owner"], str(r["id"]), str(r["deck_identity"] or "")
             )
-            for r in rows
-        ]
-    return JSONResponse({"ok": True, "decks": decks}, headers={"Cache-Control": "no-store"})
+            decks.append(
+                _deck_row_to_dict(
+                    r,
+                    collection=collection,
+                    wildcards=wildcards,
+                    catalog_rarities=rarities,
+                    catalog_by_name=catalog_by_name,
+                    recent_form=rf,
+                    revision_progression=rev_prog,
+                    canonical_info=canon_by_hash.get(_deck_row_list_hash(r)),
+                    community_summary=comm_by_hash.get(_deck_row_list_hash(r)),
+                )
+            )
+        banlist_alerts = deck_rules.build_banlist_alerts(decks, catalog_by_name=catalog_by_name)
+    return JSONResponse(
+        {"ok": True, "decks": decks, "banlist_alerts": banlist_alerts},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/v1/decks")
@@ -3644,17 +4045,72 @@ async def api_create_deck(request: Request):
         canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(
             conn, [row], viewer_owner=auth["owner"]
         )
+        catalog_by_name = _catalog_by_name(conn)
+        rf, rev_prog = _recent_form_and_lineage(
+            conn, auth["owner"], str(row["id"]), str(row["deck_identity"] or "")
+        )
         lh = _deck_row_list_hash(row)
         deck = _deck_row_to_dict(
             row,
             collection=collection,
             wildcards=wildcards,
+            catalog_by_name=catalog_by_name,
+            recent_form=rf,
+            revision_progression=rev_prog,
             canonical_info=canon_by_hash.get(lh),
             community_summary=comm_by_hash.get(lh),
         )
     if deck.get("is_public"):
         _notify_discord_feed()
     return JSONResponse({"ok": True, "deck": deck}, status_code=201)
+
+
+@router.post("/v1/decks/brew")
+async def api_brew_deck(request: Request):
+    auth = await resolve_auth(request, required=True, check_csrf=True)
+    _check_deck_ai_rate_limit(auth["owner"])
+    try:
+        raw_body = await request.body()
+        body = json.loads(raw_body) if raw_body.strip() else {}
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Body must be a JSON object")
+
+    raw_seeds = body.get("seed_cards") if "seed_cards" in body else body.get("seeds")
+    if raw_seeds is None:
+        seed_cards: list[Any] = []
+    elif isinstance(raw_seeds, list):
+        seed_cards = raw_seeds
+    elif isinstance(raw_seeds, str):
+        seed_cards = [s.strip() for s in raw_seeds.split(",") if s.strip()]
+    else:
+        raise HTTPException(422, "seed_cards must be a list of card names or entries")
+
+    fmt_name = str(body.get("format") or body.get("format_name") or "standard").strip()
+    wildcard_budget = body.get("wildcard_budget", "owned_only")
+    archetype_hint = str(body.get("archetype_hint") or body.get("archetype") or "").strip()[:200]
+
+    with _get_db().get_db() as conn:
+        prof = conn.execute(
+            "SELECT collection_json, wildcards_json FROM player_profiles WHERE owner = ?",
+            (auth["owner"],),
+        ).fetchone()
+        collection = json.loads(prof["collection_json"] or "{}") if prof else {}
+        wildcards = json.loads(prof["wildcards_json"] or "{}") if prof else {}
+        catalog_by_name = _catalog_by_name(conn)
+
+    result = await _run_deck_ai_sync(
+        deck_rules.brew_deck_web,
+        seed_cards,
+        format_name=fmt_name,
+        wildcard_budget=wildcard_budget,
+        archetype_hint=archetype_hint,
+        collection=collection,
+        wildcards=wildcards,
+        catalog_by_name=catalog_by_name,
+    )
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @router.patch("/v1/decks/{deck_id}")
@@ -3748,6 +4204,16 @@ async def api_update_deck(request: Request, deck_id: str):
                     )
         refresh_owner_deck_stats(conn, auth["owner"])
         row = conn.execute("SELECT * FROM synced_decks WHERE id = ?", (deck_id,)).fetchone()
+        new_ident = str(row["deck_identity"] or "").strip()
+        if new_ident != old_ident:
+            _record_deck_revision(
+                conn,
+                auth["owner"],
+                deck_id,
+                old_ident,
+                new_ident,
+                changes_summary="Deck list updated" if next_name == old_name else f"Updated {next_name}",
+            )
         lh = _deck_row_list_hash(row)
         if "name" in body and next_name != old_name and lh:
             c_row = conn.execute(
@@ -3764,6 +4230,8 @@ async def api_update_deck(request: Request, deck_id: str):
         ).fetchone()
         collection = json.loads(prof["collection_json"] or "{}") if prof else {}
         wildcards = json.loads(prof["wildcards_json"] or "{}") if prof else {}
+        catalog_by_name = _catalog_by_name(conn)
+        rf, rev_prog = _recent_form_and_lineage(conn, auth["owner"], deck_id, new_ident)
         canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(
             conn, [row], viewer_owner=auth["owner"]
         )
@@ -3771,6 +4239,9 @@ async def api_update_deck(request: Request, deck_id: str):
             row,
             collection=collection,
             wildcards=wildcards,
+            catalog_by_name=catalog_by_name,
+            recent_form=rf,
+            revision_progression=rev_prog,
             canonical_info=canon_by_hash.get(lh),
             community_summary=comm_by_hash.get(lh),
         )
@@ -3859,11 +4330,18 @@ async def api_clone_deck(request: Request, deck_id: str):
         canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(
             conn, [row], viewer_owner=auth["owner"]
         )
+        catalog_by_name = _catalog_by_name(conn)
+        rf, rev_prog = _recent_form_and_lineage(
+            conn, auth["owner"], str(row["id"]), str(row["deck_identity"] or "")
+        )
         lh = _deck_row_list_hash(row)
         deck = _deck_row_to_dict(
             row,
             collection=collection,
             wildcards=wildcards,
+            catalog_by_name=catalog_by_name,
+            recent_form=rf,
+            revision_progression=rev_prog,
             canonical_info=canon_by_hash.get(lh),
             community_summary=comm_by_hash.get(lh),
         )
@@ -3889,6 +4367,319 @@ async def api_queue_deck_for_arena(request: Request, deck_id: str):
         if cur.rowcount == 0:
             raise HTTPException(404, "Deck not found")
     return JSONResponse({"ok": True, "status": "pending"})
+
+
+@router.post("/v1/decks/{deck_id}/modifications")
+async def api_deck_modifications(request: Request, deck_id: str):
+    auth = await resolve_auth(request, required=True, check_csrf=True)
+    _check_deck_ai_rate_limit(auth["owner"])
+    try:
+        raw_body = await request.body()
+        body = json.loads(raw_body) if raw_body.strip() else {}
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Body must be a JSON object")
+
+    with _get_db().get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM synced_decks WHERE id = ? AND owner = ?",
+            (deck_id, auth["owner"]),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Deck not found")
+        prof = conn.execute(
+            "SELECT collection_json, wildcards_json FROM player_profiles WHERE owner = ?",
+            (auth["owner"],),
+        ).fetchone()
+        collection = json.loads(prof["collection_json"] or "{}") if prof else {}
+        wildcards = json.loads(prof["wildcards_json"] or "{}") if prof else {}
+        catalog_by_name = _catalog_by_name(conn)
+
+        revs = conn.execute(
+            "SELECT old_identity, new_identity FROM deck_revisions WHERE owner = ? AND deck_id = ?",
+            (auth["owner"], deck_id),
+        ).fetchall()
+        cur_ident = str(row["deck_identity"] or "").strip()
+        all_idents = (
+            {cur_ident}
+            | {str(r["old_identity"] or "").strip() for r in revs}
+            | {str(r["new_identity"] or "").strip() for r in revs}
+        )
+        all_idents.discard("")
+        deck_name_lc = str(row["name"] or "").strip().lower()
+        loss_rows = conn.execute(
+            """
+            SELECT match_id, format_name, opponent_colors, turns, deck_identity, deck_name
+            FROM player_matches
+            WHERE owner = ? AND lower(result) = 'loss'
+            ORDER BY played_at DESC, id DESC
+            LIMIT 50
+            """,
+            (auth["owner"],),
+        ).fetchall()
+        recent_losses: list[dict[str, Any]] = []
+        for lr in loss_rows:
+            m_ident = str(lr["deck_identity"] or "").strip()
+            m_name = str(lr["deck_name"] or "").strip().lower()
+            if (m_ident and m_ident in all_idents) or (not m_ident and deck_name_lc and m_name == deck_name_lc):
+                recent_losses.append(
+                    {
+                        "match_id": lr["match_id"],
+                        "format_name": lr["format_name"] or "",
+                        "opponent_colors": lr["opponent_colors"] or "",
+                        "turns": int(lr["turns"] or 0),
+                    }
+                )
+                if len(recent_losses) >= 5:
+                    break
+
+        deck_obj = {
+            "id": row["id"],
+            "name": row["name"],
+            "format": row["format"],
+            "main": json.loads(row["main_json"] or "[]"),
+            "sideboard": json.loads(row["sideboard_json"] or "[]"),
+            "commander": json.loads(row["commander_json"] or "[]"),
+            "companion": json.loads(row["companion_json"] or "[]"),
+        }
+
+    fmt_name = str(body.get("format") or body.get("format_name") or row["format"] or "").strip()
+    goal = str(body.get("goal") or "").strip()[:300]
+    owned_only = bool(body.get("owned_only", True))
+
+    result = await _run_deck_ai_sync(
+        deck_rules.tune_deck_web,
+        deck_obj,
+        format_name=fmt_name,
+        goal=goal,
+        owned_only=owned_only,
+        collection=collection,
+        wildcards=wildcards,
+        recent_losses=recent_losses,
+        catalog_by_name=catalog_by_name,
+    )
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/v1/decks/{deck_id}/modifications/apply")
+async def api_apply_deck_modifications(request: Request, deck_id: str):
+    auth = await resolve_auth(request, required=True, check_csrf=True)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Body must be a JSON object")
+
+    raw_changes = body.get("changes")
+    if not isinstance(raw_changes, list):
+        raise HTTPException(422, "changes must be a list")
+    if len(raw_changes) > 50:
+        raise HTTPException(422, "Too many modification changes in a single request (max 50)")
+    checked_changes = [c for c in raw_changes if isinstance(c, dict) and c.get("checked", True)]
+    if not checked_changes:
+        raise HTTPException(422, "At least one checked change is required")
+
+    with _get_db().get_db() as conn:
+        existing = conn.execute(
+            "SELECT * FROM synced_decks WHERE id = ? AND owner = ?",
+            (deck_id, auth["owner"]),
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(404, "Deck not found")
+
+        old_ident = str(existing["deck_identity"] or "").strip()
+        old_piles = {
+            "main": json.loads(existing["main_json"] or "[]"),
+            "sideboard": json.loads(existing["sideboard_json"] or "[]"),
+            "commander": json.loads(existing["commander_json"] or "[]"),
+            "companion": json.loads(existing["companion_json"] or "[]"),
+        }
+        try:
+            updated_piles = deck_rules.apply_modification_changes_web(old_piles, checked_changes)
+            sanitized_piles = {
+                "main": _sanitize_card_entries(updated_piles.get("main") or [], max_cards=250),
+                "sideboard": _sanitize_card_entries(updated_piles.get("sideboard") or [], max_cards=100),
+                "commander": _sanitize_card_entries(updated_piles.get("commander") or [], max_cards=5),
+                "companion": _sanitize_card_entries(updated_piles.get("companion") or [], max_cards=5),
+            }
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        if not sanitized_piles.get("main"):
+            raise HTTPException(422, "Main deck cannot be empty after applying changes")
+
+        target_fmt = str(body.get("format") or existing["format"] or "standard")
+        fmt_key = deck_rules.canonical_format(target_fmt)
+        catalog_by_name = _catalog_by_name(conn)
+        catalog_idx = deck_rules._index_catalog(catalog_by_name)
+        for ch in checked_changes:
+            kind = str(ch.get("kind") or "").strip().lower()
+            if kind in ("add", "swap", "swap_commander"):
+                add_name = str(ch.get("add_card") or "").strip()
+                norm_add = deck_rules.normalize_card_name(add_name)
+                meta = catalog_idx.get(norm_add)
+                if not deck_rules._card_allowed_in_format(
+                    norm_add, meta, fmt_key, as_commander=(kind == "swap_commander")
+                ):
+                    raise HTTPException(
+                        422, f"{add_name or norm_add} is not legal in {deck_rules.format_display_name(fmt_key)}"
+                    )
+
+        prof = conn.execute(
+            "SELECT collection_json, wildcards_json FROM player_profiles WHERE owner = ?",
+            (auth["owner"],),
+        ).fetchone()
+        collection = json.loads(prof["collection_json"] or "{}") if prof else {}
+        wildcards = json.loads(prof["wildcards_json"] or "{}") if prof else {}
+
+        # Require explicit wildcard confirmation when newly added cards exceed synced collection.
+        if collection and not bool(body.get("confirm_wildcards")):
+            owned_by_norm = deck_rules._normalize_collection_web(collection, catalog_idx)
+            old_counts: Counter[str] = Counter()
+            new_counts: Counter[str] = Counter()
+            for p_name in ("commander", "main", "sideboard", "companion"):
+                for entry in old_piles.get(p_name) or []:
+                    old_counts[deck_rules.normalize_card_name(entry.get("name") or "")] += int(
+                        entry.get("count") or 0
+                    )
+                for entry in sanitized_piles.get(p_name) or []:
+                    new_counts[deck_rules.normalize_card_name(entry.get("name") or "")] += int(
+                        entry.get("count") or 0
+                    )
+            for norm, new_qty in new_counts.items():
+                if not norm or new_qty <= old_counts.get(norm, 0):
+                    continue
+                meta = catalog_idx.get(norm)
+                if deck_rules._is_basic_land_web(norm, meta):
+                    continue
+                owned_qty = owned_by_norm.get(norm, 0)
+                if new_qty > max(old_counts.get(norm, 0), owned_qty):
+                    raise HTTPException(
+                        422,
+                        "Wildcard confirmation required for unowned card changes (pass confirm_wildcards=true).",
+                    )
+
+        _upsert_deck_record(
+            conn,
+            auth["owner"],
+            deck_id=deck_id,
+            arena_deck_id=str(existing["arena_deck_id"] or ""),
+            name=str(existing["name"] or ""),
+            fmt=target_fmt,
+            piles=sanitized_piles,
+            archetype=str(existing["archetype"] or ""),
+            colors=str(existing["colors"] or ""),
+            description=str(existing["description"] or ""),
+            is_public=bool(existing["is_public"]),
+            queue_for_arena=bool(body.get("queue_for_arena", True)),
+            clear_empty_meta=False,
+        )
+
+        summary_parts: list[str] = []
+        for ch in checked_changes[:5]:
+            kind = str(ch.get("kind") or "").strip().lower()
+            cut_c = str(ch.get("cut_card") or "").strip()
+            add_c = str(ch.get("add_card") or "").strip()
+            if kind == "swap_commander" and add_c:
+                summary_parts.append(f"Commander: {cut_c} -> {add_c}" if cut_c else f"Commander -> {add_c}")
+            elif kind == "swap" and cut_c and add_c:
+                summary_parts.append(f"-{cut_c} / +{add_c}")
+            elif kind == "cut" and cut_c:
+                summary_parts.append(f"-{cut_c}")
+            elif kind == "add" and add_c:
+                summary_parts.append(f"+{add_c}")
+        changes_summary = "; ".join(summary_parts) or f"Applied {len(checked_changes)} change(s)"
+
+        updated_row = conn.execute("SELECT * FROM synced_decks WHERE id = ?", (deck_id,)).fetchone()
+        new_ident = str(updated_row["deck_identity"] or "").strip()
+        _record_deck_revision(
+            conn,
+            auth["owner"],
+            deck_id,
+            old_ident,
+            new_ident,
+            changes_summary=changes_summary,
+        )
+        refresh_owner_deck_stats(conn, auth["owner"])
+        row = conn.execute("SELECT * FROM synced_decks WHERE id = ?", (deck_id,)).fetchone()
+        rf, rev_prog = _recent_form_and_lineage(conn, auth["owner"], deck_id, new_ident)
+        canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(
+            conn, [row], viewer_owner=auth["owner"]
+        )
+        lh = _deck_row_list_hash(row)
+        deck = _deck_row_to_dict(
+            row,
+            collection=collection,
+            wildcards=wildcards,
+            catalog_by_name=catalog_by_name,
+            recent_form=rf,
+            revision_progression=rev_prog,
+            canonical_info=canon_by_hash.get(lh),
+            community_summary=comm_by_hash.get(lh),
+        )
+    if deck.get("is_public"):
+        _notify_discord_feed()
+    return JSONResponse({"ok": True, "deck": deck, "applied_count": len(checked_changes)})
+
+
+@router.post("/v1/decks/{deck_id}/adapt")
+async def api_adapt_deck(request: Request, deck_id: str):
+    auth = await resolve_auth(request, required=True, check_csrf=True)
+    _check_deck_ai_rate_limit(auth["owner"])
+    try:
+        raw_body = await request.body()
+        body = json.loads(raw_body) if raw_body.strip() else {}
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Body must be a JSON object")
+
+    with _get_db().get_db() as conn:
+        src = conn.execute(
+            """
+            SELECT d.*, COALESCE(p.leaderboard_opt_in, 1) AS author_opt_in
+            FROM synced_decks d
+            LEFT JOIN player_profiles p ON p.owner = d.owner
+            WHERE d.id = ?
+            """,
+            (deck_id,),
+        ).fetchone()
+        if src is None:
+            raise HTTPException(404, "Deck not found")
+        src_owner = str(src["owner"] or "")
+        public_ok = bool(src["is_public"]) and (src_owner.startswith("source:") or bool(src["author_opt_in"]))
+        if not public_ok and src_owner != auth["owner"]:
+            raise HTTPException(404, "Deck not found")
+
+        prof = conn.execute(
+            "SELECT collection_json, wildcards_json FROM player_profiles WHERE owner = ?",
+            (auth["owner"],),
+        ).fetchone()
+        collection = json.loads(prof["collection_json"] or "{}") if prof else {}
+        wildcards = json.loads(prof["wildcards_json"] or "{}") if prof else {}
+        catalog_by_name = _catalog_by_name(conn)
+
+        deck_obj = {
+            "id": src["id"],
+            "name": src["name"],
+            "format": src["format"],
+            "main": json.loads(src["main_json"] or "[]"),
+            "sideboard": json.loads(src["sideboard_json"] or "[]"),
+            "commander": json.loads(src["commander_json"] or "[]"),
+            "companion": json.loads(src["companion_json"] or "[]"),
+        }
+
+    fmt_name = str(body.get("format") or body.get("format_name") or src["format"] or "").strip()
+    result = await _run_deck_ai_sync(
+        deck_rules.adapt_deck_web,
+        deck_obj,
+        format_name=fmt_name,
+        collection=collection,
+        wildcards=wildcards,
+        catalog_by_name=catalog_by_name,
+    )
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/v1/decks/discover")
@@ -3940,6 +4731,7 @@ async def api_discover_decks(
             if isinstance(c, dict)
         }
         rarities = _catalog_rarities_for_cards(conn, names)
+        catalog_by_name = _catalog_by_name(conn)
         canon_by_hash, comm_by_hash = _batch_canonical_and_community_meta(
             conn, rows, viewer_owner=auth["owner"] if auth else None
         )
@@ -3954,6 +4746,7 @@ async def api_discover_decks(
                 collection=collection if auth else None,
                 wildcards=wildcards if auth else None,
                 catalog_rarities=rarities,
+                catalog_by_name=catalog_by_name,
                 author_name=author_display,
                 author_is_patron=bool(r["author_is_patron"]),
                 canonical_info=canon_by_hash.get(lh),
@@ -4097,6 +4890,7 @@ def compute_leaderboard_entries(
             if isinstance(c, dict)
         }
         rarities = _catalog_rarities_for_cards(conn, names)
+        catalog_by_name = _catalog_by_name(conn)
         for r in rows:
             author_display = r["author_name"] or anonymous_handle(r["owner"])
             is_src = str(r["owner"] or "").startswith("source:")
@@ -4105,6 +4899,7 @@ def compute_leaderboard_entries(
                 collection=collection if auth_owner else None,
                 wildcards=wildcards if auth_owner else None,
                 catalog_rarities=rarities,
+                catalog_by_name=catalog_by_name,
                 author_name=author_display,
                 author_is_patron=bool(r["author_is_patron"]),
             )

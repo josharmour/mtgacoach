@@ -381,6 +381,7 @@ class CompactCoachPanel(QWidget):
     deck_suggestions_requested = Signal()
     modify_deck_requested = Signal(dict)
     choose_deck_requested = Signal(dict)
+    limited_builder_requested = Signal(dict)
 
     _PERTINENT_LOG_ROLES = frozenset({"spoken", "error", "status", "advice"})
 
@@ -463,6 +464,8 @@ class CompactCoachPanel(QWidget):
         self._last_mcts: Any = None
         self._last_plan: Any = None
         self._now: tuple[str, str] | None = None
+        self._active_limited_preview: dict[str, Any] = {}
+        self._active_deck_screen_context: dict[str, Any] = {}
 
         self._build_ui()
         self._wire_session()
@@ -595,6 +598,60 @@ class CompactCoachPanel(QWidget):
         intervention_layout.addWidget(intervention_btn_row)
         self.deck_intervention_banner.hide()
         root.addWidget(self.deck_intervention_banner)
+
+        # Limited Pool Detected prompt card (non-intrusive alternative to auto-popping modal).
+        self.limited_pool_banner, limited_pool_layout = _card()
+        self.limited_pool_banner.setObjectName("limitedPoolBanner")
+        self.limited_pool_label = QLabel()
+        self.limited_pool_label.setObjectName("limitedPoolLabel")
+        self.limited_pool_label.setTextFormat(Qt.PlainText)
+        self.limited_pool_label.setWordWrap(True)
+        limited_pool_layout.addWidget(self.limited_pool_label)
+        limited_pool_btns = QHBoxLayout()
+        limited_pool_btns.setContentsMargins(0, 0, 0, 0)
+        limited_pool_btns.setSpacing(6)
+        self.limited_pool_open_btn = QPushButton("Open 40-Card Builder")
+        self.limited_pool_open_btn.setObjectName("limitedPoolOpenButton")
+        self.limited_pool_open_btn.setProperty("variant", "primary")
+        self.limited_pool_open_btn.setToolTip(
+            "Open the interactive 40-card Limited Deck Builder in Decks → Build a Deck"
+        )
+        self.limited_pool_open_btn.clicked.connect(self._on_limited_pool_open_clicked)
+        self.limited_pool_dismiss_btn = QPushButton("Dismiss")
+        self.limited_pool_dismiss_btn.setObjectName("limitedPoolDismissButton")
+        self.limited_pool_dismiss_btn.clicked.connect(self._dismiss_limited_pool_prompt)
+        limited_pool_btns.addWidget(self.limited_pool_open_btn)
+        limited_pool_btns.addWidget(self.limited_pool_dismiss_btn)
+        limited_pool_btns.addStretch(1)
+        limited_pool_layout.addLayout(limited_pool_btns)
+        self.limited_pool_banner.hide()
+
+        # Arena Deck-Screen Context Companion chip (shows legality & Show Modifications shortcut).
+        self.deck_screen_banner, deck_screen_layout = _card()
+        self.deck_screen_banner.setObjectName("deckScreenBanner")
+        self.deck_screen_label = QLabel()
+        self.deck_screen_label.setObjectName("deckScreenLabel")
+        self.deck_screen_label.setTextFormat(Qt.PlainText)
+        self.deck_screen_label.setWordWrap(True)
+        deck_screen_layout.addWidget(self.deck_screen_label)
+        deck_screen_btns = QHBoxLayout()
+        deck_screen_btns.setContentsMargins(0, 0, 0, 0)
+        deck_screen_btns.setSpacing(6)
+        self.deck_screen_modify_btn = QPushButton("Show Modifications")
+        self.deck_screen_modify_btn.setObjectName("deckScreenModifyButton")
+        self.deck_screen_modify_btn.setProperty("variant", "primary")
+        self.deck_screen_modify_btn.setToolTip(
+            "Open this deck in DecksTab editor with legality checks and Coach tune suggestions"
+        )
+        self.deck_screen_modify_btn.clicked.connect(self._on_deck_screen_modify_clicked)
+        self.deck_screen_dismiss_btn = QPushButton("Dismiss")
+        self.deck_screen_dismiss_btn.setObjectName("deckScreenDismissButton")
+        self.deck_screen_dismiss_btn.clicked.connect(self._dismiss_deck_screen_context)
+        deck_screen_btns.addWidget(self.deck_screen_modify_btn)
+        deck_screen_btns.addWidget(self.deck_screen_dismiss_btn)
+        deck_screen_btns.addStretch(1)
+        deck_screen_layout.addLayout(deck_screen_btns)
+        self.deck_screen_banner.hide()
 
         self.arena_status_label = QLabel()
         self.arena_status_label.setObjectName("arenaConnectionStatus")
@@ -964,6 +1021,8 @@ class CompactCoachPanel(QWidget):
         self.concede_cancel_btn.hide()
         self.notice_row.setFixedHeight(24)
         shell.addWidget(self.notice_row)
+        shell.addWidget(self.deck_screen_banner)
+        shell.addWidget(self.limited_pool_banner)
 
         # Essential information uses stable line budgets, even while stale or idle.
         self.now_reason.setParent(self.content_body)
@@ -2019,6 +2078,104 @@ class CompactCoachPanel(QWidget):
             self._dismiss_deck_intervention()
         self.choose_deck_requested.emit(payload)
 
+    def show_limited_pool_prompt(self, data: dict[str, Any] | None) -> None:
+        """Show a non-intrusive card when a Draft/Sealed pool is detected."""
+        if not isinstance(data, dict) or not data:
+            self._dismiss_limited_pool_prompt()
+            return
+        preview_raw = data.get("preview")
+        if isinstance(preview_raw, dict) and preview_raw:
+            preview = dict(preview_raw)
+            if data.get("event") and not preview.get("event"):
+                preview["event"] = data["event"]
+            if data.get("pool_size") and not preview.get("pool_size"):
+                preview["pool_size"] = data["pool_size"]
+        else:
+            preview = dict(data)
+        self._active_limited_preview = preview
+
+        raw_pool_size = (
+            data.get("pool_size") if data.get("pool_size") is not None else preview.get("pool_size")
+        )
+        try:
+            pool_count = int(raw_pool_size or 0)
+        except (TypeError, ValueError):
+            pool_count = 0
+        if pool_count <= 0:
+            cards_list = preview.get("pool") or data.get("pool") or data.get("cards") or []
+            if isinstance(cards_list, list):
+                pool_count = sum(
+                    int(item.get("count", 1) or 0) if isinstance(item, dict) else 1 for item in cards_list
+                )
+        if pool_count > 0:
+            text = f"Limited pool detected ({pool_count} cards) — Open 40-Card Builder"
+        else:
+            event_name = str(preview.get("event") or data.get("event") or "").strip()
+            if event_name:
+                text = f"Limited pool detected ({event_name}) — Open 40-Card Builder"
+            else:
+                text = "Limited pool detected — Open 40-Card Builder"
+        self.limited_pool_label.setText(text)
+        self.limited_pool_banner.show()
+
+    def _dismiss_limited_pool_prompt(self) -> None:
+        self._active_limited_preview = {}
+        if hasattr(self, "limited_pool_banner"):
+            self.limited_pool_banner.hide()
+
+    def _on_limited_pool_open_clicked(self) -> None:
+        self.limited_builder_requested.emit(dict(self._active_limited_preview))
+
+    def show_deck_screen_context(self, payload: dict[str, Any] | None) -> None:
+        """Show a subtle companion chip for the deck currently focused in Arena."""
+        if not isinstance(payload, dict) or not payload or payload.get("active") is False:
+            self._dismiss_deck_screen_context()
+            return
+        deck_name = str(payload.get("deck_name") or payload.get("name") or "").strip()
+        deck_id = str(payload.get("deck_id") or "").strip()
+        fmt_label = str(
+            payload.get("format_label")
+            or payload.get("format_name")
+            or payload.get("format")
+            or payload.get("format_key")
+            or ""
+        ).strip()
+        pill_label = str(payload.get("pill_label") or "").strip()
+        summary = str(payload.get("summary") or "").strip()
+        if not any((deck_name, deck_id, fmt_label, pill_label, summary)):
+            self._dismiss_deck_screen_context()
+            return
+
+        self._active_deck_screen_context = dict(payload)
+        legal = payload.get("legal")
+        if legal is False:
+            status_part = f"Illegal in {fmt_label}" if fmt_label else (pill_label or "Illegal")
+            tone = "bad"
+        elif legal is True:
+            status_part = f"Legal in {fmt_label}" if fmt_label else (pill_label or "Legal")
+            tone = "good"
+        else:
+            status_part = pill_label or (f"In {fmt_label}" if fmt_label else (summary or "Deck check"))
+            tone = "muted"
+
+        subject = deck_name or "Active deck"
+        self.deck_screen_label.setText(f"Viewing {subject} · {status_part}")
+        self.deck_screen_label.setProperty("tone", tone)
+        theme.repolish(self.deck_screen_label)
+        if summary:
+            self.deck_screen_banner.setToolTip(summary)
+        else:
+            self.deck_screen_banner.setToolTip("")
+        self.deck_screen_banner.show()
+
+    def _dismiss_deck_screen_context(self) -> None:
+        self._active_deck_screen_context = {}
+        if hasattr(self, "deck_screen_banner"):
+            self.deck_screen_banner.hide()
+
+    def _on_deck_screen_modify_clicked(self) -> None:
+        self.modify_deck_requested.emit(dict(self._active_deck_screen_context))
+
     def _open_safeguard_deck_suggestions(self) -> None:
         """Clear the safeguard pause and open deck suggestions using owned cards and wildcards."""
         self.after_match_popover.hide()
@@ -2189,6 +2346,12 @@ class CompactCoachPanel(QWidget):
                     else None
                 )
             )
+        pool_signal = getattr(self._session, "limitedPoolDetected", None)
+        if pool_signal is not None:
+            pool_signal.connect(self.show_limited_pool_prompt)
+        screen_ctx_signal = getattr(self._session, "deckScreenContextChanged", None)
+        if screen_ctx_signal is not None:
+            screen_ctx_signal.connect(self.show_deck_screen_context)
 
     def _on_volume_slider_changed(self, value: int) -> None:
         pct = max(0, min(100, int(value)))

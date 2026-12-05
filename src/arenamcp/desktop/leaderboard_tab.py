@@ -97,9 +97,27 @@ class LeaderboardTab(QWidget):
         self._workers: set[_Worker] = set()
         self._row_buttons: dict[int, QPushButton] = {}
         self._lb_seq = 0
+        self._deck_op_connected = False
         self._build_ui()
         if session is not None:
-            session.deckOpResult.connect(self.on_deck_op)
+            deck_op_sig = getattr(session, "deckOpResult", None)
+            if deck_op_sig is not None and hasattr(deck_op_sig, "connect"):
+                deck_op_sig.connect(self.on_deck_op)
+                self._deck_op_connected = True
+
+    def _disconnect_signals(self) -> None:
+        if self._session is not None and getattr(self, "_deck_op_connected", False):
+            deck_op_sig = getattr(self._session, "deckOpResult", None)
+            if deck_op_sig is not None and hasattr(deck_op_sig, "disconnect"):
+                try:
+                    deck_op_sig.disconnect(self.on_deck_op)
+                except (RuntimeError, TypeError):
+                    pass
+            self._deck_op_connected = False
+
+    def closeEvent(self, event: Any) -> None:
+        self._disconnect_signals()
+        super().closeEvent(event)
 
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
@@ -162,7 +180,8 @@ class LeaderboardTab(QWidget):
         opt_row.addWidget(self.save_settings_btn)
         lay.addLayout(opt_row)
 
-        # Pending web-planned decks banner
+        # Pending web-planned decks banner (hidden: web-to-Arena sync lives in Decks → My Decks;
+        # kept as attributes/methods for backward compatibility).
         self.pending_frame = QFrame()
         self.pending_frame.setProperty("card", True)
         p_lay = QHBoxLayout(self.pending_frame)
@@ -179,6 +198,12 @@ class LeaderboardTab(QWidget):
         p_lay.addWidget(self.pending_copy_btn)
         self.pending_frame.hide()
         lay.addWidget(self.pending_frame)
+
+        self.pending_sync_note = QLabel("Web-to-Arena deck sync lives in Decks → My Decks.")
+        self.pending_sync_note.setWordWrap(True)
+        self.pending_sync_note.setProperty("role", "muted")
+        self.pending_sync_note.hide()
+        lay.addWidget(self.pending_sync_note)
 
         # Filters
         filters = QHBoxLayout()
@@ -323,8 +348,10 @@ class LeaderboardTab(QWidget):
 
     def _set_pending_decks(self, decks: list[dict[str, Any]]) -> None:
         self._pending_decks = [d for d in decks if isinstance(d, dict)]
+        self.pending_frame.hide()
         if not self._pending_decks:
-            self.pending_frame.hide()
+            self.pending_label.setText("")
+            self.pending_sync_note.hide()
             return
         first = self._pending_decks[0]
         extra = f" (+{len(self._pending_decks) - 1} more)" if len(self._pending_decks) > 1 else ""
@@ -332,7 +359,10 @@ class LeaderboardTab(QWidget):
             f"Deck ready from mtgacoach.com: {first.get('name', 'Deck')} "
             f"({first.get('format', 'standard')}){extra}"
         )
-        self.pending_frame.show()
+        self.pending_sync_note.setText(
+            f"{len(self._pending_decks)} web-planned deck(s) ready from mtgacoach.com — sync in Decks → My Decks."
+        )
+        self.pending_sync_note.show()
 
     def refresh_leaderboard_only(self) -> None:
         tab = str(self.view_combo.currentData() or "rank")
@@ -586,9 +616,13 @@ class LeaderboardTab(QWidget):
             return
         mode = payload.get("mode")
         name = str(payload.get("name") or "Deck")
-        if mode == "bridge":
+        if mode in ("bridge", "bridge_in_place"):
             missing = int(payload.get("missing_count") or 0)
-            msg = f"Built '{name}' in Arena!"
+            msg = (
+                f"Updated '{name}' in place in Arena!"
+                if mode == "bridge_in_place"
+                else f"Built '{name}' in Arena!"
+            )
             if missing > 0:
                 msg += f" ({missing} missing copies — click Craft missing to spend wildcards.)"
                 self._last_craft_plan = list(payload.get("craft_plan") or [])

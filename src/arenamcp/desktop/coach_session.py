@@ -118,6 +118,9 @@ class CoachSession(QObject):
     deckOpResult = Signal(dict)  # update_deck / create_deck / craft result (#204)
     deckInterventionRequested = Signal(dict)  # loss-streak pause/offer for deck help
     deckTuneChanged = Signal(dict)  # Coach deck review / tune suggestions
+    deckBrewChanged = Signal(dict)  # Coach deck brew / adapt result
+    deckScreenContextChanged = Signal(dict)  # Active Arena deck screen legality context
+    limitedPoolDetected = Signal(dict)  # Draft/Sealed pool detected with build options
     availableEventsChanged = Signal(dict)
     eventDeckBuilt = Signal(dict)
     eventQueueStateChanged = Signal(dict)
@@ -603,8 +606,11 @@ class CoachSession(QObject):
     def request_collection(self) -> None:
         self._process.send_payload({"cmd": "get_collection"})
 
-    def request_update_deck(self, deck_id: str, piles: dict) -> None:
-        self._process.send_payload({"cmd": "update_deck", "deck_id": deck_id, "piles": piles})
+    def request_update_deck(self, deck_id: str, piles: dict, *, changes_summary: str = "") -> None:
+        payload: dict[str, Any] = {"cmd": "update_deck", "deck_id": deck_id, "piles": piles}
+        if changes_summary:
+            payload["changes_summary"] = str(changes_summary)
+        self._process.send_payload(payload)
 
     def request_create_deck(self, source_deck_id: str, name: str) -> None:
         self._process.send_payload({"cmd": "create_deck", "source_deck_id": source_deck_id, "name": name})
@@ -644,6 +650,70 @@ class CoachSession(QObject):
             payload["collection"] = collection
         if wildcards is not None:
             payload["wildcards"] = wildcards
+        self._process.send_payload(payload)
+
+    def request_brew_deck(
+        self,
+        seed_cards: list[str] | str,
+        *,
+        format_name: str = "standard",
+        wildcard_budget: str = "owned_only",
+        archetype_hint: str = "",
+        collection: dict | None = None,
+        wildcards: dict | None = None,
+    ) -> None:
+        seeds = (
+            [s.strip() for s in seed_cards.split(",") if s.strip()]
+            if isinstance(seed_cards, str)
+            else list(seed_cards or [])
+        )
+        payload: dict[str, Any] = {
+            "cmd": "brew_deck",
+            "seed_cards": seeds,
+            "format_name": format_name,
+            "wildcard_budget": wildcard_budget,
+            "archetype_hint": archetype_hint,
+        }
+        if collection is not None:
+            payload["collection"] = collection
+        if wildcards is not None:
+            payload["wildcards"] = wildcards
+        self._process.send_payload(payload)
+
+    def request_adapt_deck(
+        self,
+        deck: dict[str, Any],
+        *,
+        format_name: str = "",
+        collection: dict | None = None,
+        wildcards: dict | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "cmd": "adapt_deck",
+            "deck": dict(deck or {}),
+            "format_name": format_name,
+        }
+        if collection is not None:
+            payload["collection"] = collection
+        if wildcards is not None:
+            payload["wildcards"] = wildcards
+        self._process.send_payload(payload)
+
+    def request_apply_limited_deck(
+        self,
+        main_deck: list[dict[str, Any]],
+        *,
+        deck_name: str = "",
+        event_name: str = "",
+    ) -> None:
+        payload: dict[str, Any] = {
+            "cmd": "apply_limited_deck",
+            "main_deck": list(main_deck or []),
+        }
+        if deck_name:
+            payload["deck_name"] = deck_name
+        if event_name:
+            payload["event_name"] = event_name
         self._process.send_payload(payload)
 
     def analyze_deck(self, deck_id: str, *, refresh: bool = False) -> None:
@@ -1220,6 +1290,15 @@ class CoachSession(QObject):
 
         elif ev_type == "deck_tune":
             self.deckTuneChanged.emit({k: v for k, v in event.items() if k != "type"})
+
+        elif ev_type == "deck_brew":
+            self.deckBrewChanged.emit({k: v for k, v in event.items() if k != "type"})
+
+        elif ev_type == "deck_screen_context":
+            self.deckScreenContextChanged.emit({k: v for k, v in event.items() if k != "type"})
+
+        elif ev_type == "limited_pool_detected":
+            self.limitedPoolDetected.emit({k: v for k, v in event.items() if k != "type"})
 
         elif ev_type == "available_events":
             self.availableEventsChanged.emit({k: v for k, v in event.items() if k != "type"})

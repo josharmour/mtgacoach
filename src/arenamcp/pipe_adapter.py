@@ -171,6 +171,7 @@ class PipeAdapter:
         self.speech_completion = SpeechCompletion()
         self._commentary = None
         self._telemetry_handler: _InferenceTelemetryHandler | None = None
+        self._last_deck_screen_key: tuple[Any, ...] | None = None
 
     def _install_telemetry_handler(self) -> None:
         if self._telemetry_handler is not None:
@@ -255,6 +256,15 @@ class PipeAdapter:
 
     def limited_deck_preview(self, payload: dict) -> None:
         self._emit({"type": "limited_deck_preview", "data": payload})
+        if isinstance(payload, dict):
+            self.emit_limited_pool_detected(
+                {
+                    "event": str(payload.get("event") or ""),
+                    "pool_size": int(payload.get("pool_size") or len(payload.get("pool") or [])),
+                    "option_count": len(payload.get("options") or []),
+                    "preview": payload,
+                }
+            )
 
     def turn_plan(self, payload: dict[str, Any] | None) -> None:
         """Emit the static turn-plan panel payload (or None to clear).
@@ -392,6 +402,41 @@ class PipeAdapter:
                     ),
                 )
             self._commentary.offer(snapshot)
+
+        self._maybe_emit_deck_screen_context(snapshot)
+
+    def _maybe_emit_deck_screen_context(self, snapshot: dict[str, Any]) -> None:
+        if not isinstance(snapshot, dict):
+            return
+        try:
+            from arenamcp.deck_workshop_ops import detect_arena_deck_screen_context
+
+            if self._is_in_match(snapshot):
+                ctx = None
+            else:
+                coach = self._coach
+                library = getattr(coach, "_deck_library", None) if coach is not None else None
+                card_db = getattr(coach, "_card_db", None) if coach is not None else None
+                if card_db is None and coach is not None:
+                    inner = getattr(coach, "_coach", None)
+                    card_db = getattr(inner, "_card_db", None) if inner is not None else None
+                ctx = detect_arena_deck_screen_context(snapshot, library=library, card_db=card_db)
+            if ctx:
+                key = (
+                    ctx.get("deck_id", ""),
+                    ctx.get("deck_name", ""),
+                    ctx.get("format_key", ""),
+                    ctx.get("status", ""),
+                    ctx.get("pill_label", ""),
+                )
+                if key != self._last_deck_screen_key:
+                    self._last_deck_screen_key = key
+                    self.emit_deck_screen_context(ctx)
+            elif self._last_deck_screen_key is not None:
+                self._last_deck_screen_key = None
+                self.emit_deck_screen_context({})
+        except Exception:
+            return
 
     def emit_mcts_tree(self, tree_data: dict[str, Any]) -> None:
         """Emit a structured MCTS search tree evaluation to the GUI."""
@@ -830,9 +875,17 @@ class PipeAdapter:
                     target=self._handle_deck_bridge, args=("collection_async",), daemon=True
                 ).start()
             elif action == "update_deck":
+                from arenamcp import deck_workshop_ops
+
                 threading.Thread(
-                    target=self._handle_deck_bridge,
-                    args=("update_deck_async", str(cmd.get("deck_id") or ""), cmd.get("piles") or {}),
+                    target=deck_workshop_ops.update_deck_with_lineage_and_refresh,
+                    args=(
+                        coach,
+                        self,
+                        str(cmd.get("deck_id") or ""),
+                        cmd.get("piles") or {},
+                    ),
+                    kwargs={"changes_summary": str(cmd.get("changes_summary") or "")},
                     daemon=True,
                 ).start()
             elif action == "create_deck":
@@ -852,9 +905,35 @@ class PipeAdapter:
                     daemon=True,
                 ).start()
             elif action == "import_synced_deck":
+                from arenamcp import deck_workshop_ops
+
                 threading.Thread(
-                    target=self._handle_deck_bridge,
-                    args=("import_synced_deck_async", cmd.get("deck") or {}),
+                    target=deck_workshop_ops.import_synced_deck_in_place_or_create,
+                    args=(coach, self, cmd.get("deck") or {}),
+                    daemon=True,
+                ).start()
+            elif action == "brew_deck":
+                from arenamcp import deck_workshop_ops
+
+                threading.Thread(
+                    target=deck_workshop_ops.handle_brew_deck,
+                    args=(coach, self, cmd),
+                    daemon=True,
+                ).start()
+            elif action == "adapt_deck":
+                from arenamcp import deck_workshop_ops
+
+                threading.Thread(
+                    target=deck_workshop_ops.handle_adapt_deck,
+                    args=(coach, self, cmd),
+                    daemon=True,
+                ).start()
+            elif action == "apply_limited_deck":
+                from arenamcp import deck_workshop_ops
+
+                threading.Thread(
+                    target=deck_workshop_ops.handle_apply_limited_deck,
+                    args=(coach, self, cmd),
                     daemon=True,
                 ).start()
             elif action == "tune_deck":
@@ -1356,6 +1435,15 @@ class PipeAdapter:
 
     def emit_deck_tune(self, payload: dict[str, Any]) -> None:
         self._emit({"type": "deck_tune", **payload})
+
+    def emit_deck_brew(self, payload: dict[str, Any]) -> None:
+        self._emit({"type": "deck_brew", **payload})
+
+    def emit_deck_screen_context(self, payload: dict[str, Any]) -> None:
+        self._emit({"type": "deck_screen_context", **payload})
+
+    def emit_limited_pool_detected(self, payload: dict[str, Any]) -> None:
+        self._emit({"type": "limited_pool_detected", **payload})
 
     def _handle_tune_deck(self, cmd: dict[str, Any]) -> None:
         coach = self._coach

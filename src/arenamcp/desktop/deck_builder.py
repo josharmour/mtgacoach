@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from arenamcp.deck_brewery import adapt_netdeck_to_collection
 from arenamcp.deck_candidates import (
     ALL_SOURCES,
     RARITIES,
@@ -42,6 +43,42 @@ logger = logging.getLogger(__name__)
 
 class _Result(QObject):
     ready = Signal(list, str)
+
+
+class _AdaptResult(QObject):
+    ready = Signal(dict)
+
+
+class _AdaptDeck(QRunnable):
+    def __init__(
+        self,
+        deck: dict,
+        *,
+        format_name: str = "",
+        collection: dict | None = None,
+        wildcards: dict | None = None,
+        card_db=None,
+    ):
+        super().__init__()
+        self.result = _AdaptResult()
+        self.deck = dict(deck or {})
+        self.format_name = str(format_name or "")
+        self.collection = dict(collection) if collection is not None else None
+        self.wildcards = dict(wildcards) if wildcards is not None else None
+        self.card_db = card_db
+
+    def run(self):
+        try:
+            res = adapt_netdeck_to_collection(
+                self.deck,
+                format_name=self.format_name,
+                collection=self.collection,
+                wildcards=self.wildcards,
+                card_db=self.card_db,
+            )
+            self.result.ready.emit(dict(res or {}))
+        except Exception as error:
+            self.result.ready.emit({"ok": False, "error": str(error)})
 
 
 class _LoadDecks(QRunnable):
@@ -114,6 +151,8 @@ class DeckBuilderDialog(QDialog):
         self._candidates = []
         self._visible = []
         self._worker = None
+        self._adapt_worker = None
+        self._adapted_result = None
         self._checking_paste = False
         self._source_warning = ""
         layout = QVBoxLayout(self)
@@ -229,9 +268,29 @@ class DeckBuilderDialog(QDialog):
         self.check_button = QPushButton("Check pasted deck against my collection")
         self.check_button.clicked.connect(self._check_pasted)
         layout.addWidget(self.check_button)
+        self.adapt_summary = QLabel("")
+        self.adapt_summary.setWordWrap(True)
+        self.adapt_summary.hide()
+        layout.addWidget(self.adapt_summary)
+        adapt_actions = QHBoxLayout()
+        self.copy_adapted_button = QPushButton("Copy Adapted Export")
+        self.copy_adapted_button.clicked.connect(self._copy_adapted)
+        self.copy_adapted_button.hide()
+        self.create_adapted_button = QPushButton("Create Adapted in Arena")
+        self.create_adapted_button.clicked.connect(self._create_adapted_in_arena)
+        self.create_adapted_button.hide()
+        adapt_actions.addWidget(self.copy_adapted_button)
+        adapt_actions.addWidget(self.create_adapted_button)
+        adapt_actions.addStretch(1)
+        layout.addLayout(adapt_actions)
         footer = QHBoxLayout()
         self.source_button = QPushButton("View selected source ↗")
         self.source_button.clicked.connect(self._open_source)
+        self.adapt_button = QPushButton("Adapt to My Collection (0 WC)")
+        self.adapt_button.setToolTip(
+            "Replace unowned cards in the selected list with owned same-role alternatives"
+        )
+        self.adapt_button.clicked.connect(self._adapt_selected)
         self.create_arena_button = QPushButton("Create deck in Arena")
         self.create_arena_button.setToolTip(
             "Create this deck directly in Arena via the bridge (never spends wildcards automatically)"
@@ -241,12 +300,22 @@ class DeckBuilderDialog(QDialog):
         self.copy_button.clicked.connect(self._copy)
         close = QPushButton("Close")
         close.clicked.connect(self.close)
-        for widget in (self.source_button, self.create_arena_button, self.copy_button, close):
+        for widget in (
+            self.source_button,
+            self.adapt_button,
+            self.create_arena_button,
+            self.copy_button,
+            close,
+        ):
             footer.addWidget(widget)
         layout.addLayout(footer)
+        self._collection_connected = False
         self._deck_op_connected = False
         if session is not None:
-            session.collectionChanged.connect(self._on_collection)
+            col_sig = getattr(session, "collectionChanged", None)
+            if col_sig is not None and hasattr(col_sig, "connect"):
+                col_sig.connect(self._on_collection)
+                self._collection_connected = True
             deck_op_sig = getattr(session, "deckOpResult", None)
             if deck_op_sig is not None and hasattr(deck_op_sig, "connect"):
                 deck_op_sig.connect(self._on_deck_op)
@@ -254,6 +323,14 @@ class DeckBuilderDialog(QDialog):
         self._select()
 
     def _disconnect_signals(self):
+        if self._session is not None and getattr(self, "_collection_connected", False):
+            col_sig = getattr(self._session, "collectionChanged", None)
+            if col_sig is not None and hasattr(col_sig, "disconnect"):
+                try:
+                    col_sig.disconnect(self._on_collection)
+                except (RuntimeError, TypeError):
+                    pass
+            self._collection_connected = False
         if self._session is not None and getattr(self, "_deck_op_connected", False):
             deck_op_sig = getattr(self._session, "deckOpResult", None)
             if deck_op_sig is not None and hasattr(deck_op_sig, "disconnect"):
@@ -280,9 +357,14 @@ class DeckBuilderDialog(QDialog):
                 f"Could not create '{name}' in Arena: {payload.get('error') or 'unknown error'}"
             )
             return
-        if payload.get("mode") == "bridge":
+        mode = payload.get("mode")
+        if mode in ("bridge", "bridge_in_place"):
             missing = int(payload.get("missing_count") or 0)
-            msg = f"Created '{name}' in Arena!"
+            msg = (
+                f"Updated '{name}' in place in Arena!"
+                if mode == "bridge_in_place"
+                else f"Created '{name}' in Arena!"
+            )
             if missing > 0:
                 msg += f" ({missing} missing copies — review or craft in Arena. No wildcards spent automatically.)"
             self.status.setText(msg)
@@ -526,6 +608,7 @@ class DeckBuilderDialog(QDialog):
     def _select(self):
         deck = self._selected()
         self.copy_button.setEnabled(deck is not None)
+        self.adapt_button.setEnabled(deck is not None and self._adapt_worker is None)
         self.create_arena_button.setEnabled(
             deck is not None
             and self._session is not None
@@ -593,6 +676,107 @@ class DeckBuilderDialog(QDialog):
         deck = self._selected()
         if deck and deck.get("url"):
             open_url(deck["url"])
+
+    def _adapt_selected(self):
+        deck = self._selected()
+        if not deck or self._adapt_worker is not None:
+            return
+        parsed = split_export(self._active_export(deck))
+        adapt_input = {
+            "name": str(deck.get("name") or "Netdeck"),
+            "format": str(deck.get("format") or "standard").lower(),
+            "mainboard": list(parsed.get("mainboard") or []),
+            "sideboard": list(parsed.get("sideboard") or []),
+            "commander": list(parsed.get("commander") or []),
+            "companion": list(parsed.get("companion") or []),
+        }
+        self.adapt_button.setEnabled(False)
+        self.status.setText(f"Adapting '{adapt_input['name']}' to your collection (0 WC)…")
+        self._adapt_worker = _AdaptDeck(
+            adapt_input,
+            format_name=adapt_input["format"],
+            collection=self._collection or {},
+            wildcards=self._wildcards or {},
+        )
+        self._adapt_worker.result.ready.connect(self._on_adapted)
+        QThreadPool.globalInstance().start(self._adapt_worker)
+
+    def _on_adapted(self, res: dict):
+        self._adapt_worker = None
+        self.adapt_button.setEnabled(self._selected() is not None)
+        if not res or (not res.get("export_text") and res.get("error")):
+            self.status.setText(f"Could not adapt deck: {res.get('error') or 'unknown error'}")
+            return
+        self._adapted_result = dict(res)
+        swaps = res.get("swaps") or []
+        legality = res.get("legality") or {}
+        leg_text = "Legal" if legality.get("legal") else f"Issues: {', '.join(legality.get('issues') or [])}"
+        wc_delta = res.get("wildcard_delta") or {}
+        spend = wc_delta.get("spend") or {}
+        wc_text = (
+            "0 WC (Owned)"
+            if wc_delta.get("owned") or not spend
+            else ", ".join(f"{v} {k}" for k, v in spend.items() if v)
+        )
+        name = str(res.get("name") or "Adapted Deck")
+        self.adapt_summary.setText(f"Adapted: {name} · {len(swaps)} swap(s) · {wc_text} · {leg_text}")
+        self.adapt_summary.show()
+        self.copy_adapted_button.setVisible(bool(res.get("export_text")))
+        can_import = self._session is not None and hasattr(self._session, "request_import_synced_deck")
+        self.create_adapted_button.setVisible(bool(res.get("piles")) and can_import)
+        self.status.setText(
+            f"Adapted '{name}' ({len(swaps)} swap(s), {wc_text}). Copy or send to Arena below."
+        )
+
+    def _copy_adapted(self):
+        if not self._adapted_result:
+            return
+        export_text = str(self._adapted_result.get("export_text") or "").strip()
+        name = " ".join(str(self._adapted_result.get("name") or "Adapted Deck").split())[:80]
+        if export_text and not export_text.casefold().startswith("about\n"):
+            export_text = f"About\nName {name}\n\n{export_text}"
+        if export_text:
+            QApplication.clipboard().setText(export_text)
+            self.status.setText(
+                f"Copied adapted '{name}' for Arena import (0 wildcards spent automatically)."
+            )
+
+    def _create_adapted_in_arena(self):
+        if not self._adapted_result or self._session is None:
+            return
+        if not hasattr(self._session, "request_import_synced_deck"):
+            return
+        piles = self._adapted_result.get("piles") or {}
+        name = str(self._adapted_result.get("name") or "Adapted Deck")
+        payload = {
+            "id": "",
+            "name": name,
+            "format": str(self._adapted_result.get("format_key") or "standard").lower(),
+            "main": [
+                {"count": int(c["count"]), "name": str(c.get("name") or "")}
+                for c in (piles.get("main") or [])
+                if c.get("name")
+            ],
+            "sideboard": [
+                {"count": int(c["count"]), "name": str(c.get("name") or "")}
+                for c in (piles.get("sideboard") or [])
+                if c.get("name")
+            ],
+            "commander": [
+                {"count": int(c["count"]), "name": str(c.get("name") or "")}
+                for c in (piles.get("command_zone") or [])
+                if c.get("name")
+            ],
+            "companion": [
+                {"count": int(c["count"]), "name": str(c.get("name") or "")}
+                for c in (piles.get("companions") or [])
+                if c.get("name")
+            ],
+        }
+        self._session.request_import_synced_deck(payload)
+        self.status.setText(
+            f"Sending adapted '{name}' to Arena via bridge (no wildcards spent automatically)…"
+        )
 
     def _create_in_arena(self):
         deck = self._selected()

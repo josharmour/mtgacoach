@@ -62,13 +62,79 @@
         return "Need " + cinfo.extra_wildcards_needed + " more WC (" + costText + ")";
     }
 
-    // ---- Accessible Tabs -------------------------------------------------
+    function legalityToneClass(legality) {
+        if (!legality) return "warn";
+        if (legality.tone === "good") return "good";
+        if (legality.tone === "bad") return "bad";
+        return "warn";
+    }
+
+    function fmtWildcardDelta(delta) {
+        if (!delta || !delta.total) return "0 wildcards needed";
+        var parts = [];
+        if (delta.mythic) parts.push(delta.mythic + "M");
+        if (delta.rare) parts.push(delta.rare + "R");
+        if (delta.uncommon) parts.push(delta.uncommon + "U");
+        if (delta.common) parts.push(delta.common + "C");
+        return parts.join(" · ") || (delta.total + " WC");
+    }
+
+    function buildNamedExportText(deckName, piles) {
+        var cleanName = " ".concat(deckName || "Deck").trim().replace(/\s+/g, " ").slice(0, 80) || "Deck";
+        var blocks = ["About\nName " + cleanName];
+        [["Commander", "commander"], ["Companion", "companion"], ["Deck", "main"], ["Sideboard", "sideboard"]].forEach(function (pair) {
+            var arr = (piles && piles[pair[1]]) || [];
+            var lines = arr
+                .filter(function (c) { return c && Number(c.count) > 0 && c.name; })
+                .map(function (c) { return Number(c.count) + " " + c.name; });
+            if (lines.length) blocks.push(pair[0] + "\n" + lines.join("\n"));
+        });
+        return blocks.join("\n\n");
+    }
+
+    function copyTextToClipboard(text, okMessage) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(text).then(function () {
+                showToast(okMessage);
+            }).catch(function () {
+                openExportDialog("Deck", text);
+            });
+        }
+        openExportDialog("Deck", text);
+        return Promise.resolve();
+    }
+
+    // ---- Accessible Tabs & Builder Modes ---------------------------------
     var tabs = Array.prototype.slice.call(root.querySelectorAll('[role="tab"]'));
     var panels = Array.prototype.slice.call(root.querySelectorAll('[role="tabpanel"]'));
+    var builderModeBtns = Array.prototype.slice.call(root.querySelectorAll("[data-builder-mode]"));
+    var currentBuilderMode = "meta";
+
+    function activateBuilderMode(modeName) {
+        if (!builderModeBtns.length) return;
+        var chosenMode = ["meta", "brew", "manual"].indexOf(modeName) >= 0 ? modeName : "meta";
+        currentBuilderMode = chosenMode;
+        builderModeBtns.forEach(function (btn) {
+            btn.setAttribute("aria-pressed", btn.dataset.builderMode === chosenMode ? "true" : "false");
+        });
+        ["meta", "brew", "manual"].forEach(function (m) {
+            var pane = document.getElementById("builder-mode-" + m);
+            if (pane) pane.hidden = m !== chosenMode;
+        });
+        if (chosenMode === "meta") loadDiscover();
+    }
+
+    builderModeBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            activateBuilderMode(btn.dataset.builderMode);
+        });
+    });
 
     function activateTab(tabName) {
         if (!tabs.length) return;
-        var chosen = tabs.find(function (t) { return t.dataset.tab === tabName; }) || tabs[0];
+        var requested = tabName;
+        var resolved = requested === "discover" ? "builder" : requested;
+        var chosen = tabs.find(function (t) { return t.dataset.tab === resolved; }) || tabs[0];
         tabs.forEach(function (tab) {
             var active = tab === chosen;
             tab.setAttribute("aria-selected", active ? "true" : "false");
@@ -85,7 +151,11 @@
                 panel.removeAttribute("tabindex");
             }
         });
-        if (chosen.dataset.tab === "discover") loadDiscover();
+        if (requested === "discover") {
+            activateBuilderMode("meta");
+        } else if (chosen.dataset.tab === "builder" && currentBuilderMode === "meta") {
+            loadDiscover();
+        }
         if (chosen.dataset.tab === "leaderboard") loadLeaderboard();
         if (chosen.dataset.tab === "decks") loadProfile();
     }
@@ -156,7 +226,329 @@
     }
 
     // ---- Profile State & Overview ----------------------------------------
-    var profileState = { profile: null, decks: [] };
+    var profileState = { profile: null, decks: [], banlist_alerts: [] };
+    var profileModsCtrl = null;
+
+    function renderBanlistBanner(alerts) {
+        var banner = document.getElementById("banlist-alert-banner");
+        var textEl = document.getElementById("banlist-alert-text");
+        var jumpBtn = document.getElementById("banlist-jump-btn");
+        if (!banner || !textEl || !jumpBtn) return;
+        if (!alerts || !alerts.length) {
+            banner.hidden = true;
+            textEl.textContent = "";
+            jumpBtn.dataset.deckId = "";
+            return;
+        }
+        var first = alerts[0];
+        var extra = alerts.length > 1 ? " (+" + (alerts.length - 1) + " more)" : "";
+        textEl.textContent = "Banlist Alert (" + alerts.length + "): " + (first.message || first.deck_name || "Illegal deck") + extra;
+        jumpBtn.dataset.deckId = first.deck_id || "";
+        banner.hidden = false;
+    }
+
+    var banlistJumpBtn = document.getElementById("banlist-jump-btn");
+    if (banlistJumpBtn) {
+        banlistJumpBtn.addEventListener("click", function () {
+            var targetId = banlistJumpBtn.dataset.deckId;
+            var deckObj = (profileState.decks || []).find(function (d) { return d.id === targetId; }) || (profileState.decks || [])[0];
+            if (deckObj && profileModsCtrl) {
+                profileModsCtrl.openForDeck(deckObj, true);
+            }
+        });
+    }
+
+    function setupModificationsController(cfg) {
+        var panel = document.getElementById(cfg.panelId);
+        if (!panel) return null;
+        var deckNameEl = document.getElementById(cfg.deckNameId);
+        var legalityPillEl = document.getElementById(cfg.legalityPillId);
+        var progressionEl = cfg.progressionId ? document.getElementById(cfg.progressionId) : null;
+        var goalInput = document.getElementById(cfg.goalId);
+        var ownedOnlyCheck = document.getElementById(cfg.ownedOnlyId);
+        var runBtn = document.getElementById(cfg.runBtnId);
+        var closeBtn = cfg.closeBtnId ? document.getElementById(cfg.closeBtnId) : null;
+        var warningEl = document.getElementById(cfg.warningId);
+        var diagnosisEl = document.getElementById(cfg.diagnosisId);
+        var listEl = document.getElementById(cfg.listId);
+        var wcSummaryEl = document.getElementById(cfg.wcSummaryId);
+        var wcConfirmRow = document.getElementById(cfg.wcConfirmRowId);
+        var wcConfirmCheck = document.getElementById(cfg.wcConfirmId);
+        var wcConfirmLabel = document.getElementById(cfg.wcConfirmLabelId);
+        var applyBtn = document.getElementById(cfg.applyBtnId);
+
+        var state = {
+            deckId: cfg.initialDeckId || "",
+            deckFormat: cfg.initialFormat || "",
+            changes: [],
+            rowCheckboxes: [],
+        };
+
+        function updateLegalityPill(legality) {
+            if (!legalityPillEl) return;
+            var leg = legality || { pill_label: "Legal", tone: "good" };
+            legalityPillEl.className = "legality-pill " + legalityToneClass(leg);
+            legalityPillEl.textContent = leg.pill_label || "Legal";
+        }
+
+        function computeCheckedWc() {
+            var counts = { common: 0, uncommon: 0, rare: 0, mythic: 0, total: 0 };
+            state.changes.forEach(function (ch, idx) {
+                var cb = state.rowCheckboxes[idx];
+                if (!cb || !cb.checked) return;
+                var cost = Number(ch.wildcard_cost || 0);
+                if (cost > 0) {
+                    var rar = String(ch.rarity || "common").toLowerCase();
+                    if (counts[rar] === undefined) rar = "common";
+                    counts[rar] += cost;
+                    counts.total += cost;
+                }
+            });
+            return counts;
+        }
+
+        function refreshWcSummary() {
+            var counts = computeCheckedWc();
+            if (wcSummaryEl) {
+                wcSummaryEl.textContent = fmtWildcardDelta(counts);
+            }
+            if (wcConfirmRow && wcConfirmCheck) {
+                if (counts.total > 0) {
+                    wcConfirmRow.hidden = false;
+                    if (wcConfirmLabel) {
+                        wcConfirmLabel.textContent = "Confirm spending " + fmtWildcardDelta(counts) + " (explicit confirmation required)";
+                    }
+                } else {
+                    wcConfirmRow.hidden = true;
+                    wcConfirmCheck.checked = false;
+                }
+            }
+        }
+
+        function renderChanges(changes) {
+            state.changes = changes || [];
+            state.rowCheckboxes = [];
+            if (!listEl) return;
+            clear(listEl);
+            if (!state.changes.length) {
+                var emptyLi = el("li", "muted small", "No modifications suggested right now.");
+                listEl.appendChild(emptyLi);
+                refreshWcSummary();
+                return;
+            }
+            state.changes.forEach(function (ch, idx) {
+                var li = el("li", "mod-card");
+                var cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.id = cfg.listId + "-item-" + idx;
+                cb.checked = Boolean(ch.default_checked);
+                cb.addEventListener("change", function () {
+                    if (cb.checked && ch.kind === "swap_commander") {
+                        state.changes.forEach(function (otherCh, otherIdx) {
+                            if (otherIdx !== idx && otherCh.kind === "swap_commander" && state.rowCheckboxes[otherIdx]) {
+                                state.rowCheckboxes[otherIdx].checked = false;
+                            }
+                        });
+                    }
+                    refreshWcSummary();
+                });
+                state.rowCheckboxes.push(cb);
+
+                var body = el("div", "mod-card-body");
+                var head = el("div", "mod-card-head");
+                var titleText = "";
+                if (ch.kind === "swap_commander") {
+                    titleText = "Swap Commander: " + (ch.cut_card || "") + " → " + (ch.add_card || "");
+                } else if (ch.kind === "swap") {
+                    titleText = "Swap (" + (ch.count || 1) + "x): -" + (ch.cut_card || "") + " / +" + (ch.add_card || "");
+                } else if (ch.kind === "cut") {
+                    titleText = "Cut " + (ch.count || 1) + "x " + (ch.cut_card || "") + (ch.pile && ch.pile !== "main" ? " [" + ch.pile + "]" : "");
+                } else {
+                    titleText = "Add " + (ch.count || 1) + "x " + (ch.add_card || "") + (ch.pile && ch.pile !== "main" ? " [" + ch.pile + "]" : "");
+                }
+                var labelEl = el("label", "", titleText);
+                labelEl.setAttribute("for", cb.id);
+                head.appendChild(labelEl);
+
+                if (ch.category === "required") {
+                    head.appendChild(el("span", "mod-badge required", "Required"));
+                } else if (!ch.wildcard_cost) {
+                    head.appendChild(el("span", "mod-badge owned", "Owned · 0 WC"));
+                } else {
+                    head.appendChild(
+                        el("span", "mod-badge wc", "Optional WC · " + ch.wildcard_cost + (ch.rarity ? " " + ch.rarity : ""))
+                    );
+                }
+
+                body.appendChild(head);
+                if (ch.reason) {
+                    body.appendChild(el("p", "muted small", ch.reason));
+                }
+                li.append(cb, body);
+                listEl.appendChild(li);
+            });
+            refreshWcSummary();
+        }
+
+        function runReview() {
+            if (!state.deckId) return;
+            if (runBtn) {
+                runBtn.disabled = true;
+                runBtn.textContent = "Reviewing…";
+            }
+            if (warningEl) warningEl.hidden = true;
+            if (diagnosisEl) diagnosisEl.hidden = true;
+
+            api("/v1/decks/" + encodeURIComponent(state.deckId) + "/modifications", {
+                method: "POST",
+                body: JSON.stringify({
+                    goal: goalInput ? goalInput.value.trim() : "",
+                    owned_only: ownedOnlyCheck ? Boolean(ownedOnlyCheck.checked) : true,
+                    format: state.deckFormat || "",
+                }),
+            })
+                .then(function (res) {
+                    updateLegalityPill(res.legality);
+                    if (warningEl) {
+                        if (res.warning) {
+                            warningEl.textContent = res.warning;
+                            warningEl.hidden = false;
+                        } else {
+                            warningEl.hidden = true;
+                        }
+                    }
+                    if (diagnosisEl) {
+                        if (res.diagnosis) {
+                            diagnosisEl.textContent = res.diagnosis;
+                            diagnosisEl.hidden = false;
+                        } else {
+                            diagnosisEl.hidden = true;
+                        }
+                    }
+                    renderChanges(res.changes || []);
+                })
+                .catch(function (err) {
+                    showToast(err.message, true);
+                })
+                .finally(function () {
+                    if (runBtn) {
+                        runBtn.disabled = false;
+                        runBtn.textContent = "Run Coach Review";
+                    }
+                });
+        }
+
+        if (runBtn) runBtn.addEventListener("click", runReview);
+        if (closeBtn) {
+            closeBtn.addEventListener("click", function () {
+                panel.hidden = true;
+            });
+        }
+        if (applyBtn) {
+            applyBtn.addEventListener("click", function () {
+                if (!state.deckId) return;
+                var selected = [];
+                state.changes.forEach(function (ch, idx) {
+                    var cb = state.rowCheckboxes[idx];
+                    if (cb && cb.checked) {
+                        selected.push({
+                            kind: ch.kind,
+                            pile: ch.pile,
+                            cut_card: ch.cut_card || "",
+                            add_card: ch.add_card || "",
+                            count: Number(ch.count || 1),
+                            checked: true,
+                        });
+                    }
+                });
+                if (!selected.length) {
+                    showToast("Select at least one modification to apply.", true);
+                    return;
+                }
+                var wcCounts = computeCheckedWc();
+                if (wcCounts.total > 0 && wcConfirmCheck && !wcConfirmCheck.checked) {
+                    showToast("Check the wildcard confirmation box before applying optional wildcard changes.", true);
+                    wcConfirmCheck.focus();
+                    return;
+                }
+                applyBtn.disabled = true;
+                api("/v1/decks/" + encodeURIComponent(state.deckId) + "/modifications/apply", {
+                    method: "POST",
+                    body: JSON.stringify({
+                        changes: selected,
+                        queue_for_arena: true,
+                        confirm_wildcards: Boolean(wcConfirmCheck && wcConfirmCheck.checked),
+                    }),
+                })
+                    .then(function (res) {
+                        showToast("Saved changes in place & queued '" + ((res.deck && res.deck.name) || "deck") + "' for Arena!");
+                        if (res.deck) {
+                            updateLegalityPill(res.deck.legality);
+                            if (progressionEl && res.deck.revision_progression && res.deck.revision_progression.has_progression) {
+                                progressionEl.textContent = "Revision Progression: " + res.deck.revision_progression.summary_text;
+                                progressionEl.hidden = false;
+                            }
+                        }
+                        if (cfg.onApplied) cfg.onApplied(res);
+                    })
+                    .catch(function (err) {
+                        showToast(err.message, true);
+                    })
+                    .finally(function () {
+                        applyBtn.disabled = false;
+                    });
+            });
+        }
+
+        return {
+            openForDeck: function (deckObj, autoRun) {
+                state.deckId = deckObj.id;
+                state.deckFormat = deckObj.format || "";
+                if (deckNameEl) deckNameEl.textContent = "Show Modifications — " + (deckObj.name || "Deck");
+                updateLegalityPill(deckObj.legality);
+                if (progressionEl) {
+                    if (deckObj.revision_progression && deckObj.revision_progression.has_progression) {
+                        progressionEl.textContent = "Revision Progression: " + deckObj.revision_progression.summary_text;
+                        progressionEl.hidden = false;
+                    } else {
+                        progressionEl.hidden = true;
+                    }
+                }
+                if (warningEl) warningEl.hidden = true;
+                if (diagnosisEl) diagnosisEl.hidden = true;
+                if (listEl) clear(listEl);
+                if (wcConfirmCheck) wcConfirmCheck.checked = false;
+                if (wcConfirmRow) wcConfirmRow.hidden = true;
+                if (wcSummaryEl) wcSummaryEl.textContent = "0 wildcards needed";
+                panel.hidden = false;
+                panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                if (autoRun) runReview();
+            },
+            runReview: runReview,
+        };
+    }
+
+    profileModsCtrl = setupModificationsController({
+        panelId: "modifications-panel",
+        deckNameId: "mod-deck-name",
+        legalityPillId: "mod-legality-pill",
+        progressionId: "mod-progression",
+        goalId: "mod-goal",
+        ownedOnlyId: "mod-owned-only",
+        runBtnId: "mod-run-btn",
+        closeBtnId: "mod-close-btn",
+        warningId: "mod-warning",
+        diagnosisId: "mod-diagnosis",
+        listId: "mod-list",
+        wcSummaryId: "mod-wc-summary",
+        wcConfirmRowId: "mod-wc-confirm-row",
+        wcConfirmId: "mod-wc-confirm",
+        wcConfirmLabelId: "mod-wc-confirm-label",
+        applyBtnId: "mod-apply-btn",
+        onApplied: function () {
+            loadProfile();
+        },
+    });
 
     function renderProfile(data) {
         profileState = data;
@@ -225,14 +617,16 @@
             }
         }
 
+        renderBanlistBanner(data.banlist_alerts || []);
+
         var decksBody = document.getElementById("my-decks-body");
         if (decksBody) {
             clear(decksBody);
             var decks = data.decks || [];
             if (!decks.length) {
                 var emptyTr = el("tr");
-                var emptyTd = el("td", "muted", "No decks synced yet. Open Coach with Arena or build a deck in the Deck Builder.");
-                emptyTd.colSpan = 6;
+                var emptyTd = el("td", "muted", "No decks synced yet. Open Coach with Arena or build a deck in Build a Deck.");
+                emptyTd.colSpan = 7;
                 emptyTr.appendChild(emptyTd);
                 decksBody.appendChild(emptyTr);
             } else {
@@ -248,11 +642,35 @@
                     }
                     tr.appendChild(th);
 
-                    var tdFmt = el("td", "", d.format);
+                    var tdFmt = el("td", "", (d.legality && d.legality.format_label) || d.format);
                     tdFmt.dataset.label = "Format";
+
+                    var tdLeg = el("td");
+                    tdLeg.dataset.label = "Legality";
+                    var leg = d.legality || { legal: true, pill_label: "Legal", tone: "good", issues: [] };
+                    tdLeg.appendChild(el("span", "legality-pill " + legalityToneClass(leg), leg.pill_label || "Legal"));
+                    if (!leg.legal && leg.issues && leg.issues.length) {
+                        tdLeg.appendChild(el("div", "muted small", leg.issues[0].message || (leg.issues.length + " issue(s)")));
+                    }
+
                     var recText = d.games ? (fmtPct(d.win_rate) + " (" + d.wins + "W-" + d.losses + "L)") : "—";
                     var tdRec = el("td");
-                    tdRec.appendChild(el("span", "", recText));
+                    var recWrap = el("div");
+                    recWrap.appendChild(el("span", "", recText));
+                    if (d.recent_form && d.recent_form.length) {
+                        var dots = el("span", "form-dots");
+                        dots.setAttribute("aria-label", "Recent form: " + d.recent_form.join(" "));
+                        d.recent_form.forEach(function (resChar) {
+                            var dot = el("span", "form-dot " + (resChar === "W" ? "win" : "loss"));
+                            dot.title = resChar === "W" ? "Win" : "Loss";
+                            dots.appendChild(dot);
+                        });
+                        recWrap.appendChild(dots);
+                    }
+                    tdRec.appendChild(recWrap);
+                    if (d.revision_progression && d.revision_progression.has_progression) {
+                        tdRec.appendChild(el("div", "muted small", d.revision_progression.summary_text));
+                    }
                     if (d.community_games && d.community_games > d.games) {
                         tdRec.appendChild(
                             el(
@@ -262,7 +680,7 @@
                             )
                         );
                     }
-                    tdRec.dataset.label = "Record";
+                    tdRec.dataset.label = "Record & Form";
                     var tdCost = el("td", "", fmtCraftBadge(d.craftability));
                     tdCost.dataset.label = "Wildcards";
                     var syncLabel = d.sync_to_arena_status === "pending"
@@ -275,7 +693,13 @@
                     tdAct.dataset.label = "Actions";
                     var actWrap = el("div", "row-actions");
 
-                    var sendBtn = el("button", "mini-btn accent", "Send to Arena");
+                    var modsBtn = el("button", "mini-btn accent", "Show Modifications");
+                    modsBtn.type = "button";
+                    modsBtn.addEventListener("click", function () {
+                        if (profileModsCtrl) profileModsCtrl.openForDeck(d, true);
+                    });
+
+                    var sendBtn = el("button", "mini-btn", "Send to Arena");
                     sendBtn.type = "button";
                     sendBtn.addEventListener("click", function () {
                         api("/v1/decks/" + encodeURIComponent(d.id) + "/queue-arena", { method: "POST", body: "{}" })
@@ -291,6 +715,7 @@
                     editBtn.addEventListener("click", function () {
                         loadDeckIntoBuilder(d);
                         activateTab("builder");
+                        activateBuilderMode("manual");
                     });
 
                     var renameLabel = d.is_canonical_owner ? "Rename" : "Nickname";
@@ -302,7 +727,9 @@
 
                     var copyBtn = el("button", "mini-btn", "Export");
                     copyBtn.type = "button";
-                    copyBtn.addEventListener("click", function () { openExportDialog(d.name, d.export_text); });
+                    copyBtn.addEventListener("click", function () {
+                        openExportDialog(d.name, d.export_text || buildNamedExportText(d.name, d));
+                    });
 
                     var delBtn = el("button", "mini-btn", "Delete");
                     delBtn.type = "button";
@@ -313,7 +740,7 @@
                         deleteDialog.showModal();
                     });
 
-                    actWrap.append(sendBtn, editBtn, renameBtn, copyBtn);
+                    actWrap.append(modsBtn, sendBtn, editBtn, renameBtn, copyBtn);
                     if (d.is_public) {
                         var shareLink = el("a", "mini-btn", "Share");
                         shareLink.href = "/decks/" + encodeURIComponent(d.slug);
@@ -321,7 +748,7 @@
                     }
                     actWrap.appendChild(delBtn);
                     tdAct.appendChild(actWrap);
-                    tr.append(tdFmt, tdRec, tdCost, tdSync, tdAct);
+                    tr.append(tdFmt, tdLeg, tdRec, tdCost, tdSync, tdAct);
                     decksBody.appendChild(tr);
                 });
             }
@@ -351,7 +778,7 @@
             ? ("Multi-Account · " + seats.length + "/" + maxSeats + " seats")
             : (tier === "og" ? "OG Tier · 1 seat" : (tier === "patron" ? "Patron · 1 seat" : "Free"));
         badge.textContent = tierLabel;
-        list.innerHTML = "";
+        clear(list);
         seats.forEach(function (s) {
             var row = el("div", "row-actions seat-row");
             var left = el("div", "");
@@ -673,21 +1100,254 @@
     }
 
     var jumpBtn = document.getElementById("new-deck-jump");
-    if (jumpBtn) jumpBtn.addEventListener("click", function () { activateTab("builder"); });
+    if (jumpBtn) {
+        jumpBtn.addEventListener("click", function () {
+            activateTab("builder");
+            activateBuilderMode("manual");
+        });
+    }
     var refreshDecksBtn = document.getElementById("refresh-decks-btn");
     if (refreshDecksBtn) refreshDecksBtn.addEventListener("click", loadProfile);
 
     var builderCopyBtn = document.getElementById("builder-copy-btn");
     if (builderCopyBtn) {
         builderCopyBtn.addEventListener("click", function () {
-            var lines = [];
-            [["Commander", "commander"], ["Companion", "companion"], ["Deck", "main"], ["Sideboard", "sideboard"]].forEach(function (pair) {
-                var arr = builderState.piles[pair[1]] || [];
-                if (arr.length) {
-                    lines.push(pair[0] + "\n" + arr.map(function (c) { return c.count + " " + c.name; }).join("\n"));
+            var dname = (builderName && builderName.value.trim()) || "Deck";
+            openExportDialog(dname, buildNamedExportText(dname, builderState.piles));
+        });
+    }
+
+    function renderFinishBar(container, result, opts) {
+        if (!container || !result) return;
+        clear(container);
+        container.hidden = false;
+
+        var head = el("div", "brew-finish-head");
+        var nameWrap = el("div", "brew-finish-name-wrap");
+        var nameId = (container.id || "finish") + "-name-input";
+        var nameLabel = el("label", "field-label", (opts && opts.titlePrefix) || "Deck Name");
+        nameLabel.setAttribute("for", nameId);
+        var nameInput = document.createElement("input");
+        nameInput.type = "text";
+        nameInput.id = nameId;
+        nameInput.maxLength = 100;
+        nameInput.value = result.name || "New Deck";
+        nameWrap.append(nameLabel, nameInput);
+
+        var badges = el("div", "brew-finish-badges");
+        if (result.format_label || result.format_key) {
+            badges.appendChild(el("span", "badge", result.format_label || result.format_key));
+        }
+        var leg = result.legality || { pill_label: "Legal", tone: "good" };
+        badges.appendChild(el("span", "legality-pill " + legalityToneClass(leg), leg.pill_label || "Legal"));
+        var wcDelta = result.wildcard_delta || { total: 0 };
+        badges.appendChild(el("span", "badge", fmtWildcardDelta(wcDelta)));
+        head.append(nameWrap, badges);
+        container.appendChild(head);
+
+        if (result.warnings && result.warnings.length) {
+            var warnBox = el("div", "alert-box", result.warnings.join(" "));
+            container.appendChild(warnBox);
+        }
+
+        if (result.swaps && result.swaps.length) {
+            var swapTitle = el("h4", "", "Collection Swaps (" + result.swaps.length + ")");
+            var swapList = el("ul", "swap-list");
+            result.swaps.forEach(function (sw) {
+                var li = el(
+                    "li",
+                    "",
+                    (sw.count || 1) + "x -" + (sw.cut_card || "") + " → +" + (sw.add_card || "") + (sw.reason ? " — " + sw.reason : "")
+                );
+                swapList.appendChild(li);
+            });
+            container.append(swapTitle, swapList);
+        }
+
+        if (result.curve && typeof result.curve === "object") {
+            var curveWrap = el("div", "curve-bars");
+            curveWrap.setAttribute("aria-label", "Mana curve");
+            Object.keys(result.curve).forEach(function (mv) {
+                var slot = el("div", "curve-slot");
+                slot.appendChild(el("span", "curve-count", String(result.curve[mv] || 0)));
+                slot.appendChild(el("span", "curve-label", mv + " MV"));
+                curveWrap.appendChild(slot);
+            });
+            container.appendChild(curveWrap);
+        }
+
+        if (result.role_breakdown && typeof result.role_breakdown === "object") {
+            var roleWrap = el("div", "role-pills");
+            Object.keys(result.role_breakdown).forEach(function (roleKey) {
+                var count = result.role_breakdown[roleKey];
+                if (Number(count) > 0) {
+                    roleWrap.appendChild(el("span", "ana-chip", roleKey.replace(/_/g, " ") + ": " + count));
                 }
             });
-            openExportDialog((builderName && builderName.value) || "Deck", lines.join("\n\n"));
+            if (roleWrap.childNodes.length) container.appendChild(roleWrap);
+        }
+
+        var piles = result.piles || {};
+        var totalMain = (piles.main || []).reduce(function (acc, c) { return acc + Number(c.count || 0); }, 0);
+        var totalCmd = (piles.commander || []).reduce(function (acc, c) { return acc + Number(c.count || 0); }, 0);
+        var summaryText = "Decklist ready: " + (totalCmd ? (totalCmd + " commander + ") : "") + totalMain + " main deck cards";
+        container.appendChild(el("p", "muted small", summaryText));
+
+        var previewList = el("ul", "deck-card-list");
+        (piles.commander || []).concat(piles.main || []).slice(0, 24).forEach(function (c) {
+            var li = el("li");
+            li.appendChild(el("span", "", c.count + "x " + c.name));
+            if (c.rarity) li.appendChild(el("span", "muted small", c.rarity));
+            previewList.appendChild(li);
+        });
+        container.appendChild(previewList);
+
+        var confirmCheck = null;
+        if (Number(wcDelta.total || 0) > 0) {
+            var confirmLabel = el("label", "check-row mod-wc-confirm");
+            confirmCheck = document.createElement("input");
+            confirmCheck.type = "checkbox";
+            confirmLabel.appendChild(confirmCheck);
+            confirmLabel.appendChild(
+                el("span", "", "Confirm saving deck requiring " + fmtWildcardDelta(wcDelta))
+            );
+            container.appendChild(confirmLabel);
+        }
+
+        var actions = el("div", "brew-finish-actions");
+        var saveQueueBtn = el("button", "button primary", "Save & Queue for Arena");
+        saveQueueBtn.type = "button";
+        saveQueueBtn.addEventListener("click", function () {
+            if (confirmCheck && !confirmCheck.checked) {
+                showToast("Please confirm the wildcard breakdown before saving.", true);
+                confirmCheck.focus();
+                return;
+            }
+            var finalName = nameInput.value.trim() || result.name || "New Deck";
+            saveQueueBtn.disabled = true;
+            api("/v1/decks", {
+                method: "POST",
+                body: JSON.stringify({
+                    name: finalName,
+                    format: result.format_key || "standard",
+                    main: piles.main || [],
+                    sideboard: piles.sideboard || [],
+                    commander: piles.commander || [],
+                    companion: piles.companion || [],
+                    queue_for_arena: true,
+                }),
+            })
+                .then(function () {
+                    showToast("Saved '" + finalName + "' and queued for Coach & Arena!");
+                    if (PAGE === "profile") loadProfile();
+                })
+                .catch(function (err) { showToast(err.message, true); })
+                .finally(function () { saveQueueBtn.disabled = false; });
+        });
+
+        var copyNamedBtn = el("button", "button", "Copy Named Import");
+        copyNamedBtn.type = "button";
+        copyNamedBtn.addEventListener("click", function () {
+            var finalName = nameInput.value.trim() || result.name || "Deck";
+            var exportStr = buildNamedExportText(finalName, piles);
+            copyTextToClipboard(exportStr, "Copied named Arena import for '" + finalName + "'.");
+        });
+
+        actions.append(saveQueueBtn, copyNamedBtn);
+        container.appendChild(actions);
+        container.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function setupSeedAutocomplete(inputId, resultsId) {
+        var inp = document.getElementById(inputId);
+        var list = document.getElementById(resultsId);
+        if (!inp || !list) return;
+        var timer = null;
+        inp.addEventListener("input", function () {
+            clearTimeout(timer);
+            var q = inp.value.trim();
+            if (q.length < 2) {
+                clear(list);
+                list.hidden = true;
+                return;
+            }
+            timer = setTimeout(function () {
+                api("/v1/cards/search?q=" + encodeURIComponent(q) + "&limit=10")
+                    .then(function (res) {
+                        clear(list);
+                        var cards = res.cards || [];
+                        if (!cards.length) {
+                            list.hidden = true;
+                            return;
+                        }
+                        cards.forEach(function (card) {
+                            var li = el("li");
+                            li.appendChild(el("span", "", card.name + (card.rarity ? " · " + card.rarity : "")));
+                            var pickBtn = el("button", "mini-btn accent", "Select");
+                            pickBtn.type = "button";
+                            pickBtn.addEventListener("click", function () {
+                                inp.value = card.name;
+                                clear(list);
+                                list.hidden = true;
+                            });
+                            li.appendChild(pickBtn);
+                            list.appendChild(li);
+                        });
+                        list.hidden = false;
+                    })
+                    .catch(function () { list.hidden = true; });
+            }, 220);
+        });
+    }
+
+    ["1", "2", "3"].forEach(function (n) {
+        setupSeedAutocomplete("brew-seed-" + n, "brew-seed-" + n + "-results");
+    });
+
+    var brewSubmitBtn = document.getElementById("brew-submit-btn");
+    if (brewSubmitBtn) {
+        brewSubmitBtn.addEventListener("click", function () {
+            var seeds = ["brew-seed-1", "brew-seed-2", "brew-seed-3"]
+                .map(function (id) {
+                    var node = document.getElementById(id);
+                    return node ? node.value.trim() : "";
+                })
+                .filter(Boolean);
+            var fmt = (document.getElementById("brew-format") || {}).value || "standard";
+            var budget = (document.getElementById("brew-budget") || {}).value || "owned_only";
+            var archHint = (document.getElementById("brew-archetype") || {}).value || "";
+            var warnEl = document.getElementById("brew-banned-warning");
+            var resEl = document.getElementById("brew-result");
+            if (warnEl) warnEl.hidden = true;
+            if (resEl) resEl.hidden = true;
+
+            brewSubmitBtn.disabled = true;
+            brewSubmitBtn.textContent = "Building…";
+            api("/v1/decks/brew", {
+                method: "POST",
+                body: JSON.stringify({
+                    seed_cards: seeds,
+                    format: fmt,
+                    wildcard_budget: budget,
+                    archetype_hint: archHint.trim(),
+                }),
+            })
+                .then(function (res) {
+                    if (warnEl) {
+                        if (res.warnings && res.warnings.length) {
+                            warnEl.textContent = res.warnings.join(" ");
+                            warnEl.hidden = false;
+                        } else {
+                            warnEl.hidden = true;
+                        }
+                    }
+                    renderFinishBar(resEl, res, { titlePrefix: "Brewed Deck Name" });
+                })
+                .catch(function (err) { showToast(err.message, true); })
+                .finally(function () {
+                    brewSubmitBtn.disabled = false;
+                    brewSubmitBtn.textContent = "Build Deck";
+                });
         });
     }
 
@@ -761,13 +1421,28 @@
                 wrap.appendChild(copyBtn);
 
                 if (res.authenticated) {
+                    var adaptBtn = el("button", "mini-btn accent", "Adapt to My Collection (0 WC)");
+                    adaptBtn.type = "button";
+                    adaptBtn.addEventListener("click", function () {
+                        adaptBtn.disabled = true;
+                        api("/v1/decks/" + encodeURIComponent(d.id) + "/adapt", {
+                            method: "POST",
+                            body: JSON.stringify({ format: d.format || "" }),
+                        })
+                            .then(function (adapted) {
+                                var host = document.getElementById("discover-adapt-result");
+                                renderFinishBar(host, adapted, { titlePrefix: "Adapted Deck Name" });
+                            })
+                            .catch(function (err) { showToast(err.message, true); })
+                            .finally(function () { adaptBtn.disabled = false; });
+                    });
                     var saveBtn = el("button", "mini-btn", "Add to Profile");
                     saveBtn.type = "button";
                     saveBtn.addEventListener("click", function () { cloneDeckAction(d.id, d.name, false); });
-                    var cloneBtn = el("button", "mini-btn accent", "Send to Coach");
+                    var cloneBtn = el("button", "mini-btn", "Send to Coach");
                     cloneBtn.type = "button";
                     cloneBtn.addEventListener("click", function () { cloneDeckAction(d.id, d.name, true); });
-                    wrap.append(saveBtn, cloneBtn);
+                    wrap.append(adaptBtn, saveBtn, cloneBtn);
                 }
                 tdAct.appendChild(wrap);
                 tr.append(tdFmt, tdAuth, tdRec, tdCost, tdAct);
@@ -1147,6 +1822,99 @@
             cloneDeckAction(detailCloneBtn.dataset.deckId, h1 ? h1.textContent.trim() : "Deck", true);
         });
     }
+
+    function renderDetailPiles(deck) {
+        var grid = document.getElementById("detail-piles-grid");
+        if (!grid || !deck) return;
+        clear(grid);
+        [
+            ["Commander", deck.commander || [], false],
+            ["Main Deck", deck.main || [], true],
+            ["Sideboard", deck.sideboard || [], true],
+        ].forEach(function (spec) {
+            var title = spec[0];
+            var cards = spec[1];
+            var showCount = spec[2];
+            if (!cards.length && title !== "Main Deck") return;
+            var cardEl = el("article", "panel-card");
+            var total = cards.reduce(function (sum, c) { return sum + Number(c.count || 0); }, 0);
+            cardEl.appendChild(el("h2", "", showCount ? (title + " (" + total + ")") : title));
+            var ul = el("ul", "deck-card-list readonly");
+            cards.forEach(function (c) {
+                var li = el("li");
+                li.appendChild(el("span", "", c.count + " × " + c.name));
+                li.appendChild(el("span", "muted small", c.rarity || ""));
+                ul.appendChild(li);
+            });
+            cardEl.appendChild(ul);
+            grid.appendChild(cardEl);
+        });
+    }
+
+    if (PAGE === "deck_detail") {
+        var detailDeckId = root.dataset.deckId || "";
+        var detailDeckFormat = root.dataset.deckFormat || "";
+        var detailModsCtrl = setupModificationsController({
+            panelId: "detail-modifications-panel",
+            deckNameId: "detail-mod-deck-name",
+            legalityPillId: "detail-mod-legality-pill",
+            progressionId: "detail-revision-progression",
+            goalId: "detail-mod-goal",
+            ownedOnlyId: "detail-mod-owned-only",
+            runBtnId: "detail-mod-run-btn",
+            warningId: "detail-mod-warning",
+            diagnosisId: "detail-mod-diagnosis",
+            listId: "detail-mod-list",
+            wcSummaryId: "detail-mod-wc-summary",
+            wcConfirmRowId: "detail-mod-wc-confirm-row",
+            wcConfirmId: "detail-mod-wc-confirm",
+            wcConfirmLabelId: "detail-mod-wc-confirm-label",
+            applyBtnId: "detail-mod-apply-btn",
+            initialDeckId: detailDeckId,
+            initialFormat: detailDeckFormat,
+            onApplied: function (res) {
+                if (!res || !res.deck) return;
+                var heroPill = document.getElementById("detail-legality-pill");
+                if (heroPill && res.deck.legality) {
+                    heroPill.className = "legality-pill " + legalityToneClass(res.deck.legality);
+                    heroPill.textContent = res.deck.legality.pill_label || "Legal";
+                }
+                var exportSrc = document.getElementById("detail-export-source");
+                if (exportSrc && res.deck.export_text) {
+                    exportSrc.value = res.deck.export_text;
+                }
+                renderDetailPiles(res.deck);
+            },
+        });
+        var detailShowModsBtn = document.getElementById("detail-show-mods-btn");
+        if (detailShowModsBtn && detailModsCtrl) {
+            detailShowModsBtn.addEventListener("click", function () {
+                var panel = document.getElementById("detail-modifications-panel");
+                if (panel) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                detailModsCtrl.runReview();
+            });
+        }
+        var detailAdaptBtn = document.getElementById("detail-adapt-btn");
+        if (detailAdaptBtn) {
+            detailAdaptBtn.addEventListener("click", function () {
+                detailAdaptBtn.disabled = true;
+                detailAdaptBtn.textContent = "Adapting…";
+                api("/v1/decks/" + encodeURIComponent(detailDeckId) + "/adapt", {
+                    method: "POST",
+                    body: JSON.stringify({ format: detailDeckFormat }),
+                })
+                    .then(function (adapted) {
+                        var host = document.getElementById("detail-adapt-result");
+                        renderFinishBar(host, adapted, { titlePrefix: "Adapted Deck Name" });
+                    })
+                    .catch(function (err) { showToast(err.message, true); })
+                    .finally(function () {
+                        detailAdaptBtn.disabled = false;
+                        detailAdaptBtn.textContent = "Adapt to My Collection (0 WC)";
+                    });
+            });
+        }
+    }
     // ---- Multi-Arena Account Switcher & Link Dialog ----------------------
     var linkAcctDialog = document.getElementById("link-account-dialog");
     var openLinkAcctBtn = document.getElementById("open-link-account-btn");
@@ -1284,7 +2052,15 @@
     // ---- Initial Load ----------------------------------------------------
     if (PAGE === "profile") {
         var initialHash = (window.location.hash || "").replace(/^#/, "");
-        if (initialHash) activateTab(initialHash);
+        if (initialHash === "discover") {
+            activateTab("builder");
+            activateBuilderMode("meta");
+        } else if (initialHash === "brew" || initialHash === "manual") {
+            activateTab("builder");
+            activateBuilderMode(initialHash);
+        } else if (initialHash) {
+            activateTab(initialHash);
+        }
         loadProfile();
         renderBuilder();
     } else if (PAGE === "leaderboard") {
