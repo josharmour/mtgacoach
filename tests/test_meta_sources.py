@@ -250,7 +250,9 @@ def test_deck_builder_source_filter_and_paste_reset():
         },
     ]
     dlg.mode.setCurrentIndex(2)
-    dlg.source_filter.setCurrentIndex(1)  # AetherHub
+    ah_idx = dlg.source_filter.findData("aetherhub")
+    assert ah_idx > 0
+    dlg.source_filter.setCurrentIndex(ah_idx)
     assert [d["name"] for d in dlg._visible] == ["AH List"]
 
     az_idx = dlg.source_filter.findData("mtgarenazone")

@@ -1059,7 +1059,8 @@ def test_loss_safeguard_dialog_actions_and_popover_buttons(monkeypatch, tmp_path
         assert "wildcards" in popup.informativeText().lower()
         labels = [b.text() for b in popup.buttons()]
         assert "Clear safeguard" in labels
-        assert "Suggest decks (cards & wildcards)" in labels
+        assert "Modify this deck" in labels
+        assert "Choose a better deck" in labels
         assert "Keep paused" in labels
 
         # 1. Clicking Clear safeguard resets streak & resumes Auto-queue
@@ -1079,12 +1080,12 @@ def test_loss_safeguard_dialog_actions_and_popover_buttons(monkeypatch, tmp_path
         win._session.clear_loss_safeguard.assert_not_called()
         assert panel._auto_queue_enabled is False
 
-        # 3. Re-open dialog and click Suggest decks (cards & wildcards)
+        # 3. Re-open dialog and click Choose a better deck
         popup2.close()
         win._session.clear_loss_safeguard.reset_mock()
         win._session.adviceReceived.emit(LOSS_SAFEGUARD_MESSAGE, LOSS_SAFEGUARD_LABEL)
         popup3 = win._loss_safeguard_dialog
-        next(b for b in popup3.buttons() if b.text() == "Suggest decks (cards & wildcards)").click()
+        next(b for b in popup3.buttons() if b.text() == "Choose a better deck").click()
         win._session.clear_loss_safeguard.assert_called_once_with(enable_auto_queue=False)
         assert win._stack.currentIndex() == 3
         builder = getattr(win.decks_tab, "_builder", None)

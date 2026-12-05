@@ -78,7 +78,12 @@ def compare_collection(
     unknown = []
     get_raw = getattr(database, "get_raw_mtgadb", None)
     local_database = get_raw() if callable(get_raw) else None
-    unlimited_names = getattr(database, "unlimited_names", None) or UNLIMITED_COPY_CARDS
+    raw_unlimited = getattr(database, "unlimited_names", None)
+    unlimited_names = (
+        raw_unlimited
+        if isinstance(raw_unlimited, (set, frozenset, list, tuple)) and raw_unlimited
+        else UNLIMITED_COPY_CARDS
+    )
     for name, count in required.items():
         effective_count = min(count, 4) if (count > 4 and name in unlimited_names) else count
         shortfall = max(0, effective_count - owned[name])

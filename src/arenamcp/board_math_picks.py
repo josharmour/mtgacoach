@@ -146,7 +146,11 @@ def _lethal_this_turn(state: dict[str, Any]) -> bool | None:
     if facts is None:
         return None
     best = facts.lines[0] if getattr(facts, "lines", None) else None
-    return bool(facts.lethal_now or facts.posture == "lethal" or (best is not None and best.win_at == 1))
+    return bool(
+        getattr(facts, "lethal_now", False)
+        or getattr(facts, "posture", None) == "lethal"
+        or (best is not None and getattr(best, "win_at", None) == 1)
+    )
 
 
 def _local_turn(state: dict[str, Any]) -> bool:

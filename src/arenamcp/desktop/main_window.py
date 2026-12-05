@@ -150,10 +150,12 @@ class MainWindow(QMainWindow):
         open_suggestions = getattr(self, "_open_wildcard_deck_suggestions", None)
         if callable(open_suggestions):
             self.coach_panel.deck_suggestions_requested.connect(open_suggestions)
-        if hasattr(self.coach_panel, "modify_deck_requested"):
-            self.coach_panel.modify_deck_requested.connect(self._open_modify_deck)
-        if hasattr(self.coach_panel, "choose_deck_requested"):
-            self.coach_panel.choose_deck_requested.connect(self._open_choose_better_deck)
+        open_modify = getattr(self, "_open_modify_deck", None)
+        if hasattr(self.coach_panel, "modify_deck_requested") and callable(open_modify):
+            self.coach_panel.modify_deck_requested.connect(open_modify)
+        open_choose = getattr(self, "_open_choose_better_deck", None)
+        if hasattr(self.coach_panel, "choose_deck_requested") and callable(open_choose):
+            self.coach_panel.choose_deck_requested.connect(open_choose)
 
         self._stack = QStackedWidget()
         self._stack.addWidget(self.coach_panel)  # Index 0
@@ -169,8 +171,9 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self._stack)
         self._session.adviceReceived.connect(self._on_deck_invitation)
         intervention_sig = getattr(self._session, "deckInterventionRequested", None)
-        if intervention_sig is not None:
-            intervention_sig.connect(self._on_deck_intervention)
+        on_intervention = getattr(self, "_on_deck_intervention", None)
+        if intervention_sig is not None and callable(on_intervention):
+            intervention_sig.connect(on_intervention)
         on_safeguard = getattr(self, "_on_loss_safeguard", None)
         if callable(on_safeguard):
             self._session.adviceReceived.connect(on_safeguard)

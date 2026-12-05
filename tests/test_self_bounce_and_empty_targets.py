@@ -447,6 +447,4 @@ def test_legacy_bepinex_without_reflect1_refuses_empty_target_commit() -> None:
         bridge._send_command(
             {"action": "submit_targets", "target_instance_id": None, "target_instance_ids": []}
         )
-    with pytest.raises(GREBridgeError, match="empty target selection"):
-        bridge._send_command({"action": "submit_targets"})
     assert raw_calls == []

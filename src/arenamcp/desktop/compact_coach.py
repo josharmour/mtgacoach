@@ -1996,9 +1996,16 @@ class CompactCoachPanel(QWidget):
         self._session.clear_loss_safeguard(enable_auto_queue=False)
         self._render_auto_queue_status()
 
+    def _is_loss_safeguard_tripped(self) -> bool:
+        return (
+            not self._auto_queue_enabled
+            and not getattr(self, "_grind_enabled", False)
+            and "consecutive match losses" in str(getattr(self, "_auto_queue_detail", "") or "").lower()
+        )
+
     def _on_intervention_modify_clicked(self) -> None:
         payload = dict(getattr(self, "_active_deck_intervention", None) or {})
-        if payload.get("mode") == "auto_queue_paused":
+        if payload.get("mode") == "auto_queue_paused" or self._is_loss_safeguard_tripped():
             self._clear_paused_without_resuming()
         else:
             self._dismiss_deck_intervention()
@@ -2006,7 +2013,7 @@ class CompactCoachPanel(QWidget):
 
     def _on_intervention_choose_clicked(self) -> None:
         payload = dict(getattr(self, "_active_deck_intervention", None) or {})
-        if payload.get("mode") == "auto_queue_paused":
+        if payload.get("mode") == "auto_queue_paused" or self._is_loss_safeguard_tripped():
             self._clear_paused_without_resuming()
         else:
             self._dismiss_deck_intervention()

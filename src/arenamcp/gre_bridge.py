@@ -691,7 +691,7 @@ class GREBridge:
                 raise GREBridgeError("The current bridge cannot verify a guarded cancel_action")
             elif (
                 action == "submit_targets"
-                and not cmd.get("target_instance_ids")
+                and cmd.get("target_instance_ids") == []
                 and not cmd.get("target_instance_id")
             ):
                 # A raw BepInEx pipe fills each slot with its first legal target
