@@ -607,7 +607,17 @@ def test_review_cards_are_skipped_by_default_and_retried_with_flag(
 
     out = tmp_path / "r"
     scryfall = FakeScryfall({"Fury": "neo"})
-    assert _run(ingest, server, ["--set", "neo", "--out", str(out)], monkeypatch, fake=failing_fake, scryfall=scryfall) == 0
+    assert (
+        _run(
+            ingest,
+            server,
+            ["--set", "neo", "--out", str(out)],
+            monkeypatch,
+            fake=failing_fake,
+            scryfall=scryfall,
+        )
+        == 0
+    )
     assert compiled == ["Fury"]
     assert server.statuses() == {_expected_hash("Fury"): "review"}
     capsys.readouterr()

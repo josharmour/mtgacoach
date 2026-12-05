@@ -737,11 +737,7 @@ class _DeckLibraryMixin:
         state = record.game_state()
         identity = record.identity()
         self._deck_prep_identity = identity
-        if (
-            self._has_complete_idle_playbook(record)
-            or self._idle_prep_blocked(identity)
-            or cancel.is_set()
-        ):
+        if self._has_complete_idle_playbook(record) or self._idle_prep_blocked(identity) or cancel.is_set():
             return
         try:
             playbook = self._prepare_playbook_with_study(state, cancel=cancel)
@@ -787,20 +783,14 @@ class _DeckLibraryMixin:
             records.sort(key=lambda record: record.deck_id != winning_id)
         recent = [r for r in records if r.last_played or (winning_id and r.deck_id == winning_id)]
         candidates = (
-            recent[: self._IDLE_SWEEP_MAX_DECKS]
-            if recent
-            else records[: self._IDLE_SWEEP_UNPLAYED_FALLBACK]
+            recent[: self._IDLE_SWEEP_MAX_DECKS] if recent else records[: self._IDLE_SWEEP_UNPLAYED_FALLBACK]
         )
         for record in candidates:
             if cancel.is_set() or self._deck_library_in_match():
                 return
             state = record.game_state()
             identity = record.identity()
-            if (
-                not identity
-                or self._has_complete_idle_playbook(record)
-                or self._idle_prep_blocked(identity)
-            ):
+            if not identity or self._has_complete_idle_playbook(record) or self._idle_prep_blocked(identity):
                 continue
             try:
                 playbook = self._prepare_playbook_with_study(state, cancel=cancel)
