@@ -77,6 +77,21 @@ _RECURSION = re.compile(
 _OWN_YARD_EXILE = re.compile(
     rf"\bexile (?:{_QUANTITY})?target [^.]*?\bcards?\b[^.]*?\bfrom (?:your|my) graveyard\b"
 )
+# Returning a permanent you control to hand (Nurturing Pixie, Sunpearl Kirin,
+# Rescue) is deliberate self-bounce for ETB reuse, protection, or payoff —
+# not hostile removal. Neutral polarity lets the model's pick of our own
+# permanent stand without causing a blind fallback to bounce our biggest
+# creature when the trigger is optional ("up to one").
+_SELF_BOUNCE_GAP = (
+    r"(?:(?!\b(?:target|return|opponent|don['’]t|do not|blocking|blocked|attached|"
+    r"number of|among|for each|dealt|to (?:its|their|your))\b)[^.;\n])*?"
+)
+_SELF_BOUNCE = re.compile(
+    rf"\breturn (?:{_QUANTITY})?(?:other )?target {_SELF_BOUNCE_GAP}"
+    r"\byou control\b"
+    r"(?:(?!\b(?:target|return|opponent|don['’]t|do not)\b)[^.;\n])*?"
+    r"\bto (?:its owner['’]s hand|their owners['’] hands|your hand)\b"
+)
 _ATTACH_KEYWORD = re.compile(r"^\s*(?:equip|reconfigure)\b[^\n]*$", re.IGNORECASE)
 
 
@@ -237,7 +252,8 @@ def _polarity(oracle: str) -> tuple[bool, bool]:
             if helpful.search(sentence):
                 beneficial = True
                 sentence = helpful.sub("", sentence)
-        sentence = _OWN_YARD_EXILE.sub("", sentence)  # neutral: neither side
+        for neutral in (_OWN_YARD_EXILE, _SELF_BOUNCE):
+            sentence = neutral.sub("", sentence)  # neutral: neither side
         harmful = harmful or bool(_HARMFUL.search(sentence))
         beneficial = beneficial or bool(_BENEFICIAL.search(sentence))
     for sentence in re.split(r"[.\n]", _QUOTED.sub("", text)):

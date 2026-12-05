@@ -160,13 +160,20 @@ def test_text_x_token_spell_parses_plain_and_keyworded_variants():
 
 
 def test_text_x_token_spell_fails_closed_on_complex_or_non_token_x_spells():
+    ember_x = {
+        "name": "Ember X",
+        "mana_cost": "{X}{R}",
+        "type_line": "Sorcery",
+        "oracle_text": "Ember X deals X damage to any target.",
+    }
+    assert _text_x_token_spell(ember_x) is None
     controls = [
-        # X damage spell
+        # Complex divided X damage spell (unmodelled by both X-token and X-damage parsers)
         {
-            "name": "Ember X",
+            "name": "Split Ember X",
             "mana_cost": "{X}{R}",
             "type_line": "Sorcery",
-            "oracle_text": "Ember X deals X damage to any target.",
+            "oracle_text": "Split Ember X deals X damage divided as you choose among any number of targets.",
         },
         # Double X cost
         {

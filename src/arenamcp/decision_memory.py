@@ -566,14 +566,22 @@ def _cmc(cost: Any) -> int:
 
 
 def mana_available(state: dict) -> int:
-    """Mana we can spend now: our untapped lands, or in our main phase the turn's
-    mana potential (land drop and mana creatures counted) when that is more."""
+    """Mana we can spend now: our untapped lands (plus untapped Treasure tokens),
+    or in our main phase the turn's mana potential (land drop and mana creatures
+    counted) when that is more."""
     local = _local_seat(state)
-    have = sum(
-        1
-        for c in state.get("battlefield") or []
-        if c.get("controller_seat_id") == local and _is_land(c) and not c.get("is_tapped")
-    )
+    have = 0
+    for c in state.get("battlefield") or []:
+        if c.get("controller_seat_id") != local or c.get("is_tapped"):
+            continue
+        if _is_land(c) or (
+            "creature" not in _types(c)
+            and (
+                str(c.get("name") or "").strip().lower() == "treasure"
+                or "treasure" in [str(s).lower() for s in c.get("subtypes") or ()]
+            )
+        ):
+            have += 1
     try:
         from arenamcp.mana_potential import turn_mana_potential
 
@@ -1063,6 +1071,10 @@ def cast_payoffs(state: dict) -> list[str]:
 _FACE_DAMAGE_RE = re.compile(
     r"deals? (\d+) damage to (?:any target|each opponent|target player|target opponent)", re.IGNORECASE
 )
+_X_FACE_DAMAGE_RE = re.compile(
+    r"deals? x damage to (?:any target|each opponent|target player|target opponent)(?!\s+divided)",
+    re.IGNORECASE,
+)
 _CAST_PUMP_RE = re.compile(
     r"whenever you cast a noncreature spell, (?:this creature|it|~|[^,.]{1,40}) gets \+(\d+)/\+\d+",
     re.IGNORECASE,
@@ -1232,6 +1244,15 @@ def lethal_reach(decision: Any, state: dict | None) -> LethalReach | None:
         oracle = str(card.get("oracle_text") or "")
         cost = _cmc(card.get("mana_cost"))
         variants = [(cost, sum(int(n) for n in _FACE_DAMAGE_RE.findall(oracle)))]
+        from arenamcp.rules_engine import _normalize_mana_symbols
+
+        norm_cost = _normalize_mana_symbols(str(card.get("mana_cost") or "")).lower()
+        if norm_cost.count("{x}") == 1 and _X_FACE_DAMAGE_RE.search(oracle):
+            max_x = mana - cost
+            if max_x > 0:
+                if life <= max_x:
+                    variants.append((cost + life, life))
+                variants.append((mana, max_x))
         kicked = _DAMAGE_INSTEAD_RE.findall(oracle)
         kicker = _KICKER_RE.search(oracle)
         if kicked and kicker:

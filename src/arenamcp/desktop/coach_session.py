@@ -116,6 +116,8 @@ class CoachSession(QObject):
     limitedDeckPreviewChanged = Signal(dict)
     collectionChanged = Signal(dict)  # owned cards + wildcard balances (#204)
     deckOpResult = Signal(dict)  # update_deck / create_deck / craft result (#204)
+    deckInterventionRequested = Signal(dict)  # loss-streak pause/offer for deck help
+    deckTuneChanged = Signal(dict)  # Coach deck review / tune suggestions
     availableEventsChanged = Signal(dict)
     eventDeckBuilt = Signal(dict)
     eventQueueStateChanged = Signal(dict)
@@ -617,6 +619,32 @@ class CoachSession(QObject):
 
     def request_deck_card_study(self, request: dict) -> None:
         self._process.send_payload({"cmd": "deck_card_study", **request})
+
+    def request_deck_tune(
+        self,
+        deck_id: str = "",
+        *,
+        deck: dict | None = None,
+        format_name: str = "",
+        goal: str = "",
+        owned_only: bool = True,
+        collection: dict | None = None,
+        wildcards: dict | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "cmd": "tune_deck",
+            "deck_id": deck_id,
+            "format_name": format_name,
+            "goal": goal,
+            "owned_only": bool(owned_only),
+        }
+        if deck is not None:
+            payload["deck"] = deck
+        if collection is not None:
+            payload["collection"] = collection
+        if wildcards is not None:
+            payload["wildcards"] = wildcards
+        self._process.send_payload(payload)
 
     def analyze_deck(self, deck_id: str, *, refresh: bool = False) -> None:
         self._process.send_payload({"cmd": "analyze_deck", "deck_id": deck_id, "refresh": bool(refresh)})
@@ -1186,6 +1214,12 @@ class CoachSession(QObject):
 
         elif ev_type == "deck_op":
             self.deckOpResult.emit({k: v for k, v in event.items() if k != "type"})
+
+        elif ev_type == "deck_intervention":
+            self.deckInterventionRequested.emit({k: v for k, v in event.items() if k != "type"})
+
+        elif ev_type == "deck_tune":
+            self.deckTuneChanged.emit({k: v for k, v in event.items() if k != "type"})
 
         elif ev_type == "available_events":
             self.availableEventsChanged.emit({k: v for k, v in event.items() if k != "type"})

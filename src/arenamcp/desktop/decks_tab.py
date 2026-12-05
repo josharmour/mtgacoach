@@ -227,6 +227,7 @@ class DecksTab(QWidget):
         self._collection: dict[int, int] = {}
         self._wildcards: dict[str, int] = {}
         self._editor: DeckEditorDialog | None = None
+        self._pending_editor_request: dict[str, Any] | None = None
         self._card_study = None
         self._build_ui()
         if session is not None:
@@ -309,11 +310,16 @@ class DecksTab(QWidget):
             lay.addWidget(self._table, 1)
 
         actions = QHBoxLayout()
-        self.edit_btn = QPushButton("Edit / build deck")
+        self.edit_btn = QPushButton("Edit / modify deck")
         self.edit_btn.setToolTip(
-            "Change this deck's main and sideboard against the collection; craft what is missing"
+            "Modify this deck in place (including commander), check legality, or ask Coach to tune it"
         )
         self.edit_btn.clicked.connect(self._edit_selected)
+        self.tune_btn = QPushButton("Tune with Coach")
+        self.tune_btn.setToolTip(
+            "Ask Coach to review this deck's legality, curve, and losses and propose concrete swaps"
+        )
+        self.tune_btn.clicked.connect(lambda: self._edit_selected(auto_tune=True))
         self.duplicate_btn = QPushButton("Duplicate…")
         self.duplicate_btn.setToolTip("Clone an existing deck under a new name, then edit the copy")
         self.duplicate_btn.clicked.connect(self._duplicate_deck)
@@ -334,6 +340,7 @@ class DecksTab(QWidget):
         self.all_btn.clicked.connect(self._analyze_all)
         for button in (
             self.edit_btn,
+            self.tune_btn,
             self.duplicate_btn,
             self.strategy_btn,
             self.card_study_btn,
@@ -360,7 +367,7 @@ class DecksTab(QWidget):
             self._summary.setText("Reading decks…")
             self._session.request_deck_list()
 
-    def open_builder(self, *, prefer_wildcard_filter: bool = False) -> None:
+    def open_builder(self, *, prefer_wildcard_filter: bool = False, target_format: str = "") -> None:
         from .deck_builder import DeckBuilderDialog
 
         builder = getattr(self, "_builder", None)
@@ -368,6 +375,8 @@ class DecksTab(QWidget):
             builder = self._builder = DeckBuilderDialog(self._session, parent=self.window())
         if prefer_wildcard_filter:
             builder.mode.setCurrentIndex(1)
+        if target_format and hasattr(builder, "set_target_format"):
+            builder.set_target_format(target_format)
         if self._session is not None:
             self._session.set_auto_queue(False)
         builder.show()
@@ -430,35 +439,103 @@ class DecksTab(QWidget):
         """Result of an update_deck / create_deck / craft bridge command."""
         if self._editor is not None:
             self._editor.on_deck_op(payload)
-        if payload.get("ok") is True and payload.get("submitted_type") == "DeckCreate":
+        if payload.get("ok") is True and payload.get("submitted_type") in ("DeckCreate", "DeckUpdate"):
             self.refresh()
         elif payload.get("ok") is True and payload.get("submitted_type") == "WildcardRedeem":
             # The spend lands asynchronously; re-read the balances.
             self.refresh_collection()
 
-    def _edit_selected(self) -> None:
-        deck_id = self.selected_deck_id()
-        found = self._deck_at(deck_id) if deck_id else None
-        if found is None or self._session is None:
+    def _open_editor_dialog(
+        self,
+        deck: dict[str, Any],
+        *,
+        format_name: str = "",
+        auto_tune: bool = False,
+    ) -> None:
+        if self._session is None:
             return
-        _row, deck = found
-        if not deck.get("complete"):
+        if not deck.get("complete") or not deck.get("main"):
             self._summary.setText("This deck's card list is unknown; open it in Arena once, then refresh.")
             return
+        if self._editor is not None:
+            try:
+                self._editor.close()
+            except RuntimeError:
+                pass
+            self._editor = None
         record = {
             "deck_id": deck["deck_id"],
             "name": deck.get("name", ""),
-            "format": deck.get("format", ""),
+            "format": format_name or deck.get("format", ""),
             **{pile: deck.get(pile) or [] for pile in ("main", "sideboard", "command_zone", "companions")},
         }
-        self._editor = DeckEditorDialog(
+        editor = DeckEditorDialog(
             self._session,
             record,
             collection=self._collection,
             wildcards=self._wildcards,
             parent=self.window(),
+            format_name=format_name or deck.get("format", ""),
+            auto_tune=auto_tune,
         )
-        self._editor.show()
+        editor.finished.connect(lambda _code, dlg=editor: self._on_editor_closed(dlg))
+        self._editor = editor
+        editor.show()
+        editor.raise_()
+        editor.activateWindow()
+
+    def _on_editor_closed(self, dialog: DeckEditorDialog) -> None:
+        if self._editor is dialog:
+            self._editor = None
+
+    def _edit_selected(self, *, auto_tune: bool = False) -> None:
+        deck_id = self.selected_deck_id()
+        found = self._deck_at(deck_id) if deck_id else None
+        if found is None or self._session is None:
+            return
+        _row, deck = found
+        self._open_editor_dialog(deck, auto_tune=auto_tune)
+
+    def _find_deck_record(self, deck_id: str = "", deck_name: str = "") -> dict[str, Any] | None:
+        if deck_id:
+            for d in self._all_decks:
+                if str(d.get("deck_id") or "") == deck_id:
+                    return d
+        if deck_name:
+            want = deck_name.strip().casefold()
+            for d in self._all_decks:
+                if str(d.get("name") or "").strip().casefold() == want:
+                    return d
+        return None
+
+    def open_editor_for_deck(
+        self,
+        *,
+        deck_id: str = "",
+        deck_name: str = "",
+        format_name: str = "",
+        auto_tune: bool = True,
+    ) -> bool:
+        """Open the in-place DeckEditorDialog for a deck (refreshing first if not loaded yet)."""
+        if not self._collection and self._session is not None:
+            self.refresh_collection()
+        deck = self._find_deck_record(deck_id=deck_id, deck_name=deck_name)
+        if deck is not None and deck.get("complete") and deck.get("main"):
+            self._select_deck(str(deck["deck_id"]))
+            self._open_editor_dialog(deck, format_name=format_name, auto_tune=auto_tune)
+            return True
+        if deck_id or deck_name:
+            self._pending_editor_request = {
+                "deck_id": deck_id,
+                "deck_name": deck_name,
+                "format_name": format_name,
+                "auto_tune": auto_tune,
+            }
+        else:
+            self._summary.setText("Select a deck below and click Tune with Coach or Edit / modify deck.")
+        if self._session is not None:
+            self.refresh()
+        return False
 
     def _duplicate_deck(self) -> None:
         if self._session is None or not self._decks:
@@ -484,6 +561,24 @@ class DecksTab(QWidget):
         self._all_decks = [dict(d) for d in decks if isinstance(d, dict)]
         self._last_note = note
         self._render_deck_list()
+        pending = self._pending_editor_request
+        if pending is not None:
+            self._pending_editor_request = None
+            deck = self._find_deck_record(
+                deck_id=str(pending.get("deck_id") or ""),
+                deck_name=str(pending.get("deck_name") or ""),
+            )
+            if deck is not None and deck.get("complete"):
+                self._select_deck(str(deck["deck_id"]))
+                self._open_editor_dialog(
+                    deck,
+                    format_name=str(pending.get("format_name") or ""),
+                    auto_tune=bool(pending.get("auto_tune", True)),
+                )
+            elif deck is not None:
+                self._summary.setText(
+                    "This deck's card list is unknown; open it in Arena once, then refresh."
+                )
 
     def _render_deck_list(self) -> None:
         selected = self.selected_deck_id()
@@ -629,6 +724,7 @@ class DecksTab(QWidget):
         if found is None:
             self._detail.setText(theme.span("Select a deck.", "muted"))
             self.edit_btn.setEnabled(False)
+            self.tune_btn.setEnabled(False)
             self.strategy_btn.setEnabled(False)
             self.rebuild_btn.setEnabled(False)
             self.card_study_btn.setEnabled(False)
@@ -637,6 +733,7 @@ class DecksTab(QWidget):
         strategy = deck.get("strategy") or {}
         building = strategy.get("status") == "building"
         self.edit_btn.setEnabled(bool(deck.get("complete")))
+        self.tune_btn.setEnabled(bool(deck.get("complete")))
         self.strategy_btn.setEnabled(bool(deck.get("complete")) and not building)
         self.rebuild_btn.setEnabled(strategy.get("status") == "ready")
         self.card_study_btn.setEnabled(bool(deck.get("identity") and deck.get("complete")))

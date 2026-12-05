@@ -379,6 +379,8 @@ class CompactCoachPanel(QWidget):
     reload_engine_requested = Signal()
     autopilot_bug_requested = Signal()
     deck_suggestions_requested = Signal()
+    modify_deck_requested = Signal(dict)
+    choose_deck_requested = Signal(dict)
 
     _PERTINENT_LOG_ROLES = frozenset({"spoken", "error", "status", "advice"})
 
@@ -551,6 +553,48 @@ class CompactCoachPanel(QWidget):
         concede_layout.addWidget(self.concede_cancel_btn)
         self.concede_banner.hide()
         root.addWidget(self.concede_banner)
+
+        # Loss-streak / safeguard deck intervention card (both Auto-queue and manual play).
+        self._active_deck_intervention: dict[str, Any] = {}
+        self.deck_intervention_banner, intervention_layout = _card()
+        self.deck_intervention_banner.setObjectName("deckInterventionBanner")
+        self.deck_intervention_label = QLabel()
+        self.deck_intervention_label.setObjectName("deckInterventionLabel")
+        self.deck_intervention_label.setTextFormat(Qt.RichText)
+        self.deck_intervention_label.setWordWrap(True)
+        intervention_layout.addWidget(self.deck_intervention_label)
+        intervention_btn_row = QWidget()
+        intervention_btns = FlowLayout(intervention_btn_row)
+        intervention_btns.setSpacing(6)
+        self.intervention_modify_btn = QPushButton("Modify this deck")
+        self.intervention_modify_btn.setObjectName("interventionModifyButton")
+        self.intervention_modify_btn.setProperty("variant", "primary")
+        self.intervention_modify_btn.setToolTip(
+            "Open this deck in place with legality checks and Coach tune suggestions"
+        )
+        self.intervention_modify_btn.clicked.connect(self._on_intervention_modify_clicked)
+        self.intervention_choose_btn = QPushButton("Choose a better deck")
+        self.intervention_choose_btn.setObjectName("interventionChooseButton")
+        self.intervention_choose_btn.setToolTip(
+            "Compare stronger decks for this format against your cards and wildcards"
+        )
+        self.intervention_choose_btn.clicked.connect(self._on_intervention_choose_clicked)
+        self.intervention_resume_btn = QPushButton("Resume queueing")
+        self.intervention_resume_btn.setObjectName("interventionResumeButton")
+        self.intervention_resume_btn.clicked.connect(self._clear_loss_safeguard)
+        self.intervention_dismiss_btn = QPushButton("Dismiss")
+        self.intervention_dismiss_btn.setObjectName("interventionDismissButton")
+        self.intervention_dismiss_btn.clicked.connect(self._dismiss_deck_intervention)
+        for btn in (
+            self.intervention_modify_btn,
+            self.intervention_choose_btn,
+            self.intervention_resume_btn,
+            self.intervention_dismiss_btn,
+        ):
+            intervention_btns.addWidget(btn)
+        intervention_layout.addWidget(intervention_btn_row)
+        self.deck_intervention_banner.hide()
+        root.addWidget(self.deck_intervention_banner)
 
         self.arena_status_label = QLabel()
         self.arena_status_label.setObjectName("arenaConnectionStatus")
@@ -1916,11 +1960,57 @@ class CompactCoachPanel(QWidget):
 
     def _clear_loss_safeguard(self) -> None:
         """Reset the consecutive-loss safeguard and immediately resume Auto-queue."""
+        self._dismiss_deck_intervention()
         self._auto_queue_enabled = True
         self._settings.set("auto_queue_enabled", True)
         self._auto_queue_detail = "Waiting for Autoplay and match status."
         self._session.clear_loss_safeguard(enable_auto_queue=True)
         self._render_auto_queue_status()
+
+    def _on_deck_intervention(self, payload: dict) -> None:
+        """Show a prominent action banner when Coach steps in after consecutive losses."""
+        if not isinstance(payload, dict):
+            return
+        self._active_deck_intervention = dict(payload)
+        headline = str(payload.get("headline") or "Coach paused to help with your deck")
+        summary = str(payload.get("summary") or "").strip()
+        is_paused = payload.get("mode") == "auto_queue_paused"
+        html = block(span(headline, "warn", weight=700), gap=4)
+        if summary:
+            html += block(span(summary, "text"), size="caption", gap=4)
+        self.deck_intervention_label.setText(html)
+        self.intervention_resume_btn.setVisible(is_paused)
+        self.intervention_dismiss_btn.setText("Keep paused" if is_paused else "Keep playing")
+        self.deck_intervention_banner.show()
+
+    def _dismiss_deck_intervention(self) -> None:
+        self._active_deck_intervention = {}
+        if hasattr(self, "deck_intervention_banner"):
+            self.deck_intervention_banner.hide()
+
+    def _clear_paused_without_resuming(self) -> None:
+        """Dismiss the banner and clear safeguard pause state while keeping Auto-queue Off."""
+        self._dismiss_deck_intervention()
+        self._auto_queue_enabled = False
+        self._auto_queue_detail = ""
+        self._session.clear_loss_safeguard(enable_auto_queue=False)
+        self._render_auto_queue_status()
+
+    def _on_intervention_modify_clicked(self) -> None:
+        payload = dict(getattr(self, "_active_deck_intervention", None) or {})
+        if payload.get("mode") == "auto_queue_paused":
+            self._clear_paused_without_resuming()
+        else:
+            self._dismiss_deck_intervention()
+        self.modify_deck_requested.emit(payload)
+
+    def _on_intervention_choose_clicked(self) -> None:
+        payload = dict(getattr(self, "_active_deck_intervention", None) or {})
+        if payload.get("mode") == "auto_queue_paused":
+            self._clear_paused_without_resuming()
+        else:
+            self._dismiss_deck_intervention()
+        self.choose_deck_requested.emit(payload)
 
     def _open_safeguard_deck_suggestions(self) -> None:
         """Clear the safeguard pause and open deck suggestions using owned cards and wildcards."""
@@ -2034,6 +2124,9 @@ class CompactCoachPanel(QWidget):
         if subtitle_signal is not None:
             subtitle_signal.connect(self._on_subtitle_line)
         self._session.adviceReceived.connect(self._on_advice_received)
+        intervention_signal = getattr(self._session, "deckInterventionRequested", None)
+        if intervention_signal is not None:
+            intervention_signal.connect(self._on_deck_intervention)
         self._session.logEmitted.connect(self._on_log_emitted)
         self._session.errorOccurred.connect(self._on_error_occurred)
         self._session.mctsUpdated.connect(self._on_mcts_updated)

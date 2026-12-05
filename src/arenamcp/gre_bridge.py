@@ -689,6 +689,14 @@ class GREBridge:
                 # A raw BepInEx pipe ignores expected_* / require_cancel and
                 # falls back to AutoRespond() when CanCancel is false.
                 raise GREBridgeError("The current bridge cannot verify a guarded cancel_action")
+            elif (
+                action == "submit_targets"
+                and not cmd.get("target_instance_ids")
+                and not cmd.get("target_instance_id")
+            ):
+                # A raw BepInEx pipe fills each slot with its first legal target
+                # when given no ids; never degrade an empty target commit to it.
+                raise GREBridgeError("The current bridge cannot safely commit an empty target selection")
             else:
                 outcome = self._send_command_raw(cmd, timeout, expected_generation=generation)
                 if action == "ping" and adapter is not None and isinstance(outcome, dict):
@@ -1581,11 +1589,23 @@ class GREBridge:
             ids = [int(x) for x in target_instance_id if x]
         else:
             ids = [int(target_instance_id)] if target_instance_id else []
-        if not ids and not (target_instance_id == [] and self._adapter_plays):
+        can_commit_empty = self._adapter_plays or (
+            self._mac_adapter is not None
+            and callable(getattr(self._mac_adapter, "handles", None))
+            and self._mac_adapter.handles(
+                {
+                    "action": "submit_targets",
+                    "target_instance_id": None,
+                    "target_instance_ids": [],
+                }
+            )
+        )
+        if not ids and not (target_instance_id == [] and can_commit_empty):
             # An explicit empty list commits an "up to N" request with no
-            # (more) targets. Only the native Mac/Android adapter does that;
-            # the BepInEx plugin fills each slot with its first legal target
-            # when given no ids, which could aim a stun at our own creature.
+            # (more) targets. Only the reflection adapter (native Mac/Android
+            # or BepInEx with reflect-1) does that; a raw BepInEx pipe fills
+            # each slot with its first legal target when given no ids, which
+            # could aim a stun at our own creature.
             logger.warning("GRE bridge submit_targets: no target ids given")
             return False
         # Set when the adapter found the request already answered (the

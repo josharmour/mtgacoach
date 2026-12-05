@@ -150,6 +150,10 @@ class MainWindow(QMainWindow):
         open_suggestions = getattr(self, "_open_wildcard_deck_suggestions", None)
         if callable(open_suggestions):
             self.coach_panel.deck_suggestions_requested.connect(open_suggestions)
+        if hasattr(self.coach_panel, "modify_deck_requested"):
+            self.coach_panel.modify_deck_requested.connect(self._open_modify_deck)
+        if hasattr(self.coach_panel, "choose_deck_requested"):
+            self.coach_panel.choose_deck_requested.connect(self._open_choose_better_deck)
 
         self._stack = QStackedWidget()
         self._stack.addWidget(self.coach_panel)  # Index 0
@@ -164,6 +168,9 @@ class MainWindow(QMainWindow):
         )  # 4
         self.setCentralWidget(self._stack)
         self._session.adviceReceived.connect(self._on_deck_invitation)
+        intervention_sig = getattr(self._session, "deckInterventionRequested", None)
+        if intervention_sig is not None:
+            intervention_sig.connect(self._on_deck_intervention)
         on_safeguard = getattr(self, "_on_loss_safeguard", None)
         if callable(on_safeguard):
             self._session.adviceReceived.connect(on_safeguard)
@@ -664,14 +671,95 @@ class MainWindow(QMainWindow):
         self._stack.setCurrentIndex(4)
         self.leaderboard_tab.refresh()
 
-    def _open_wildcard_deck_suggestions(self) -> None:
+    def _close_intervention_dialogs(self) -> None:
+        for attr in ("_deck_intervention_dialog", "_loss_safeguard_dialog"):
+            dlg = getattr(self, attr, None)
+            if dlg is not None:
+                try:
+                    if dlg.isVisible():
+                        dlg.close()
+                except RuntimeError:
+                    pass
+
+    def _open_wildcard_deck_suggestions(self, target_format: str = "") -> None:
+        self._close_intervention_dialogs()
         self._show_decks_view()
-        self.decks_tab.open_builder(prefer_wildcard_filter=True)
+        self.decks_tab.open_builder(prefer_wildcard_filter=True, target_format=target_format)
+
+    def _open_modify_deck(self, payload: dict | None = None) -> None:
+        info = dict(payload or {})
+        self._close_intervention_dialogs()
+        # Switch directly to Decks without double-refreshing; open_editor_for_deck refreshes if needed.
+        if hasattr(self, "_stack"):
+            self._stack.setCurrentIndex(3)
+        self.decks_tab.open_editor_for_deck(
+            deck_id=str(info.get("deck_id") or ""),
+            deck_name=str(info.get("deck_name") or ""),
+            format_name=str(info.get("format_name") or ""),
+            auto_tune=True,
+        )
+
+    def _open_choose_better_deck(self, payload: dict | None = None) -> None:
+        info = dict(payload or {})
+        target_format = str(info.get("format_bucket") or info.get("format_name") or "")
+        self._open_wildcard_deck_suggestions(target_format=target_format)
+
+    def _on_deck_intervention(self, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            return
+        current = getattr(self, "_deck_intervention_dialog", None)
+        if current is not None and current.isVisible():
+            return
+        is_paused = payload.get("mode") == "auto_queue_paused"
+        headline = str(payload.get("headline") or "Coach paused to help with your deck")
+        summary = str(payload.get("summary") or "").strip()
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle(
+            "Auto-queue paused — Coach deck check" if is_paused else "Losing streak — Coach deck check"
+        )
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(f"{headline}\n\n{summary}" if summary else headline)
+        dialog.setInformativeText(
+            "Coach can review this deck and propose in-place card/commander fixes, or help you "
+            "choose a stronger deck for this format using your cards and wildcards."
+        )
+        modify_btn = dialog.addButton("Modify this deck", QMessageBox.AcceptRole)
+        choose_btn = dialog.addButton("Choose a better deck", QMessageBox.ActionRole)
+        resume_btn = dialog.addButton("Clear safeguard", QMessageBox.ActionRole) if is_paused else None
+        dialog.addButton("Keep paused" if is_paused else "Keep playing", QMessageBox.RejectRole)
+        dialog.setDefaultButton(modify_btn)
+
+        def chosen(button):
+            panel = getattr(self, "coach_panel", None)
+            if button is modify_btn:
+                if is_paused and panel is not None and hasattr(panel, "_clear_paused_without_resuming"):
+                    panel._clear_paused_without_resuming()
+                elif panel is not None and hasattr(panel, "_dismiss_deck_intervention"):
+                    panel._dismiss_deck_intervention()
+                self._open_modify_deck(payload)
+            elif button is choose_btn:
+                if is_paused and panel is not None and hasattr(panel, "_clear_paused_without_resuming"):
+                    panel._clear_paused_without_resuming()
+                elif panel is not None and hasattr(panel, "_dismiss_deck_intervention"):
+                    panel._dismiss_deck_intervention()
+                self._open_choose_better_deck(payload)
+            elif resume_btn is not None and button is resume_btn:
+                if panel is not None and hasattr(panel, "_clear_loss_safeguard"):
+                    panel._clear_loss_safeguard()
+
+        dialog.buttonClicked.connect(chosen)
+        self._deck_intervention_dialog = dialog
+        dialog.setModal(False)
+        dialog.show()
 
     def _on_loss_safeguard(self, text: str, label: str) -> None:
         from arenamcp.standalone_auto_queue import LOSS_SAFEGUARD_LABEL
 
         if label != LOSS_SAFEGUARD_LABEL:
+            return
+        # If the structured Coach deck-check dialog is already showing, avoid stacking two popups.
+        intervention_dlg = getattr(self, "_deck_intervention_dialog", None)
+        if intervention_dlg is not None and intervention_dlg.isVisible():
             return
         current = getattr(self, "_loss_safeguard_dialog", None)
         if current is not None and current.isVisible():
@@ -680,33 +768,29 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("Auto-queue paused — loss safeguard")
         dialog.setTextFormat(Qt.PlainText)
         dialog.setText(text)
-        suppress_deck_builder = (
-            "No deck switch needed." in text or "switch back before trying to build a new deck." in text
+        dialog.setInformativeText(
+            "You can modify this deck with Coach, choose a stronger deck for this format "
+            "using your cards and wildcards, or clear the safeguard to resume queueing."
         )
-        if suppress_deck_builder:
-            dialog.setInformativeText(
-                "You can clear the safeguard to resume queueing immediately, or change the "
-                "Loss stop threshold in After match…."
-            )
-        else:
-            dialog.setInformativeText(
-                "You can clear the safeguard to resume queueing immediately, or review deck suggestions "
-                "matched to the cards you own and the wildcards you've collected."
-            )
+        modify_btn = dialog.addButton("Modify this deck", QMessageBox.ActionRole)
+        suggest_btn = dialog.addButton("Choose a better deck", QMessageBox.ActionRole)
         clear_btn = dialog.addButton("Clear safeguard", QMessageBox.AcceptRole)
-        suggest_btn = (
-            None
-            if suppress_deck_builder
-            else dialog.addButton("Suggest decks (cards & wildcards)", QMessageBox.ActionRole)
-        )
         dialog.addButton("Keep paused", QMessageBox.RejectRole)
-        dialog.setDefaultButton(clear_btn)
+        dialog.setDefaultButton(modify_btn)
 
         def chosen(button):
             if button is clear_btn:
                 self.coach_panel._clear_loss_safeguard()
-            elif suggest_btn is not None and button is suggest_btn:
-                self.coach_panel._open_safeguard_deck_suggestions()
+            elif button is modify_btn:
+                if hasattr(self.coach_panel, "_on_intervention_modify_clicked"):
+                    self.coach_panel._on_intervention_modify_clicked()
+                else:
+                    self._open_modify_deck({})
+            elif button is suggest_btn:
+                if hasattr(self.coach_panel, "_on_intervention_choose_clicked"):
+                    self.coach_panel._on_intervention_choose_clicked()
+                else:
+                    self.coach_panel._open_safeguard_deck_suggestions()
 
         dialog.buttonClicked.connect(chosen)
         self._loss_safeguard_dialog = dialog

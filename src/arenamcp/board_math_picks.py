@@ -233,6 +233,276 @@ _COMBAT_KEYWORD_RE = re.compile(
     r"\b(?:flying|first strike|double strike|deathtouch|lifelink|menace|trample|vigilance|haste|ward|hexproof|indestructible)\b",
     re.IGNORECASE,
 )
+_PURE_MANA_TAP_COST_RE = re.compile(r"^(?:\{(?:(?:o?[0-9wubrgcWUBRGC/])+?|o?T)\}[\s,]*)+$")
+_TEAM_P1P1_EFFECT_RE = re.compile(
+    r"^put (?:a|\d+|one|two|three) \+1/\+1 counters? on each (?P<other>other )?creature you control\.$",
+    re.IGNORECASE,
+)
+_OPP_COUNTER_PREVENTION_RE = re.compile(
+    r"can't have \+1/\+1 counters|can't have counters put on them"
+    r"|opponents? would put one or more counters",
+    re.IGNORECASE,
+)
+_SYMMETRIC_COUNTER_PREVENTION_RE = re.compile(
+    r"players can't get counters|counters can't be put on",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_LABEL_RE = re.compile(r"\b(?:sacrifice|exile|discard|pay \d+ life)\b", re.IGNORECASE)
+_MANA_SYMBOL_IN_COST_RE = re.compile(r"\{(?:o?[0-9xXwubrgcWUBRGC/]+)+\}")
+
+
+def _is_land_card(card: dict[str, Any]) -> bool:
+    types_low = (
+        f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+    )
+    return "land" in types_low.split("—")[0]
+
+
+def _has_other_instant_mana_sink(
+    battlefield: list[dict[str, Any]], local_seat: Any, exclude_id: Any, exclude_name: str = ""
+) -> bool:
+    """True when another friendly permanent has a non-mana instant-speed activated mana sink."""
+    for perm in battlefield:
+        if _controller_seat(perm) != local_seat or perm.get("instance_id") == exclude_id:
+            continue
+        if exclude_name and str(perm.get("name") or "") == exclude_name:
+            continue
+        if perm.get("is_face_down"):
+            return True
+        types_low = str(perm.get("type_line") or "").lower()
+        if "treasure" in types_low:
+            continue
+        oracle_low = str(perm.get("oracle_text") or "").lower()
+        for line in oracle_low.splitlines():
+            if ":" not in line or "only as a sorcery" in line:
+                continue
+            cost_part, effect_part = line.split(":", 1)
+            if not _MANA_SYMBOL_IN_COST_RE.search(cost_part):
+                continue
+            if perm.get("is_tapped") and re.search(r"\{o?t\}", cost_part):
+                continue
+            if re.match(r"^\s*add\s+(?:\{|one\s+mana|two\s+mana|three\s+mana)", effect_part.strip()):
+                continue
+            return True
+    return False
+
+
+def _has_instant_speed_hold(decision: Any, game_state: dict[str, Any]) -> bool:
+    """True when we have an instant-speed spell/ability we may be holding mana for."""
+    import arenamcp.action_planner as _ap
+    from arenamcp.burn_timing import instant_speed
+
+    def _card_instant(card: dict[str, Any]) -> bool:
+        if instant_speed(card):
+            return True
+        return any(
+            isinstance(face, dict) and instant_speed(face) for face in (card.get("related_faces") or ())
+        )
+
+    local_seat = _local_seat(game_state)
+    for card in game_state.get("hand") or []:
+        if not isinstance(card, dict):
+            continue
+        oracle_low = str(card.get("oracle_text") or "").lower()
+        if _card_instant(card) or re.search(r"\b(?:cycling|channel)\b", oracle_low):
+            return True
+    for card in game_state.get("graveyard") or []:
+        if not isinstance(card, dict) or card.get("owner_seat_id", local_seat) != local_seat:
+            continue
+        oracle_low = str(card.get("oracle_text") or "").lower()
+        if _card_instant(card) and re.search(r"\b(?:flashback|jump-start)\b", oracle_low):
+            return True
+    for card in game_state.get("exile") or []:
+        if not isinstance(card, dict) or card.get("owner_seat_id", local_seat) != local_seat:
+            continue
+        if card.get("is_face_down") or (
+            _card_instant(card)
+            and re.search(
+                r"\b(?:plot|foretell|adventure|may cast|you may play)\b",
+                str(card.get("oracle_text") or ""),
+                re.I,
+            )
+        ):
+            return True
+    for option in getattr(decision, "options", ()) or ():
+        meta = option.meta or {}
+        if option.payable is False or meta.get("actionType") != "ActionType_Cast":
+            continue
+        card = _ap.find_source(game_state, meta)
+        if card and _card_instant(card):
+            return True
+    return False
+
+
+def pure_team_counter_activation(decision: Any, game_state: dict[str, Any]) -> tuple[Any, str] | None:
+    """Return ``(option, reason)`` for a pure-upside team +1/+1 counter activation to prefer over passing.
+
+    BUG-114FA0AF (2026-12-03, T24): with 0 cards in hand, 7 open mana, a chump-blocked 19/17
+    Optimistic Scavenger, and an unmodified 2/2 Skyward Spider ("has flying as long as it's
+    modified"), Autopilot repeatedly passed past ``Abandoned Air Temple`` ("{3}{W}, {T}: Put a
+    +1/+1 counter on each creature you control.").
+
+    Only triggers on our turn (Main 1, DeclareAttack before blockers, or Main 2) with empty
+    stack, no playable land drop, no instant-speed spell to hold mana for, no counter prevention
+    on the opponent's board, at least one friendly creature benefiting, and no proven lethal
+    already on board.
+    """
+    import arenamcp.action_planner as _ap
+    from arenamcp.combat_keywords import is_creature_now
+    from arenamcp.decision_memory import _TURN_STEPS, turn_window
+
+    if getattr(decision, "request_type", "") != "ActionsAvailable" or game_state.get("stack"):
+        return None
+    if not _local_turn(game_state):
+        return None
+    window = turn_window(game_state)
+    allowed_windows = (
+        _TURN_STEPS.index("main1"),
+        _TURN_STEPS.index("declareattack"),
+        _TURN_STEPS.index("main2"),
+    )
+    if window not in allowed_windows:
+        return None
+    if game_state.get("hand_complete") is False:
+        return None
+    if _lethal_this_turn(game_state) is True:
+        return None
+    options = [o for o in getattr(decision, "options", ()) or () if o.payable is not False]
+    if any((o.meta or {}).get("actionType") == "ActionType_Play" for o in options):
+        return None
+    if window in (_TURN_STEPS.index("main1"), _TURN_STEPS.index("declareattack")):
+        # Do not tap out before Main 2 when a nonland card is waiting in hand (e.g. a deferred cast).
+        if any(isinstance(c, dict) and not _is_land_card(c) for c in game_state.get("hand") or ()):
+            return None
+    elif any((o.meta or {}).get("actionType") == "ActionType_Cast" and o.payable is True for o in options):
+        # In Main 2, let the model / _main2_pass_concern decide cast-vs-pass rather than overriding casts.
+        return None
+    if _has_instant_speed_hold(decision, game_state):
+        return None
+    local_seat = _local_seat(game_state)
+    battlefield = [c for c in game_state.get("battlefield") or [] if isinstance(c, dict)]
+    for c in battlefield:
+        oracle = str(c.get("oracle_text") or "")
+        if _SYMMETRIC_COUNTER_PREVENTION_RE.search(oracle):
+            return None
+        if _controller_seat(c) != local_seat and _OPP_COUNTER_PREVENTION_RE.search(oracle):
+            return None
+    our_creatures = [c for c in battlefield if _controller_seat(c) == local_seat and is_creature_now(c)]
+    if not our_creatures:
+        return None
+    attached_targets = {
+        c.get("attached_to_id") or c.get("attached_to")
+        for c in battlefield
+        if (c.get("attached_to_id") or c.get("attached_to")) is not None
+    }
+    unmodified_payoffs = [
+        str(c.get("name") or "")
+        for c in our_creatures
+        if not (c.get("counters") or {})
+        and c.get("instance_id") not in attached_targets
+        and re.search(r"\bmodified\b", str(c.get("oracle_text") or ""), re.I)
+    ]
+    for option in options:
+        meta = option.meta or {}
+        if option.payable is not True or meta.get("actionType") != "ActionType_Activate":
+            continue
+        if meta.get("targets"):
+            continue
+        card = _ap.find_source(game_state, meta)
+        if not card or _controller_seat(card) != local_seat:
+            continue
+        if _has_other_instant_mana_sink(
+            battlefield, local_seat, card.get("instance_id"), str(card.get("name") or "")
+        ):
+            continue
+        raw = re.sub(r"<[^>]*>", " ", str(card.get("oracle_text") or ""))
+        raw = re.sub(r"\([^)]*\)", " ", raw)
+        non_mana_activated: list[tuple[str, str]] = []
+        for raw_line in raw.splitlines():
+            line = " ".join(raw_line.split())
+            if ":" not in line:
+                continue
+            cost_part, effect_part = [p.strip() for p in line.split(":", 1)]
+            if re.match(r"^add\b", effect_part, re.I):
+                continue
+            non_mana_activated.append((cost_part, effect_part))
+        if not non_mana_activated:
+            continue
+        matched: list[tuple[str, re.Match[str]]] = []
+        for cost_part, effect_part in non_mana_activated:
+            m = _TEAM_P1P1_EFFECT_RE.match(effect_part)
+            if m and _PURE_MANA_TAP_COST_RE.match(cost_part):
+                matched.append((cost_part, m))
+        if len(matched) != len(non_mana_activated):
+            # Multi-ability permanent with another non-mana ability: only allow if label disambiguates
+            # and names no destructive cost.
+            label = str(option.label or "")
+            if (
+                not matched
+                or not re.search(r"\+1/\+1 counter on each", label, re.I)
+                or _DESTRUCTIVE_LABEL_RE.search(label)
+            ):
+                continue
+        cost_part, m = matched[0]
+        is_other_only = bool(m.group("other"))
+        beneficiaries = [
+            c for c in our_creatures if not is_other_only or c.get("instance_id") != card.get("instance_id")
+        ]
+        if not beneficiaries:
+            continue
+        if is_creature_now(card) and re.search(r"\{o?T\}", cost_part, re.I):
+            continue  # Do not tap a creature that could attack or block.
+        name = str(card.get("name") or _option_text(decision, option.option_id))
+        extra = f" and modifies {', '.join(unmodified_payoffs)}" if unmodified_payoffs else ""
+        return (
+            option,
+            f"activating {name} with open mana and no instant-speed play to permanently put a +1/+1 counter "
+            f"on our {len(beneficiaries)} creature(s){extra}",
+        )
+    return None
+
+
+def _lethal_instant_cast(decision: Any, game_state: dict[str, Any]) -> tuple[Any, str] | None:
+    """Return ``(option, reason)`` for a proven immediate non-combat lethal cast on our turn outside main phase."""
+    import arenamcp.action_planner as _ap
+
+    if getattr(decision, "request_type", "") != "ActionsAvailable" or game_state.get("stack"):
+        return None
+    if not _local_turn(game_state):
+        return None
+    try:
+        from arenamcp.board_assessment import assess
+
+        assessment = assess(game_state)
+    except Exception:
+        return None
+    source = getattr(assessment, "line_search", None) if assessment is not None else None
+    best = getattr(source, "best", None) if source is not None else None
+    if (
+        best is None
+        or not getattr(getattr(source, "model", None), "our_turn", False)
+        or getattr(best, "win_at", None) != 1
+        or getattr(source, "posture", "") != "lethal"
+    ):
+        return None
+    steps = getattr(best, "steps", None) or ()
+    if not steps or not getattr(steps[0], "casts", None) or getattr(steps[0], "attack", None):
+        return None
+    options = list(getattr(decision, "options", ()) or ())
+    if getattr(steps[0], "land", "") and any(
+        (o.meta or {}).get("actionType") == "ActionType_Play" and o.payable is not False for o in options
+    ):
+        return None
+    scheduled = set(steps[0].casts)
+    for option in options:
+        meta = option.meta or {}
+        if option.payable is not True or meta.get("actionType") != "ActionType_Cast":
+            continue
+        card = _ap.find_source(game_state, meta)
+        name = str(card.get("name") or "")
+        if name and name in scheduled and not unsafe_play_reason(game_state, card, "ActionType_Cast", meta):
+            return option, f"the board-math line wins this turn by casting {name}"
+    return None
 
 
 def _is_holdable_flash_creature(card: dict[str, Any], role: str) -> bool:
@@ -267,6 +537,13 @@ def board_math_option_pick(decision: Any, game_state: dict[str, Any]) -> tuple[l
 
     fallback = _ap.ActionPlanner.deterministic_option_pick(decision)
     if decision.request_type != "ActionsAvailable" or not _ap._own_main_phase_with_empty_stack(game_state):
+        if decision.request_type == "ActionsAvailable":
+            team_act = pure_team_counter_activation(decision, game_state)
+            if team_act is not None:
+                return [team_act[0].option_id], team_act[1]
+            lethal_cast = _lethal_instant_cast(decision, game_state)
+            if lethal_cast is not None:
+                return [lethal_cast[0].option_id], lethal_cast[1]
         return fallback, _no_board_math_reason(decision, game_state)
     assessment, option_role = None, None
     step, plan_text, scheduled = None, "", set()
@@ -332,9 +609,23 @@ def board_math_option_pick(decision: Any, game_state: dict[str, Any]) -> tuple[l
             continue
         card = _ap.find_source(game_state, meta)
         name = str(card.get("name") or "")
-        cost = str(card.get("mana_cost") or "")
-        if not name or "{x}" in cost.lower():
+        from arenamcp.rules_engine import _normalize_mana_symbols
+
+        cost = _normalize_mana_symbols(str(card.get("mana_cost") or ""))
+        if not name:
             continue
+        try:
+            from arenamcp.line_search_moves import unmodelled_effect
+        except Exception:
+            unmodelled_effect = None
+        if "{x}" in cost.lower():
+            if not (
+                step is not None
+                and name in scheduled
+                and unmodelled_effect is not None
+                and unmodelled_effect(card) == ""
+            ):
+                continue
         try:
             role = option_role(option, game_state) if option_role is not None else "other"
         except Exception:
@@ -354,10 +645,6 @@ def board_math_option_pick(decision: Any, game_state: dict[str, Any]) -> tuple[l
         stat_score = _creature_stat_tiebreak(card)
         if role in ("creature", "planeswalker"):
             backup_picks.append(((not is_flash_cre, cmc, stat_score), option))
-        try:
-            from arenamcp.line_search_moves import unmodelled_effect
-        except Exception:
-            unmodelled_effect = None
         is_safe_fallback = not unsafe_play_reason(game_state, card, str(meta.get("actionType") or ""), meta)
         if is_safe_fallback and step is not None and castable_attr is not None:
             if role in ("creature", "planeswalker") and name not in step_castable:
@@ -423,6 +710,10 @@ def board_math_option_pick(decision: Any, game_state: dict[str, Any]) -> tuple[l
     ):
         _, option = max(proactive_unmodelled, key=lambda item: item[0])
         return [option.option_id], (f"{plan_text}; deploying proactive permanent unmodelled by board math")
+    if not deferred:
+        team_act = pure_team_counter_activation(decision, game_state)
+        if team_act is not None:
+            return [team_act[0].option_id], team_act[1]
     if any(option.option_id == "pass" for option in options):
         if deferred:
             later = ", ".join(sorted(deferred))

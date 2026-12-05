@@ -290,6 +290,123 @@ class _DeckLibraryMixin:
         # the wire is the adapter's second gate before any wildcard is spent.
         self._deck_bridge_command("craft", "emit_deck_op", cards=cards, confirm=True)
 
+    def tune_deck_async(
+        self,
+        deck_id: str = "",
+        *,
+        deck: dict[str, Any] | None = None,
+        format_name: str = "",
+        goal: str = "",
+        owned_only: bool = True,
+        collection: dict[int, int] | None = None,
+        wildcards: dict[str, int] | None = None,
+    ) -> None:
+        """Analyze a deck for legality, structure, recent losses, and concrete in-place edits."""
+
+        def work() -> None:
+            try:
+                from arenamcp.card_db import get_card_database
+                from arenamcp.deck_tuner import tune_deck
+                from arenamcp.match_history import MatchHistory
+
+                target_deck = dict(deck) if isinstance(deck, dict) and deck.get("main") else None
+                if target_deck is None and deck_id:
+                    record = (getattr(self, "_deck_library", None) or {}).get(deck_id)
+                    if record is not None and getattr(record, "complete", False):
+                        target_deck = {
+                            "deck_id": record.deck_id,
+                            "name": record.name,
+                            "format": record.format,
+                            "main": [{"grp_id": g, "count": c} for g, c in (record.main or [])],
+                            "sideboard": [{"grp_id": g, "count": c} for g, c in (record.sideboard or [])],
+                            "command_zone": [{"grp_id": g, "count": 1} for g in (record.command_zone or [])],
+                            "companions": [{"grp_id": g, "count": 1} for g in (record.companions or [])],
+                        }
+                if target_deck is None:
+                    self._deck_library_emit(
+                        "emit_deck_tune",
+                        {
+                            "ok": False,
+                            "deck_id": deck_id,
+                            "error": "Deck card list is unavailable; refresh decks at Arena's home screen first.",
+                        },
+                    )
+                    return
+
+                col: dict[int, int] | None = None
+                if isinstance(collection, dict):
+                    col = {}
+                    for k, v in collection.items():
+                        try:
+                            col[int(k)] = int(v)
+                        except (TypeError, ValueError):
+                            continue
+                wcs = {str(k): int(v) for k, v in wildcards.items()} if isinstance(wildcards, dict) else None
+                if col is None:
+                    bridge = self._deck_library_bridge()
+                    if bridge is not None:
+                        try:
+                            resp = bridge.draft_command("get_collection", timeout=10.0)
+                            if isinstance(resp, dict) and resp.get("ok") is True:
+                                col = {int(k): int(v) for k, v in (resp.get("cards") or {}).items()}
+                                wcs = {str(k): int(v) for k, v in (resp.get("wildcards") or {}).items()}
+                        except Exception:
+                            logger.debug("Could not read collection during tune_deck", exc_info=True)
+
+                recent_losses: list[dict[str, Any]] = []
+                try:
+                    history = MatchHistory()
+                    deck_name_cf = str(target_deck.get("name") or "").strip().casefold()
+                    for rec in reversed(history.get_recent(50)):
+                        if rec.result != "loss":
+                            continue
+                        if deck_name_cf and str(rec.deck_name or "").strip().casefold() != deck_name_cf:
+                            continue
+                        recent_losses.append(
+                            {
+                                "opponent_colors": "".join(rec.opponent_colors_seen or []),
+                                "turns": rec.turns,
+                                "format_name": rec.format_name,
+                                "note": str(getattr(rec, "coach_score_reason", "") or "")[:240],
+                            }
+                        )
+                        if len(recent_losses) >= 5:
+                            break
+                except Exception:
+                    logger.debug("Could not load recent losses for tune_deck", exc_info=True)
+
+                coach = getattr(self, "_coach", None)
+                llm_backend = (
+                    getattr(coach, "_backend", None)
+                    or getattr(coach, "backend", None)
+                    or getattr(self, "_llm_backend", None)
+                )
+                try:
+                    card_db = get_card_database()
+                except Exception:
+                    card_db = None
+
+                result = tune_deck(
+                    target_deck,
+                    format_name=format_name or str(target_deck.get("format") or ""),
+                    goal=goal,
+                    owned_only=bool(owned_only),
+                    card_db=card_db,
+                    collection=col,
+                    wildcards=wcs,
+                    recent_losses=recent_losses,
+                    llm_backend=llm_backend,
+                )
+                self._deck_library_emit("emit_deck_tune", result)
+            except Exception as exc:
+                logger.warning("Deck tune worker failed: %s", exc, exc_info=True)
+                self._deck_library_emit(
+                    "emit_deck_tune",
+                    {"ok": False, "deck_id": deck_id, "error": f"Deck review failed: {exc}"},
+                )
+
+        threading.Thread(target=work, name="deck-tune", daemon=True).start()
+
     def import_synced_deck_async(self, deck: dict[str, Any]) -> None:
         """Import a deck planned on mtgacoach.com into Arena via the bridge or clipboard.
 

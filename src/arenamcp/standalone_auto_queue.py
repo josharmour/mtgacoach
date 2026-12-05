@@ -402,9 +402,71 @@ class _AutoQueueMixin(AutoQuestMixin):
             "remains ready when you enter a game."
         )
 
+    def _resolve_intervention_deck_context(
+        self,
+        *,
+        deck_identity: str = "",
+        deck_name: str = "",
+        format_name: str = "",
+    ) -> tuple[str, list[str]]:
+        """Find matching deck_id in the loaded library (or Player.log) and check legality."""
+        library = getattr(self, "_deck_library", None) or {}
+        if not library:
+            try:
+                from arenamcp.deck_library import load_log_decks
+
+                library = load_log_decks()
+            except Exception:
+                library = {}
+        record = None
+        if deck_identity:
+            for rec in library.values():
+                try:
+                    if rec.complete and rec.identity() == deck_identity:
+                        record = rec
+                        break
+                except Exception:
+                    continue
+        if record is None and deck_name:
+            want = deck_name.strip().casefold()
+            for rec in library.values():
+                if str(getattr(rec, "name", "") or "").strip().casefold() == want:
+                    record = rec
+                    break
+        if record is None:
+            return ("", [])
+        issues: list[str] = []
+        try:
+            from arenamcp.card_db import get_card_database
+            from arenamcp.deck_legality import check_deck_legality
+
+            deck_payload = {
+                "format": format_name or getattr(record, "format", ""),
+                "main": [{"grp_id": g, "count": c} for g, c in (getattr(record, "main", None) or [])],
+                "sideboard": [
+                    {"grp_id": g, "count": c} for g, c in (getattr(record, "sideboard", None) or [])
+                ],
+                "command_zone": [
+                    {"grp_id": g, "count": 1} for g in (getattr(record, "command_zone", None) or [])
+                ],
+                "companions": [
+                    {"grp_id": g, "count": 1} for g in (getattr(record, "companions", None) or [])
+                ],
+            }
+            rep = check_deck_legality(
+                deck_payload,
+                format_name=format_name or getattr(record, "format", ""),
+                card_db=get_card_database(),
+            )
+            issues = rep.summary_lines()
+        except Exception:
+            logger.debug("Could not evaluate deck legality for intervention", exc_info=True)
+        return (str(getattr(record, "deck_id", "") or ""), issues)
+
     def _emit_loss_safeguard_advice(self) -> None:
         advice = getattr(self.ui, "advice", None)
-        if not callable(advice):
+        emitter = getattr(self.ui, "emit_deck_intervention", None)
+        if not callable(advice) and not callable(emitter):
             return
         streak = getattr(self, "_auto_queue_streak", None) or {}
         key = (streak.get("last"), streak.get("through"))
@@ -412,7 +474,67 @@ class _AutoQueueMixin(AutoQuestMixin):
             return
         self._loss_safeguard_notified_key = key
         limit = self._loss_limit() or AUTO_QUEUE_LOSS_LIMIT
-        advice(self._safeguard_brief_message(limit), LOSS_SAFEGUARD_LABEL)
+        match_id = str(streak.get("last") or "")
+        if match_id:
+            self._last_deck_intervention_match_id = match_id
+            self._last_deck_intervention_base_id = match_id.rsplit("-g", 1)[0]
+        self._last_deck_intervention_at = time.monotonic()
+
+        brief = None
+        latest_rec = None
+        try:
+            from arenamcp.between_match_coach import summarize_between_matches
+            from arenamcp.match_history import MatchHistory
+
+            history = MatchHistory()
+            recent = history.get_recent(history.total_games)
+            if recent:
+                base_mid = match_id.rsplit("-g", 1)[0] if match_id else ""
+                matched = next(
+                    (
+                        r
+                        for r in reversed(recent)
+                        if match_id
+                        and (
+                            r.match_id == match_id or (base_mid and r.match_id.rsplit("-g", 1)[0] == base_mid)
+                        )
+                    ),
+                    None,
+                )
+                latest_rec = matched or recent[-1]
+            brief = summarize_between_matches(recent, latest_rec, consecutive_losses=limit)
+        except Exception:
+            logger.debug("Could not load history for loss safeguard intervention", exc_info=True)
+
+        if callable(emitter):
+            try:
+                from arenamcp.between_match_coach import build_deck_intervention_payload
+
+                deck_identity = str(getattr(latest_rec, "deck_identity", "") or "")
+                deck_name = str(getattr(latest_rec, "deck_name", "") or "")
+                format_name = str(getattr(latest_rec, "format_name", "") or "")
+                deck_id, legality_issues = self._resolve_intervention_deck_context(
+                    deck_identity=deck_identity,
+                    deck_name=deck_name,
+                    format_name=format_name,
+                )
+                payload = build_deck_intervention_payload(
+                    mode="auto_queue_paused",
+                    consecutive_losses=limit,
+                    brief=brief,
+                    deck_id=deck_id,
+                    deck_name=deck_name,
+                    deck_identity=deck_identity,
+                    format_name=format_name,
+                    legality_issues=legality_issues,
+                    match_id=match_id or str(getattr(latest_rec, "match_id", "") or ""),
+                )
+                emitter(payload)
+            except Exception:
+                logger.debug("Could not emit structured deck intervention", exc_info=True)
+
+        if callable(advice):
+            advice(self._safeguard_brief_message(limit), LOSS_SAFEGUARD_LABEL)
 
     def _stop_queue_after_losses(self) -> bool:
         limit = self._loss_limit() or AUTO_QUEUE_LOSS_LIMIT

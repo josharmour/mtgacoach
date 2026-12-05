@@ -53,6 +53,7 @@ def normalize_replay_mode(value: Any, *, is_patron: bool = True) -> str:
     mode = str(value or "off").strip().lower()
     return mode if mode in VALID_REPLAY_MODES else "off"
 
+
 _DISPLAY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{1,31}$")
 _DISCORD_HANDLE_RE = re.compile(r"^[A-Za-z0-9._#@-]{0,40}$")
 _DECK_LINE_RE = re.compile(r"^\s*(\d+)\s+(.+?)\s*$")
@@ -527,7 +528,7 @@ def parse_arena_deck_text(text: str) -> dict[str, list[dict[str, Any]]]:
 
 
 def format_arena_export(deck: dict[str, Any]) -> str:
-    """Format a deck dict into Arena's clipboard import format."""
+    """Format a deck dict into Arena's clipboard import format (including About/Name)."""
     sections = (
         ("Commander", deck.get("commander") or []),
         ("Companion", deck.get("companion") or []),
@@ -535,6 +536,9 @@ def format_arena_export(deck: dict[str, Any]) -> str:
         ("Sideboard", deck.get("sideboard") or []),
     )
     blocks: list[str] = []
+    deck_name = " ".join(str(deck.get("name") or "").split())[:80]
+    if deck_name:
+        blocks.append(f"About\nName {deck_name}")
     for label, cards in sections:
         lines = [
             f"{int(c['count'])} {c['name']}"
@@ -979,7 +983,9 @@ def get_linked_owners(conn, owner: str) -> list[str]:
     return ordered
 
 
-def list_linked_accounts(conn, active_owner: str, primary_owner: Optional[str] = None) -> list[dict[str, Any]]:
+def list_linked_accounts(
+    conn, active_owner: str, primary_owner: Optional[str] = None
+) -> list[dict[str, Any]]:
     """Return display summaries for every Arena profile in the caller's linked group."""
     base = primary_owner or active_owner
     group = _resolve_group_owner(conn, base)
@@ -2011,17 +2017,13 @@ def _build_analytics_payload(conn, owner: str, *, include_private: bool = False)
     for m in match_rows:
         ident = str(m["deck_identity"] or "").strip()
         raw_dname = str(m["deck_name"] or "").strip()
-        matched = (ident and deck_by_ident.get(ident)) or (
-            raw_dname and deck_by_name.get(raw_dname.lower())
-        )
+        matched = (ident and deck_by_ident.get(ident)) or (raw_dname and deck_by_name.get(raw_dname.lower()))
         if matched and not include_private and not matched["is_public"]:
             dname_out = "Private Deck"
             slug_out = ""
         else:
             dname_out = raw_dname or (matched["name"] if matched else "") or "Unknown Deck"
-            slug_out = (
-                matched["slug"] if matched and (include_private or matched["is_public"]) else ""
-            )
+            slug_out = matched["slug"] if matched and (include_private or matched["is_public"]) else ""
 
         r_cls = str(m["rank_class"] or "").strip()
         r_score = float(m["rank_score"] or 0.0)
@@ -2697,7 +2699,9 @@ async def api_profile_settings(request: Request):
                 (auth["owner"],),
             ).fetchone()
             candidate = " ".join(
-                str(updates.get("discord_handle") or (row["discord_handle"] if row else "") or "").lstrip("@").split()
+                str(updates.get("discord_handle") or (row["discord_handle"] if row else "") or "")
+                .lstrip("@")
+                .split()
             )
             if not candidate:
                 raise HTTPException(422, "No Discord username is linked to this profile yet.")
@@ -3118,7 +3122,9 @@ async def api_link_account(request: Request):
 
     if create_new:
         if not group_is_patron:
-            raise HTTPException(403, "Multiple Arena profiles under one key require an active Patreon subscription.")
+            raise HTTPException(
+                403, "Multiple Arena profiles under one key require an active Patreon subscription."
+            )
         dname = " ".join(str(body.get("display_name") or label).split())
         if not dname or not _DISPLAY_NAME_RE.fullmatch(dname):
             raise HTTPException(

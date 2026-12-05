@@ -590,13 +590,19 @@ class MacBridgeAdapter:
 
     def handles(self, command: dict[str, Any]) -> bool:
         if self._runtime == BEPINEX_RUNTIME:
-            if command.get("action") == "cancel_action":
+            action = command.get("action")
+            if action == "cancel_action":
                 return (
                     bool(command.get("require_cancel"))
                     or "expected_game_state_id" in command
                     or "expected_msg_id" in command
                 )
-            return command.get("action") in BEPINEX_REFLECT_COMMANDS
+            if action == "submit_targets":
+                # BepInEx HandleSubmitTargets fills each slot with its first
+                # legal target when given no ids; route explicit empty commits
+                # ("Submit 0" on "up to N" SelectTargets) over reflect-1.
+                return command.get("target_instance_ids") == [] and not command.get("target_instance_id")
+            return action in BEPINEX_REFLECT_COMMANDS
         return command.get("action") not in PASSTHROUGH
 
     @property

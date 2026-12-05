@@ -1137,6 +1137,10 @@ class _PostMatchMixin(LossStreakMixin):
             self._offer_deck_building(history, rec, brief=brief)
         except Exception as error:
             logger.debug("Deck-building invitation unavailable: %s", error)
+        try:
+            self._maybe_emit_manual_loss_intervention(history, rec, brief=brief)
+        except Exception as error:
+            logger.debug("Manual loss-streak intervention skipped: %s", error)
 
     def _maybe_upload_light_replay(self, rec, final_state) -> None:
         """Upload a compact replay when the subscriber opted in for this match mode."""
@@ -1240,6 +1244,87 @@ class _PostMatchMixin(LossStreakMixin):
             blocking=False,
             speech_category="workflow",
         )
+
+    def _maybe_emit_manual_loss_intervention(self, history, record, *, brief=None) -> None:
+        """Offer deck help after consecutive Constructed/Brawl losses even when Auto-queue is Off."""
+        import time
+
+        from arenamcp.ladder import ranked_ladder
+
+        if getattr(record, "result", "") != "loss":
+            return
+        if bool(getattr(self, "_auto_queue_enabled", False)):
+            return
+        format_name = str(getattr(record, "format_name", "") or "")
+        fmt_norm = format_name.lower().replace("_", " ").replace("-", " ")
+        if ranked_ladder(format_name) == "Limited" or any(
+            token in fmt_norm for token in ("draft", "sealed", "limited", "jump in", "jumpin")
+        ):
+            return
+        limit_fn = getattr(self, "_loss_limit", None)
+        limit = int(limit_fn()) if callable(limit_fn) else 3
+        if limit <= 0:
+            return
+        match_id = str(getattr(record, "match_id", "") or "")
+        base_mid = match_id.rsplit("-g", 1)[0] if match_id else ""
+        if match_id and getattr(self, "_last_deck_intervention_match_id", None) == match_id:
+            return
+        if base_mid and getattr(self, "_last_deck_intervention_base_id", None) == base_mid:
+            return
+        # Guard against Auto-queue pause having just fired for this exact match before postmatch finished.
+        last_at = float(getattr(self, "_last_deck_intervention_at", 0.0) or 0.0)
+        if last_at and (time.monotonic() - last_at) < 15.0:
+            return
+
+        from arenamcp.between_match_coach import (
+            build_deck_intervention_payload,
+            trailing_session_losses,
+        )
+
+        recent = history.get_recent(history.total_games)
+        streak = trailing_session_losses(recent, record)
+        if streak < limit or (streak - limit) % limit != 0:
+            return
+
+        emitter = getattr(getattr(self, "ui", None), "emit_deck_intervention", None)
+        if not callable(emitter):
+            return
+
+        deck_identity = str(getattr(record, "deck_identity", "") or "")
+        deck_name = str(getattr(record, "deck_name", "") or "")
+        deck_id = ""
+        legality_issues: list[str] = []
+        resolver = getattr(self, "_resolve_intervention_deck_context", None)
+        if callable(resolver):
+            deck_id, legality_issues = resolver(
+                deck_identity=deck_identity,
+                deck_name=deck_name,
+                format_name=format_name,
+            )
+
+        payload = build_deck_intervention_payload(
+            mode="manual_streak",
+            consecutive_losses=streak,
+            brief=brief,
+            deck_id=deck_id,
+            deck_name=deck_name,
+            deck_identity=deck_identity,
+            format_name=format_name,
+            legality_issues=legality_issues,
+            match_id=match_id,
+        )
+        if match_id:
+            self._last_deck_intervention_match_id = match_id
+            self._last_deck_intervention_base_id = base_mid
+        self._last_deck_intervention_at = time.monotonic()
+        emitter(payload)
+        speak = getattr(self, "speak_advice", None)
+        if callable(speak):
+            speak(
+                f"That's {streak} losses in a row. Want Coach to help modify this deck or choose a stronger one?",
+                blocking=False,
+                speech_category="workflow",
+            )
 
     def _record_performance_rating(self, match_id, match_result, analysis) -> None:
         """Best-effort 1-10 rating; degrades silently to W/L-only."""

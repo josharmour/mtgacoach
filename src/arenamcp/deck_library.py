@@ -354,7 +354,7 @@ def playbook_report(playbook: Any) -> dict[str, Any]:
 
 
 def deck_payload(record: DeckRecord, status: dict[str, Any] | None = None) -> dict[str, Any]:
-    """One row of the Decks window."""
+    """One row of the Decks window (including bridge-shaped piles for in-place editing)."""
     return {
         "deck_id": record.deck_id,
         "name": record.name,
@@ -364,6 +364,12 @@ def deck_payload(record: DeckRecord, status: dict[str, Any] | None = None) -> di
         "source": record.source,
         "last_played": record.last_played,
         "commanders": list(record.command_zone),
+        "main": [{"grp_id": int(g), "count": int(c)} for g, c in (record.main or []) if g > 0 and c > 0],
+        "sideboard": [
+            {"grp_id": int(g), "count": int(c)} for g, c in (record.sideboard or []) if g > 0 and c > 0
+        ],
+        "command_zone": [{"grp_id": int(g), "count": 1} for g in (record.command_zone or []) if g > 0],
+        "companions": [{"grp_id": int(g), "count": 1} for g in (record.companions or []) if g > 0],
         "identity": record.identity(),
         "strategy": dict(status or {"status": "unknown"}),
     }

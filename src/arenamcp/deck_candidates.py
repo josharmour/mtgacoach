@@ -15,6 +15,19 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 RARITIES = ("common", "uncommon", "rare", "mythic")
+# Arena unlocks unlimited deck copies once a player owns 4 copies of an unlimited-limit card.
+UNLIMITED_COPY_CARDS: frozenset[str] = frozenset(
+    {
+        "Hare Apparent",
+        "Slime Against Humanity",
+        "Rat Colony",
+        "Persistent Petitioners",
+        "Shadowborn Apostle",
+        "Dragon's Approach",
+        "Tempest Hawk",
+        "Cid, Timeless Artificer",
+    }
+)
 
 
 def parse_deck(lines: list[str]) -> Counter:
@@ -65,8 +78,10 @@ def compare_collection(
     unknown = []
     get_raw = getattr(database, "get_raw_mtgadb", None)
     local_database = get_raw() if callable(get_raw) else None
+    unlimited_names = getattr(database, "unlimited_names", None) or UNLIMITED_COPY_CARDS
     for name, count in required.items():
-        shortfall = max(0, count - owned[name])
+        effective_count = min(count, 4) if (count > 4 and name in unlimited_names) else count
+        shortfall = max(0, effective_count - owned[name])
         if not shortfall:
             continue
         if name in {"Plains", "Island", "Swamp", "Mountain", "Forest"}:
@@ -121,21 +136,38 @@ def bo1_variant(deck: dict, database=None) -> dict | None:
     return {**deck, "sideboard": list(deck.get("companion") or [])}
 
 
+def _clean_export_name(raw: object) -> str:
+    """Single-line, Arena-safe deck name for the ``About\\nName ...`` import header."""
+    return " ".join(str(raw or "").split())[:80]
+
+
 def split_export(text: str) -> dict:
-    """Read Arena section headers in any order, including Commander-first exports."""
+    """Read Arena section headers in any order, including About/Name and Commander-first exports."""
     headers = {
         "deck": "mainboard",
         "commander": "commander",
         "companion": "companion",
         "sideboard": "sideboard",
     }
-    deck = {key: [] for key in headers.values()}
-    pile = "mainboard"
+    deck: dict[str, object] = {key: [] for key in headers.values()}
+    pile: str | None = "mainboard"
     for raw in text.splitlines():
         line = raw.strip()
-        if line.casefold() in headers:
-            pile = headers[line.casefold()]
-        elif line:
+        if not line:
+            continue
+        low = line.casefold()
+        if low == "about":
+            pile = None
+            continue
+        if low in headers:
+            pile = headers[low]
+            continue
+        if low.startswith("name "):
+            parsed_name = _clean_export_name(line[5:])
+            if parsed_name:
+                deck["name"] = parsed_name
+            continue
+        if pile is not None:
             deck[pile].append(line)
     return deck
 
@@ -176,9 +208,14 @@ def arena_export(deck: dict, *, format_name: str = "", database=None) -> str:
     if sum(side.values()) > 15:
         raise ValueError("An Arena constructed sideboard may contain at most fifteen cards.")
     piles = (("Commander", commander), ("Companion", companion), ("Deck", main), ("Sideboard", side))
-    return "\n\n".join(
-        label + "\n" + "\n".join(f"{n} {name}" for name, n in pile.items()) for label, pile in piles if pile
-    )
+    blocks: list[str] = []
+    deck_name = _clean_export_name(deck.get("name"))
+    if deck_name:
+        blocks.append(f"About\nName {deck_name}")
+    for label, pile in piles:
+        if pile:
+            blocks.append(label + "\n" + "\n".join(f"{n} {name}" for name, n in pile.items()))
+    return "\n\n".join(blocks)
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,10 +236,11 @@ def _name_key(name: str) -> str:
 class _ArenaPrices:
     """Offline canonical identities and cheapest printed rarities; ambiguous aliases never match."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, *, unlimited_names=None):
         self.by_id = {}
         self.by_name = {}
         self.aliases = {}
+        self.unlimited_names = set(UNLIMITED_COPY_CARDS) | set(unlimited_names or ())
         for arena_id, localized, rarity in rows:
             name = html.unescape(re.sub(r"</?nobr>", "", localized, flags=re.I))
             print_ = _DeckPrint(arena_id, name, rarity)
@@ -231,7 +269,8 @@ def pricing_database():
 
     native = MTGADatabase()
     try:
-        return _ArenaPrices(native.deck_price_prints())
+        unlimited = native.unlimited_copy_card_names() if hasattr(native, "unlimited_copy_card_names") else ()
+        return _ArenaPrices(native.deck_price_prints(), unlimited_names=unlimited)
     finally:
         native.close()
 
@@ -569,6 +608,23 @@ def load_candidates(
         if row is not None:
             candidates.append(row)
 
+    # EDHREC collection-tailored Competitive Brawl decks: picks top Arena-legal
+    # commanders you own (excluding banned commanders) and builds 100-card decks
+    # from your owned cards + wildcard balance instead of requiring exact netdecks.
+    if "edhrec" in active_sources and any(str(f).lower() == "brawl" for f in formats):
+        try:
+            from arenamcp.edhrec import load_edhrec_brawl_candidates
+
+            edhrec_decks = load_edhrec_brawl_candidates(
+                collection,
+                wildcards,
+                database,
+                index=index,
+            )
+            candidates.extend(edhrec_decks)
+        except Exception as exc:
+            logger.warning("EDHREC Brawl deck builder failed: %s", exc)
+
     candidates.sort(key=cost_order_key)
     return candidates
 
@@ -585,7 +641,7 @@ FORMATS = {
     "timeless": "Timeless",
     "explorer": "Explorer",
 }
-ALL_SOURCES = ("aetherhub", "mtggoldfish", "mtgtop8", "moxfield", "archidekt", "mtgazone")
+ALL_SOURCES = ("edhrec", "aetherhub", "mtggoldfish", "mtgtop8", "moxfield", "archidekt", "mtgazone")
 
 
 def normalize_deck_name(name: str) -> str:

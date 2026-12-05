@@ -145,9 +145,12 @@ def _api_call(
 
 
 def build_arena_export_text(deck: dict[str, Any]) -> str:
-    """Render a synced deck dict in MTG Arena clipboard import format."""
+    """Render a synced deck dict in MTG Arena clipboard import format (with About/Name)."""
+    deck_name = " ".join(str(deck.get("name") or "").split())[:80]
     existing = str(deck.get("export_text") or "").strip()
     if existing:
+        if deck_name and not existing.casefold().startswith("about\n"):
+            return f"About\nName {deck_name}\n\n{existing}"
         return existing
     sections = (
         ("Commander", deck.get("commander") or []),
@@ -156,6 +159,8 @@ def build_arena_export_text(deck: dict[str, Any]) -> str:
         ("Sideboard", deck.get("sideboard") or []),
     )
     blocks: list[str] = []
+    if deck_name:
+        blocks.append(f"About\nName {deck_name}")
     for label, cards in sections:
         lines: list[str] = []
         for entry in cards:

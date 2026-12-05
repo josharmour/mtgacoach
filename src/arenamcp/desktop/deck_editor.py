@@ -18,12 +18,15 @@ from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -32,18 +35,32 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from arenamcp.deck_legality import canonical_format, check_deck_legality
+from arenamcp.deck_tuner import apply_tune_changes
+
 from . import theme
 
 logger = logging.getLogger(__name__)
 
 PILES = ("main", "sideboard", "command_zone", "companions")
-EDITABLE_PILES = ("main", "sideboard")
+EDITABLE_PILES = ("main", "sideboard", "command_zone", "companions")
+_DISPLAY_PILE_ORDER = ("command_zone", "main", "sideboard", "companions")
 _PILE_LABELS = {
     "main": "Main",
     "sideboard": "Sideboard",
     "command_zone": "Commander",
     "companions": "Companion",
 }
+_FORMAT_CHOICES = (
+    ("Competitive Brawl", "competitive_brawl"),
+    ("Brawl", "brawl"),
+    ("Standard Brawl", "standardbrawl"),
+    ("Standard", "standard"),
+    ("Historic", "historic"),
+    ("Alchemy", "alchemy"),
+    ("Pioneer / Explorer", "pioneer"),
+    ("Timeless", "timeless"),
+)
 _COLUMNS = ["Card", "Pile", "In deck", "Owned"]
 _RARITY_RANK = {"mythic": 3, "rare": 2, "uncommon": 1, "common": 0}
 
@@ -134,7 +151,7 @@ def wildcard_cost(plan: list[dict[str, Any]], wildcards: dict[str, int]) -> dict
 
 
 class DeckEditorDialog(QDialog):
-    """Edit one deck's piles against the collection; craft what is missing."""
+    """Edit one deck's piles in place against the collection, with legality and Coach tuning."""
 
     def __init__(
         self,
@@ -143,29 +160,118 @@ class DeckEditorDialog(QDialog):
         collection: dict[int, int] | None = None,
         wildcards: dict[str, int] | None = None,
         parent: QWidget | None = None,
+        *,
+        format_name: str = "",
+        auto_tune: bool = False,
     ) -> None:
         super().__init__(parent)
         self._session = session
         self._deck = dict(deck)
         self._collection: dict[int, int] = dict(collection or {})
         self._wildcards: dict[str, int] = dict(wildcards or {})
+        self._target_format: str = str(format_name or self._deck.get("format") or "")
+        self._tune_changes: list[dict[str, Any]] = []
         # The editable truth: absolute counts per editable pile.
         base = pile_counts(self._deck)
         self._counts: dict[str, dict[int, int]] = {
             pile: dict(base.get(pile) or {}) for pile in EDITABLE_PILES
         }
-        self.setWindowTitle(f"Edit deck — {self._deck.get('name') or 'Unnamed'}")
-        self.setMinimumWidth(560)
+        self.setWindowTitle(f"Modify deck — {self._deck.get('name') or 'Unnamed'}")
+        self.setMinimumWidth(680)
+        self.resize(760, 640)
         self._build_ui()
+        self._select_initial_format(self._target_format)
         self._reload()
+        self._tune_connected = False
+        tune_sig = getattr(session, "deckTuneChanged", None)
+        if tune_sig is not None and hasattr(tune_sig, "connect"):
+            tune_sig.connect(self.on_deck_tune)
+            self._tune_connected = True
+        if auto_tune:
+            self.request_coach_tune()
+
+    def _disconnect_signals(self) -> None:
+        if getattr(self, "_tune_connected", False):
+            tune_sig = getattr(self._session, "deckTuneChanged", None)
+            if tune_sig is not None and hasattr(tune_sig, "disconnect"):
+                try:
+                    tune_sig.disconnect(self.on_deck_tune)
+                except (RuntimeError, TypeError):
+                    pass
+            self._tune_connected = False
+
+    def closeEvent(self, event: Any) -> None:
+        self._disconnect_signals()
+        super().closeEvent(event)
+
+    def done(self, result: int) -> None:
+        self._disconnect_signals()
+        super().done(result)
 
     # -- UI ------------------------------------------------------------------
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        top_row = QHBoxLayout()
         self._summary = QLabel("")
         self._summary.setWordWrap(True)
-        lay.addWidget(self._summary)
+        top_row.addWidget(self._summary, 1)
+        self._format_picker = QComboBox()
+        self._format_picker.setAccessibleName("Target format for legality check")
+        self._format_picker.addItem("Auto format", "")
+        for label, key in _FORMAT_CHOICES:
+            self._format_picker.addItem(label, key)
+        self._format_picker.currentIndexChanged.connect(self._on_format_changed)
+        top_row.addWidget(self._format_picker)
+        lay.addLayout(top_row)
+
+        self._legality_label = QLabel("")
+        self._legality_label.setWordWrap(True)
+        self._legality_label.setTextFormat(Qt.RichText)
+        lay.addWidget(self._legality_label)
+
+        # Coach Tune section (modifies this deck in place)
+        tune_bar = QHBoxLayout()
+        self._tune_goal_input = QLineEdit()
+        self._tune_goal_input.setPlaceholderText(
+            "Ask Coach how to improve this deck (e.g. beat aggro, fix mana, legalize for Competitive Brawl)"
+        )
+        self._tune_owned_only = QCheckBox("Owned cards only")
+        self._tune_owned_only.setChecked(True)
+        self._tune_btn = QPushButton("Ask Coach to tune")
+        self._tune_btn.setToolTip(
+            "Review this deck's legality, curve, and recent losses and propose concrete swaps"
+        )
+        self._tune_btn.clicked.connect(self.request_coach_tune)
+        tune_bar.addWidget(self._tune_goal_input, 1)
+        tune_bar.addWidget(self._tune_owned_only)
+        tune_bar.addWidget(self._tune_btn)
+        lay.addLayout(tune_bar)
+
+        self._tune_diagnosis = QLabel("")
+        self._tune_diagnosis.setWordWrap(True)
+        self._tune_diagnosis.setTextFormat(Qt.RichText)
+        self._tune_diagnosis.hide()
+        lay.addWidget(self._tune_diagnosis)
+
+        self._tune_list = QListWidget()
+        self._tune_list.setMaximumHeight(150)
+        self._tune_list.itemChanged.connect(self._on_tune_item_changed)
+        self._tune_list.hide()
+        lay.addWidget(self._tune_list)
+
+        tune_apply_row = QHBoxLayout()
+        self._apply_tune_btn = QPushButton("Apply checked changes to deck")
+        self._apply_tune_btn.setToolTip(
+            "Stage the checked Coach suggestions into this deck in place, then Save changes to Arena"
+        )
+        self._apply_tune_btn.clicked.connect(self._apply_checked_tune_changes)
+        self._apply_tune_btn.hide()
+        tune_apply_row.addWidget(self._apply_tune_btn)
+        tune_apply_row.addStretch(1)
+        lay.addLayout(tune_apply_row)
 
         self._table = QTableWidget(0, len(_COLUMNS))
         self._table.setHorizontalHeaderLabels(_COLUMNS)
@@ -203,7 +309,7 @@ class DeckEditorDialog(QDialog):
         self._craft_btn.setToolTip("Redeem wildcards for the copies the collection cannot cover")
         self._craft_btn.clicked.connect(self._confirm_craft)
         self.save_btn = QPushButton("Save changes")
-        self.save_btn.setToolTip("Write the piles back to Arena through the bridge")
+        self.save_btn.setToolTip("Update this deck in place in Arena through the bridge")
         self.save_btn.clicked.connect(self._save)
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.reject)
@@ -218,6 +324,195 @@ class DeckEditorDialog(QDialog):
         self._status = QLabel("")
         self._status.setWordWrap(True)
         lay.addWidget(self._status)
+
+    def _select_initial_format(self, format_name: str) -> None:
+        key = canonical_format(format_name)
+        if not key:
+            return
+        idx = self._format_picker.findData(key)
+        if idx >= 0:
+            self._format_picker.blockSignals(True)
+            self._format_picker.setCurrentIndex(idx)
+            self._format_picker.blockSignals(False)
+
+    def _active_format_name(self) -> str:
+        chosen = str(self._format_picker.currentData() or "")
+        return chosen or str(self._target_format or self._deck.get("format") or "")
+
+    def _on_format_changed(self) -> None:
+        self._target_format = self._active_format_name()
+        self._reload()
+
+    # -- Coach tuning ---------------------------------------------------------
+    def request_coach_tune(self) -> None:
+        """Ask the backend Coach to review this deck and propose concrete edits."""
+        requester = getattr(self._session, "request_deck_tune", None)
+        deck_snapshot = {
+            "deck_id": str(self._deck.get("deck_id") or ""),
+            "name": str(self._deck.get("name") or ""),
+            "format": self._active_format_name(),
+            **self.current_piles(),
+        }
+        if not callable(requester):
+            # Offline/test fallback: still run deterministic legality check immediately.
+            from arenamcp.deck_tuner import tune_deck
+
+            db = _database()
+            res = tune_deck(
+                deck_snapshot,
+                format_name=self._active_format_name(),
+                goal=self._tune_goal_input.text().strip(),
+                owned_only=self._tune_owned_only.isChecked(),
+                card_db=db if db else None,
+                collection=self._collection or None,
+                wildcards=self._wildcards or None,
+                llm_backend=None,
+            )
+            self.on_deck_tune(res)
+            return
+
+        self._tune_btn.setEnabled(False)
+        self._tune_diagnosis.setText(
+            theme.span("Coach is reviewing legality, curve, and recent losses…", "accent")
+        )
+        self._tune_diagnosis.show()
+        requester(
+            str(self._deck.get("deck_id") or ""),
+            deck=deck_snapshot,
+            format_name=self._active_format_name(),
+            goal=self._tune_goal_input.text().strip(),
+            owned_only=self._tune_owned_only.isChecked(),
+            collection=self._collection or None,
+            wildcards=self._wildcards or None,
+        )
+
+    def on_deck_tune(self, payload: dict[str, Any]) -> None:
+        """Render Coach's diagnosis and checkable change proposals."""
+        target_id = str(payload.get("deck_id") or "")
+        my_id = str(self._deck.get("deck_id") or "")
+        if target_id and my_id and target_id != my_id:
+            return
+        self._tune_btn.setEnabled(True)
+        if payload.get("ok") is not True:
+            err = str(payload.get("error") or "Deck tune unavailable.")
+            self._tune_diagnosis.setText(theme.span(err, "warn"))
+            self._tune_diagnosis.show()
+            return
+
+        diagnosis = str(payload.get("diagnosis") or "").strip()
+        warning = str(payload.get("warning") or "").strip()
+        text_html = theme.span(diagnosis)
+        if warning:
+            text_html += "<br>" + theme.span(warning, "muted", size="caption")
+        self._tune_diagnosis.setText(text_html)
+        self._tune_diagnosis.show()
+
+        changes = [c for c in (payload.get("changes") or []) if isinstance(c, dict)]
+        self._tune_changes = changes
+        self._tune_list.blockSignals(True)
+        self._tune_list.clear()
+        cmd_swap_checked = False
+        for idx, change in enumerate(changes):
+            kind = str(change.get("kind") or "")
+            cut_card = str(change.get("cut_card") or "")
+            add_card = str(change.get("add_card") or "")
+            count = int(change.get("count") or 1)
+            reason = str(change.get("reason") or "")
+            wc = int(change.get("wildcard_cost") or 0)
+            rarity = str(change.get("rarity") or "")
+            cost_tag = "Owned" if change.get("owned", True) and wc == 0 else f"+{wc} {rarity or 'WC'}"
+
+            if kind == "swap_commander":
+                headline = f"Swap Commander: {cut_card} → {add_card} ({cost_tag})"
+            elif kind == "swap":
+                headline = f"Swap {count}× {cut_card} → {count}× {add_card} ({cost_tag})"
+            elif kind == "cut":
+                headline = f"Cut {count}× {cut_card}"
+            else:
+                headline = f"Add {count}× {add_card} ({cost_tag})"
+
+            item = QListWidgetItem(f"{headline} — {reason}" if reason else headline)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            want_checked = bool(change.get("default_checked", True))
+            if kind == "swap_commander":
+                if cmd_swap_checked:
+                    want_checked = False
+                elif want_checked:
+                    cmd_swap_checked = True
+            item.setCheckState(Qt.Checked if want_checked else Qt.Unchecked)
+            item.setData(Qt.UserRole, idx)
+            self._tune_list.addItem(item)
+        self._tune_list.blockSignals(False)
+
+        has_changes = bool(changes)
+        self._tune_list.setVisible(has_changes)
+        self._apply_tune_btn.setEnabled(has_changes)
+        self._apply_tune_btn.setVisible(has_changes)
+
+    def _on_tune_item_changed(self, changed_item: QListWidgetItem) -> None:
+        """Keep mutually exclusive swap_commander options from being checked together."""
+        if changed_item.checkState() != Qt.Checked:
+            return
+        idx = changed_item.data(Qt.UserRole)
+        if not isinstance(idx, int) or not (0 <= idx < len(self._tune_changes)):
+            return
+        if str(self._tune_changes[idx].get("kind") or "") != "swap_commander":
+            return
+        self._tune_list.blockSignals(True)
+        for row in range(self._tune_list.count()):
+            other = self._tune_list.item(row)
+            if other is None or other is changed_item:
+                continue
+            oidx = other.data(Qt.UserRole)
+            if (
+                isinstance(oidx, int)
+                and 0 <= oidx < len(self._tune_changes)
+                and str(self._tune_changes[oidx].get("kind") or "") == "swap_commander"
+            ):
+                other.setCheckState(Qt.Unchecked)
+        self._tune_list.blockSignals(False)
+
+    def _apply_checked_tune_changes(self) -> None:
+        """Apply checked Coach proposals directly onto this deck's piles in place."""
+        if not self._counts.get("main"):
+            self._status.setText(
+                theme.span(
+                    "Cannot apply changes because this deck's main list is empty; refresh decks at Arena's home screen first.",
+                    "warn",
+                )
+            )
+            return
+        selected: list[dict[str, Any]] = []
+        applied_items: list[QListWidgetItem] = []
+        for row in range(self._tune_list.count()):
+            item = self._tune_list.item(row)
+            if item is not None and item.checkState() == Qt.Checked and bool(item.flags() & Qt.ItemIsEnabled):
+                idx = int(item.data(Qt.UserRole))
+                if 0 <= idx < len(self._tune_changes):
+                    selected.append(self._tune_changes[idx])
+                    applied_items.append(item)
+        if not selected:
+            self._status.setText(theme.span("Check at least one Coach suggestion to apply.", "warn"))
+            return
+        self._counts = apply_tune_changes(self._counts, selected)
+        self._tune_list.blockSignals(True)
+        for item in applied_items:
+            item.setCheckState(Qt.Unchecked)
+            item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+            if not item.text().startswith("[Applied] "):
+                item.setText("[Applied] " + item.text())
+        self._tune_list.blockSignals(False)
+        any_remaining = any(
+            bool(self._tune_list.item(r).flags() & Qt.ItemIsEnabled) for r in range(self._tune_list.count())
+        )
+        self._apply_tune_btn.setEnabled(any_remaining)
+        self._reload()
+        self._status.setText(
+            theme.span(
+                f"Applied {len(selected)} change(s) locally — click Save changes to update this deck in Arena.",
+                "good",
+            )
+        )
 
     # -- state ---------------------------------------------------------------
     def current_piles(self) -> dict[str, list[dict[str, int]]]:
@@ -239,7 +534,7 @@ class DeckEditorDialog(QDialog):
 
     def _reload(self) -> None:
         rows: list[tuple[str, int]] = []
-        for pile in EDITABLE_PILES:
+        for pile in _DISPLAY_PILE_ORDER:
             rows.extend((pile, grp_id) for grp_id in sorted(self._counts[pile]))
         shortfall = self._shortfall()
         self._table.setRowCount(len(rows))
@@ -258,9 +553,10 @@ class DeckEditorDialog(QDialog):
                     item.setToolTip(f"grpId {grp_id}")
                 self._table.setItem(row_index, column, item)
             self._table.item(row_index, 0).setData(Qt.UserRole, (pile, grp_id))
-        total = sum(card["count"] for pile in self.current_piles().values() for card in pile)
+        piles_now = self.current_piles()
+        total = sum(card["count"] for pile in piles_now.values() for card in pile)
         missing_total = sum(shortfall.values())
-        header = f"{self._deck.get('name', '')} · {self._deck.get('format', '')} · {total} cards"
+        header = f"{self._deck.get('name', '')} · {self._active_format_name() or self._deck.get('format', '')} · {total} cards"
         if missing_total:
             cost = wildcard_cost(craft_plan(shortfall), self._wildcards)
             header += f" · {missing_total} missing from the collection"
@@ -275,6 +571,28 @@ class DeckEditorDialog(QDialog):
             self._craft_btn.setEnabled(False)
             self._craft_btn.setText("Craft missing...")
         self._summary.setText(theme.span(header, "muted"))
+
+        # Live legality summary
+        db = _database()
+        fmt = self._active_format_name()
+        if fmt or piles_now.get("command_zone"):
+            rep = check_deck_legality(
+                {"format": fmt, **piles_now},
+                format_name=fmt,
+                card_db=db if db else None,
+            )
+            if rep.legal:
+                self._legality_label.setText(theme.span(f"Legal in {rep.format_label}", "good"))
+            else:
+                self._legality_label.setText(
+                    theme.span(
+                        f"Illegal in {rep.format_label}: " + " · ".join(rep.summary_lines()[:3]),
+                        "bad",
+                    )
+                )
+            self._legality_label.show()
+        else:
+            self._legality_label.hide()
 
     # -- edits -----------------------------------------------------------------
     def _selected_row(self) -> tuple[str, int] | None:
@@ -346,23 +664,29 @@ class DeckEditorDialog(QDialog):
 
     def on_deck_op(self, payload: dict[str, Any]) -> None:
         """Feedback from the bridge for the last save/craft (session.deckOpResult)."""
+        submitted = str(payload.get("submitted_type") or "")
+        if submitted in ("DeckCreate", "SyncedDeckImport"):
+            return
+        target_id = str(payload.get("deck_id") or "")
+        my_id = str(self._deck.get("deck_id") or "")
+        if submitted == "DeckUpdate" and target_id and my_id and target_id != my_id:
+            return
         ok = payload.get("ok") is True
-        verb = "Craft" if payload.get("submitted_type") == "WildcardRedeem" else "Save"
+        verb = "Craft" if submitted == "WildcardRedeem" else "Save"
         text = (
             f"{verb} accepted by Arena."
             if ok
             else f"{verb} failed: {payload.get('error') or 'unknown error'}"
         )
         self._status.setText(theme.span(text, "good" if ok else "bad"))
-        if ok and payload.get("submitted_type") == "WildcardRedeem":
-            # The spend lands asynchronously; the Decks tab refreshes the
-            # collection and this dialog's Owned column on the next read.
-            self.save_btn.setEnabled(True)
+        self.save_btn.setEnabled(True)
+        if submitted == "WildcardRedeem":
+            if not ok:
+                self._reload()
             return
         if ok:
             for pile in EDITABLE_PILES:
                 self._deck[pile] = list(self.current_piles()[pile])
-            self.save_btn.setEnabled(True)
 
     def _confirm_craft(self) -> None:
         """Ask before spending a single wildcard; never craft without this."""

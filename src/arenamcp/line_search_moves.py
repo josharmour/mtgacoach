@@ -2069,7 +2069,9 @@ def _text_x_token_spell(card: dict) -> tuple[int, int, tuple[str, ...], str, boo
         return None
     if re.search(r"\b(?:creature|enchantment|artifact|planeswalker|battle|land)\b", types):
         return None
-    mana_cost = str(card.get("mana_cost") or "").lower()
+    from arenamcp.rules_engine import _normalize_mana_symbols
+
+    mana_cost = _normalize_mana_symbols(str(card.get("mana_cost") or "")).lower()
     if mana_cost.count("{x}") != 1:
         return None
     raw = _text(card)
@@ -2143,6 +2145,60 @@ def _text_x_token_spell(card: dict) -> tuple[int, int, tuple[str, ...], str, boo
     words = [w for w in re.split(r"[\s,]+", desc) if w and w not in _TOKEN_DESC_SKIP]
     name = (" ".join(words).title() or "Creature") + " token"
     return (power, toughness, tuple(sorted(keywords)), name, grants_haste)
+
+
+_X_DAMAGE_SPELL_RE = re.compile(
+    r"^(?P<subj>this spell|~|[a-z0-9 ,'\-]+?) deals x damage to "
+    r"(?P<target>any target|target creature or player|target creature, planeswalker, or player"
+    r"|target player|target opponent|each opponent|each player)\.$"
+)
+
+
+def _text_x_damage_spell(card: dict) -> str | None:
+    """Generic parser for single-{X} instant/sorcery direct-damage spells (e.g. Volcanic Geyser).
+
+    Returns ``"any"`` (can hit opponent, creatures, or planeswalkers),
+    ``"opponent"`` (opponent/player only), or ``"each_player"`` (both players).
+    Fails closed (returns ``None``) on permanents, ``{X}{X}`` costs, modal
+    bullets, divided/multi-target text, or any extra riders/conditions.
+    """
+    if not isinstance(card, dict):
+        return None
+    types = _types(card)
+    if not re.search(r"\b(?:instant|sorcery)\b", types):
+        return None
+    if re.search(r"\b(?:creature|enchantment|artifact|planeswalker|battle|land)\b", types):
+        return None
+    from arenamcp.rules_engine import _normalize_mana_symbols
+
+    mana_cost = _normalize_mana_symbols(str(card.get("mana_cost") or "")).lower()
+    if mana_cost.count("{x}") != 1:
+        return None
+    raw = _text(card)
+    if not raw or "•" in raw:
+        return None
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw_line in raw.splitlines():
+        line = " ".join(raw_line.split())
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        lines.append(line)
+    joined = " ".join(lines).strip()
+    match = _X_DAMAGE_SPELL_RE.match(joined)
+    if match is None:
+        return None
+    subj = match.group("subj").strip()
+    card_name = str(card.get("name") or "").strip().lower()
+    if subj not in ("this spell", "~") and (not card_name or subj != card_name):
+        return None
+    target = match.group("target")
+    if target in ("any target", "target creature or player", "target creature, planeswalker, or player"):
+        return "any"
+    if target == "each player":
+        return "each_player"
+    return "opponent"
 
 
 _RECORD_USE_LOGGED: set[str] = set()
@@ -3373,7 +3429,9 @@ def unmodelled_effect(card: dict | None, result: Any = None) -> str:
             return ""
         if reason == "its triggered ability" and _text_permanent_triggers(card) is not None:
             return ""
-        if reason == "its X cost" and _text_x_token_spell(card) is not None:
+        if reason == "its X cost" and (
+            _text_x_token_spell(card) is not None or _text_x_damage_spell(card) is not None
+        ):
             return ""
     return reason
 
@@ -4642,6 +4700,95 @@ class Moves:
                             stays_on_battlefield=False,
                         )
                     )
+            elif (x_dmg := _text_x_damage_spell(card)) is not None and not oracle_modes:
+                max_mana = max(len(self.model.sources_now), len(self.model.sources_all)) + min(
+                    3, len(self.model.hand_lands) + 1
+                )
+                max_x = max_mana - spell.mana_value
+                if max_x >= 1:
+                    opp_life = max(1, _int(self.model.opp_life) or 20)
+                    now_x = len(self.model.sources_now) - spell.mana_value
+                    all_x = len(self.model.sources_all) - spell.mana_value
+                    opp_toughs = (
+                        {
+                            max(1, _int(c.get("toughness")) or 1)
+                            for c in self.model.theirs
+                            if _int(c.get("toughness")) is not None
+                        }
+                        if x_dmg == "any"
+                        else set()
+                    )
+                    opp_loyalties = (
+                        {
+                            max(1, int(loyal))
+                            for _iid, _name, loyal in self.walkers0
+                            if loyal and 1 <= int(loyal) <= max_x
+                        }
+                        if x_dmg == "any"
+                        else set()
+                    )
+                    xs_set: set[int] = set()
+                    for candidate_x in (now_x, all_x, max_x, opp_life):
+                        if 1 <= candidate_x <= max_x:
+                            xs_set.add(candidate_x)
+                    for tough in sorted(opp_toughs | opp_loyalties):
+                        if 1 <= tough <= max_x:
+                            xs_set.add(tough)
+                    for x_val in sorted(xs_set):
+                        loss_val = extra_life + (x_val if x_dmg == "each_player" else 0)
+                        variants.append(
+                            Variant(
+                                hs.index,
+                                "cast",
+                                None,
+                                f"X={x_val}",
+                                None,
+                                0,
+                                None,
+                                False,
+                                False,
+                                spell.mana_value + x_val,
+                                spell.pips,
+                                bool(info.instant_speed),
+                                loss=loss_val,
+                                face=x_val,
+                                aim="opponent" if x_dmg == "any" else "",
+                                stays_on_battlefield=False,
+                            )
+                        )
+                        if x_dmg == "any" and (
+                            x_val in opp_toughs
+                            or x_val in opp_loyalties
+                            or (self.walkers0 and x_val in (now_x, all_x, max_x))
+                        ):
+                            reach_card = {
+                                "name": spell.name,
+                                "oracle_text": f"{spell.name} deals {x_val} damage to any target.",
+                                "type_line": "",
+                                "_source_types": _types(card),
+                                "_source_colors": colors,
+                                "_source_controller_seat_id": card.get("controller_seat_id"),
+                            }
+                            variants.append(
+                                Variant(
+                                    hs.index,
+                                    "cast",
+                                    None,
+                                    f"X={x_val}",
+                                    None,
+                                    0,
+                                    reach_card,
+                                    False,
+                                    False,
+                                    spell.mana_value + x_val,
+                                    spell.pips,
+                                    bool(info.instant_speed),
+                                    loss=extra_life,
+                                    face=0,
+                                    aim="",
+                                    stays_on_battlefield=False,
+                                )
+                            )
         elif (
             not _modelled(plain)
             and not any(classify(spell.name, b)[0] != "other" for b in oracle_modes)

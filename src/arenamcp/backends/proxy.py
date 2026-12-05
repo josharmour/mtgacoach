@@ -524,6 +524,7 @@ CALL_CLASSES: dict[str, str] = {
     "background.game_plan": "GamePlanManager reform",
     "background.card_facts": "card-facts compiler (offline record compilation)",
     "background.deck_playbook": "deck playbook discovery + compile",
+    "background.deck_study": "deck study and tuning review",
     "background.win_plan": "automatic win-in-N worker",
     "background.set_primer": "set primer generation",
     "background.postmatch": "automatic post-match analysis",
@@ -1879,6 +1880,9 @@ class ProxyBackend:
             # captured here before any await/thread can observe a switch.
             call.request_alias = str(params.get("model") or "")
             call.is_tactical_override = routed_model != self.model
+            if token_budget is None and thinking_token_budget is not None and thinking_enabled is True:
+                if call.call_class in ("background.deck_study", "background.deck_playbook"):
+                    token_budget = max(64, int(thinking_token_budget))
             if token_budget is not None and thinking_budget_enabled(self._base_url, routed_model):
                 params.setdefault("extra_body", {})["thinking_token_budget"] = token_budget
             if call.priority is not None:
@@ -2164,7 +2168,7 @@ class ProxyBackend:
             )
             if tactical:
                 return str(tactical).strip()
-        elif cc in ("background.game_plan", "background.deck_playbook"):
+        elif cc in ("background.game_plan", "background.deck_playbook", "background.deck_study"):
             strategic = (
                 getattr(self, "strategic_model", None)
                 or os.environ.get("ARENAMCP_STRATEGIC_MODEL", "").strip()

@@ -271,7 +271,7 @@ def test_offer_deck_building_suppressed_for_keep_queueing_and_switch_deck():
         assert h.called is False
 
 
-def test_loss_safeguard_dialog_suppresses_deck_builder_on_keep_and_switch(monkeypatch):
+def test_loss_safeguard_dialog_always_offers_modify_and_choose_deck(monkeypatch):
     from PySide6.QtWidgets import QApplication
 
     from arenamcp.desktop.main_window import MainWindow
@@ -312,17 +312,19 @@ def test_loss_safeguard_dialog_suppresses_deck_builder_on_keep_and_switch(monkey
         {"_clear_loss_safeguard": lambda self: None, "_open_safeguard_deck_suggestions": lambda self: None},
     )()
 
-    # 1. Small-sample switch_deck brief suppresses "Suggest decks"
+    # 1. Even with a switch_deck brief, Coach offers Modify this deck and Choose a better deck.
     win._on_loss_safeguard(small_switch.message, LOSS_SAFEGUARD_LABEL)
     btn_texts = [b.text() for b in win._loss_safeguard_dialog.buttons()]
     assert "Clear safeguard" in btn_texts
-    assert "Suggest decks (cards & wildcards)" not in btn_texts
+    assert "Modify this deck" in btn_texts
+    assert "Choose a better deck" in btn_texts
     win._loss_safeguard_dialog.close()
 
-    # 2. Raw LOSS_SAFEGUARD_MESSAGE keeps "Suggest decks"
+    # 2. Raw LOSS_SAFEGUARD_MESSAGE also keeps Modify this deck and Choose a better deck.
     win._on_loss_safeguard(LOSS_SAFEGUARD_MESSAGE, LOSS_SAFEGUARD_LABEL)
     btn_texts2 = [b.text() for b in win._loss_safeguard_dialog.buttons()]
-    assert "Suggest decks (cards & wildcards)" in btn_texts2
+    assert "Modify this deck" in btn_texts2
+    assert "Choose a better deck" in btn_texts2
     win._loss_safeguard_dialog.close()
 
 

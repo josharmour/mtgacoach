@@ -52,6 +52,8 @@ class ScryfallCard:
     card_faces: list[dict] = field(default_factory=list)
     layout: str | None = None
     single_face_source: bool = True
+    color_identity: list[str] = field(default_factory=list)
+    legalities: dict[str, str] = field(default_factory=dict)
 
 
 class ScryfallCache:
@@ -269,6 +271,8 @@ class ScryfallCache:
             rarity=card.get("rarity", ""),
             power=card.get("power", "") or (faces[0].get("power", "") if faces else ""),
             toughness=card.get("toughness", "") or (faces[0].get("toughness", "") if faces else ""),
+            color_identity=list(card.get("color_identity") or []),
+            legalities=dict(card.get("legalities") or {}) if isinstance(card.get("legalities"), dict) else {},
         )
 
     def _rate_limit_api(self) -> None:

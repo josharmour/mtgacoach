@@ -27,6 +27,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from arenamcp.action_types import NO_TARGETS_DECISION
 from arenamcp.card_db import is_unknown_card_name
 from arenamcp.mana import LAND_PLAY_ACTION_TYPES, SPELL_CAST_TYPES, face_payment, has_autotap_solution
 from arenamcp.target_effects import target_highlight
@@ -3205,7 +3206,7 @@ def submit_option(
                     ],
                 )
             )
-    if decision.request_type == "SelectTargets" and not option_ids:
+    if decision.request_type == "SelectTargets" and (not option_ids or option_ids == [NO_TARGETS_DECISION]):
         # "Up to N" targets answered with none (more): commit the selection as is.
         if not decision.selection_is_valid([]):
             return False

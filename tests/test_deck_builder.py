@@ -46,8 +46,56 @@ def test_filter_and_import_do_not_spend_wildcards(qapp):
     assert dialog.table.rowCount() == 3
     dialog.table.selectRow(0)
     dialog.copy_button.click()
-    assert QApplication.clipboard().text() == "Deck\n60 Island"
+    assert QApplication.clipboard().text() == "About\nName Test list\n\nDeck\n60 Island"
     assert "No wildcards have been spent" in dialog.status.text()
+    dialog.close()
+
+
+def test_arena_export_and_split_export_roundtrip_deck_name(qapp):
+    from arenamcp import cloud_sync
+    from arenamcp.deck_candidates import arena_export, split_export
+
+    named = {
+        "name": "Ruby Competitive Brawl",
+        "commander": ["1 Ruby, Daring Tracker"],
+        "mainboard": ["99 Forest"],
+    }
+    exported = arena_export(named, format_name="brawl")
+    assert exported.startswith("About\nName Ruby Competitive Brawl\n\nCommander\n1 Ruby, Daring Tracker")
+    parsed = split_export(exported)
+    assert parsed["name"] == "Ruby Competitive Brawl"
+    assert parsed["commander"] == ["1 Ruby, Daring Tracker"]
+    assert parsed["mainboard"] == ["99 Forest"]
+
+    # Control: unnamed deck export omits About header
+    unnamed = {"mainboard": ["60 Island"]}
+    assert arena_export(unnamed) == "Deck\n60 Island"
+
+    # Synced clipboard export carries About / Name too
+    synced_text = cloud_sync.build_arena_export_text(
+        {
+            "name": "Ruby Competitive Brawl",
+            "commander": [{"count": 1, "name": "Ruby, Daring Tracker"}],
+            "main": [{"count": 99, "name": "Forest"}],
+        }
+    )
+    assert synced_text.startswith("About\nName Ruby Competitive Brawl\n\nCommander\n1 Ruby, Daring Tracker")
+
+    # DeckBuilderDialog handles SyncedDeckImport clipboard fallback cleanly
+    session = Session()
+    dialog = DeckBuilderDialog(session)
+    dialog._on_deck_op(
+        {
+            "ok": True,
+            "submitted_type": "SyncedDeckImport",
+            "mode": "clipboard",
+            "name": "Ruby Competitive Brawl",
+            "export_text": synced_text,
+            "reason": "bridge offline",
+        }
+    )
+    assert QApplication.clipboard().text() == synced_text
+    assert "Ruby Competitive Brawl" in dialog.status.text()
     dialog.close()
 
 

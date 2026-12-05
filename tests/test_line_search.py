@@ -292,15 +292,16 @@ def test_counters_and_x_spells_are_never_cast():
     source = deepcopy(G1_T12)
     source["hand"].append(
         {
-            "instance_id": 990, "name": "Blaze", "owner_seat_id": 1, "controller_seat_id": 1,
-            "type_line": "Sorcery", "mana_cost": "{X}{R}", "oracle_text": "Blaze deals X damage to any target.",
+            "instance_id": 990, "name": "Fireball", "owner_seat_id": 1, "controller_seat_id": 1,
+            "type_line": "Sorcery", "mana_cost": "{X}{R}",
+            "oracle_text": "Fireball deals X damage divided evenly, rounded down, among any number of targets.",
             "card_types": ["CardType_Sorcery"],
         }
     )  # fmt: skip
     result = _search(source)
     for line in _all_lines(result):
         for step in line.steps:
-            assert "Countersculpt" not in step.casts and "Blaze" not in step.casts
+            assert "Countersculpt" not in step.casts and "Fireball" not in step.casts
     assert ("cast", 990, None) not in result.first_action and ("cast", 120, None) not in result.first_action
 
 

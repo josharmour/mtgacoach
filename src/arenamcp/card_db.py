@@ -135,6 +135,8 @@ class ScryfallAdapter:
             rarity=getattr(card, "rarity", ""),
             power=getattr(card, "power", ""),
             toughness=getattr(card, "toughness", ""),
+            color_identity=list(getattr(card, "color_identity", None) or []),
+            legalities=dict(getattr(card, "legalities", None) or {}),
         )
 
     def get_card_by_name(self, name: str) -> CardInfo | None:
@@ -157,6 +159,8 @@ class ScryfallAdapter:
             rarity=getattr(card, "rarity", ""),
             power=getattr(card, "power", ""),
             toughness=getattr(card, "toughness", ""),
+            color_identity=list(getattr(card, "color_identity", None) or []),
+            legalities=dict(getattr(card, "legalities", None) or {}),
         )
 
 

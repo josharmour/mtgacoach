@@ -857,6 +857,12 @@ class PipeAdapter:
                     args=("import_synced_deck_async", cmd.get("deck") or {}),
                     daemon=True,
                 ).start()
+            elif action == "tune_deck":
+                threading.Thread(
+                    target=self._handle_tune_deck,
+                    args=(cmd,),
+                    daemon=True,
+                ).start()
             elif action == "deck_card_study":
                 self._start_deck_card_study(cmd)
             elif action == "analyze_deck":
@@ -1344,6 +1350,32 @@ class PipeAdapter:
 
     def emit_deck_op(self, payload: dict[str, Any]) -> None:
         self._emit({"type": "deck_op", **payload})
+
+    def emit_deck_intervention(self, payload: dict[str, Any]) -> None:
+        self._emit({"type": "deck_intervention", **payload})
+
+    def emit_deck_tune(self, payload: dict[str, Any]) -> None:
+        self._emit({"type": "deck_tune", **payload})
+
+    def _handle_tune_deck(self, cmd: dict[str, Any]) -> None:
+        coach = self._coach
+        runner = getattr(coach, "tune_deck_async", None)
+        if not callable(runner):
+            self.emit_deck_tune({"ok": False, "error": "Deck tuning unavailable in this engine."})
+            return
+        try:
+            runner(
+                str(cmd.get("deck_id") or ""),
+                deck=cmd.get("deck") if isinstance(cmd.get("deck"), dict) else None,
+                format_name=str(cmd.get("format_name") or ""),
+                goal=str(cmd.get("goal") or ""),
+                owned_only=bool(cmd.get("owned_only", True)),
+                collection=cmd.get("collection") if isinstance(cmd.get("collection"), dict) else None,
+                wildcards=cmd.get("wildcards") if isinstance(cmd.get("wildcards"), dict) else None,
+            )
+        except Exception as error:
+            logger.warning("Deck tune command failed: %s", error)
+            self.emit_deck_tune({"ok": False, "error": str(error)})
 
     def emit_available_events(self, payload: dict[str, Any]) -> None:
         self._emit({"type": "available_events", **payload})

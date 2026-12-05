@@ -81,6 +81,8 @@ class BetweenMatchBrief:
     session_losses: int
     consecutive_losses: int
     best_alternative: DeckStats | None = None
+    format_name: str = ""
+    format_bucket: str = ""
 
     @property
     def message(self) -> str:
@@ -90,6 +92,160 @@ class BetweenMatchBrief:
     def suggest_deck_building(self) -> bool:
         """True only when the deck is struggling and no stronger existing deck is available."""
         return self.action == "review_or_tune"
+
+
+def format_bucket_for_event(event_name: str) -> str:
+    """Map an Arena event/queue name to a deck-builder format bucket."""
+    raw = str(event_name or "").strip().lower().replace("_", " ").replace("-", " ")
+    compact = " ".join(raw.split())
+    if not compact:
+        return ""
+    if "brawl" in compact:
+        return "brawl"
+    if "timeless" in compact:
+        return "timeless"
+    if "historic" in compact:
+        return "historic"
+    if "alchemy" in compact:
+        return "alchemy"
+    if "explorer" in compact or "pioneer" in compact:
+        return "explorer"
+    if "standard" in compact or compact in {
+        "ladder",
+        "play",
+        "traditional ladder",
+        "constructed",
+        "constructedbestof3",
+    }:
+        return "standard"
+    return ""
+
+
+def trailing_session_losses(
+    records: Iterable[MatchRecord],
+    latest: MatchRecord | None = None,
+    *,
+    now: datetime | None = None,
+    session_hours: int = 12,
+) -> int:
+    """Count trailing consecutive losses for the active account within the current session."""
+    all_recs = [r for r in records if isinstance(r, MatchRecord) and r.result in ("win", "loss", "draw")]
+    if latest is not None and isinstance(latest, MatchRecord) and latest.result in ("win", "loss", "draw"):
+        if latest.match_id:
+            if not any(r.match_id == latest.match_id for r in all_recs):
+                all_recs.append(latest)
+        elif not any(r is latest or r == latest for r in all_recs):
+            all_recs.append(latest)
+    if not all_recs:
+        return 0
+
+    deduped: list[MatchRecord] = []
+    seen_ids: set[str] = set()
+    for rec in reversed(all_recs):
+        if rec.match_id:
+            if rec.match_id in seen_ids:
+                continue
+            seen_ids.add(rec.match_id)
+        deduped.append(rec)
+    deduped.reverse()
+
+    target = latest if (latest is not None and latest.result in ("win", "loss", "draw")) else deduped[-1]
+    if target.result != "loss":
+        return 0
+
+    ref_now = now or _parse_ts(target.timestamp) or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    cutoff = ref_now - timedelta(hours=max(1, session_hours))
+    account_id = (getattr(target, "local_account_id", "") or "").strip()
+
+    streak = 0
+    for rec in reversed(deduped):
+        if account_id:
+            rec_acct = (getattr(rec, "local_account_id", "") or "").strip()
+            if rec_acct and rec_acct != account_id:
+                continue
+        ts = _parse_ts(rec.timestamp)
+        if ts is not None and ts < cutoff:
+            break
+        if rec.result == "loss":
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def build_deck_intervention_payload(
+    *,
+    mode: str,
+    consecutive_losses: int,
+    brief: BetweenMatchBrief | None = None,
+    deck_id: str = "",
+    deck_name: str = "",
+    deck_identity: str = "",
+    format_name: str = "",
+    legality_issues: list[str] | None = None,
+    match_id: str = "",
+) -> dict[str, object]:
+    """Structured payload sent to the desktop UI when Coach pauses to offer deck help."""
+    resolved_deck = str(deck_name or "").strip() or (
+        brief.current_deck.label if brief is not None and brief.current_deck.deck_name else ""
+    )
+    resolved_format = str(format_name or "").strip() or (brief.format_name if brief is not None else "")
+    resolved_bucket = format_bucket_for_event(resolved_format) or (
+        brief.format_bucket if brief is not None else ""
+    )
+    n = max(1, int(consecutive_losses or 0))
+    if mode == "auto_queue_paused":
+        headline = f"Auto-queue paused after {n} consecutive losses"
+    elif (
+        resolved_deck
+        and brief is not None
+        and brief.current_deck.total >= n
+        and brief.consecutive_losses >= n
+    ):
+        headline = f"{n} consecutive losses with {resolved_deck}"
+    else:
+        headline = f"{n} consecutive losses in this session"
+
+    parts: list[str] = []
+    if brief is not None and brief.message:
+        parts.append(brief.message)
+    else:
+        parts.append(
+            f"You've dropped {n} straight games"
+            + (f" in {resolved_format}" if resolved_format else "")
+            + ". Want Coach to help you modify this deck or pick a stronger one?"
+        )
+    issues = [str(x).strip() for x in (legality_issues or []) if str(x).strip()]
+    if issues:
+        parts.append("Deck legality note: " + "; ".join(issues[:3]))
+
+    best_alt = None
+    if brief is not None and brief.best_alternative is not None:
+        alt = brief.best_alternative
+        best_alt = {
+            "deck_name": alt.label,
+            "wins": alt.wins,
+            "losses": alt.losses,
+            "rate": alt.rate,
+        }
+
+    return {
+        "mode": mode,
+        "consecutive_losses": n,
+        "match_id": str(match_id or ""),
+        "deck_id": str(deck_id or ""),
+        "deck_name": resolved_deck,
+        "deck_identity": str(deck_identity or ""),
+        "format_name": resolved_format,
+        "format_bucket": resolved_bucket,
+        "headline": headline,
+        "summary": "\n\n".join(parts),
+        "action": brief.action if brief is not None else "review_or_tune",
+        "best_alternative": best_alt,
+        "legality_issues": issues,
+    }
 
 
 def _parse_ts(raw: str) -> datetime | None:
@@ -220,16 +376,30 @@ def summarize_between_matches(
             break
     eff_losses = max(int(consecutive_losses or 0), trailing_losses)
 
-    # Find best alternative deck the player ALREADY plays
+    target_format = str(getattr(target, "format_name", "") or "").strip()
+    target_bucket = format_bucket_for_event(target_format)
+
+    # Find best alternative deck the player ALREADY plays in the same format
     best_alt: DeckStats | None = None
     if cur_key:
         candidates: list[DeckStats] = []
         for key, recs in by_deck.items():
-            if key == cur_key or len(recs) < _MIN_ALT_GAMES:
+            if key == cur_key:
                 continue
-            w = sum(1 for r in recs if r.result == "win")
-            l = len(recs) - w
-            name = next((r.deck_name for r in reversed(recs) if r.deck_name), "")
+            scoped_recs = (
+                [
+                    r
+                    for r in recs
+                    if not r.format_name or format_bucket_for_event(r.format_name) == target_bucket
+                ]
+                if target_bucket
+                else recs
+            )
+            if len(scoped_recs) < _MIN_ALT_GAMES:
+                continue
+            w = sum(1 for r in scoped_recs if r.result == "win")
+            l = len(scoped_recs) - w
+            name = next((r.deck_name for r in reversed(scoped_recs) if r.deck_name), "")
             if not name:
                 continue
             stats = DeckStats(key, name, w, l)
@@ -255,6 +425,8 @@ def summarize_between_matches(
             session_losses=sl,
             consecutive_losses=eff_losses,
             best_alternative=None,
+            format_name=target_format,
+            format_bucket=target_bucket,
         )
 
     # 1. Clear underperformance on current deck while a proven existing deck is available -> switch back
@@ -280,6 +452,8 @@ def summarize_between_matches(
             session_losses=sl,
             consecutive_losses=eff_losses,
             best_alternative=best_alt,
+            format_name=target_format,
+            format_bucket=target_bucket,
         )
 
     # 2. Winning deck (>= 50% over >= 8 games) -> stay the course, even through a 3-loss variance skid
@@ -299,6 +473,8 @@ def summarize_between_matches(
                 session_losses=sl,
                 consecutive_losses=eff_losses,
                 best_alternative=best_alt,
+                format_name=target_format,
+                format_bucket=target_bucket,
             )
         detail = (
             f"Two losses in a row, but {current.label} is net positive over {current.total} games — "
@@ -318,6 +494,8 @@ def summarize_between_matches(
             session_losses=sl,
             consecutive_losses=eff_losses,
             best_alternative=best_alt,
+            format_name=target_format,
+            format_bucket=target_bucket,
         )
 
     # 3. Current deck is struggling and no stronger existing deck is available -> review/tune
@@ -338,6 +516,8 @@ def summarize_between_matches(
             session_losses=sl,
             consecutive_losses=eff_losses,
             best_alternative=best_alt,
+            format_name=target_format,
+            format_bucket=target_bucket,
         )
 
     # 4. Small sample (< 6 games, or 6-7 games near 50%)
@@ -358,6 +538,8 @@ def summarize_between_matches(
             session_losses=sl,
             consecutive_losses=eff_losses,
             best_alternative=best_alt,
+            format_name=target_format,
+            format_bucket=target_bucket,
         )
 
     return BetweenMatchBrief(
@@ -372,6 +554,8 @@ def summarize_between_matches(
         session_losses=sl,
         consecutive_losses=eff_losses,
         best_alternative=best_alt,
+        format_name=target_format,
+        format_bucket=target_bucket,
     )
 
 

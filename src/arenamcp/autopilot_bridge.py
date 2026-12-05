@@ -788,6 +788,7 @@ class _BridgeSubmitMixin:
                 attacker_names=list(targets),
                 attacker_targets=targets,
                 reasoning=choice.explanation,
+                line_push=bool(getattr(choice, "line_push", False)),
             )
         names = self._solver_attack_names(game_state)
         return (
@@ -3034,7 +3035,7 @@ class _BridgeSubmitMixin:
                 return _ok(f"numeric={value}")
 
         if dec_type == "target_selection" or "SelectTargets" in btype or "SelectTargets" in bclass:
-            from arenamcp.action_planner import DECLINE_DECISION, ActionPlanner
+            from arenamcp.action_planner import DECLINE_DECISION, NO_TARGETS_DECISION, ActionPlanner
             from arenamcp.decisions import build_pending_decision, submit_option
 
             decision = build_pending_decision(pending)
@@ -3057,6 +3058,9 @@ class _BridgeSubmitMixin:
                     return _ok("cancelled unsafe targeting")
                 if trigger != "watchdog":
                     return False
+            elif selected == [NO_TARGETS_DECISION]:
+                if decision.selection_is_valid([]) and submit_option(bridge, decision, []):
+                    return _ok("up to N targets: none chosen")
             elif selected and submit_option(bridge, decision, selected):
                 return _ok("controller-aware target selection")
             elif not selected and decision.selection_is_valid([]) and submit_option(bridge, decision, []):

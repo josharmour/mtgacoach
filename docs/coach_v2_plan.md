@@ -1,4 +1,8 @@
-# `coach-v2` Training & Promotion Plan
+# `coach-v2` / `coach-v2.1` Training & Promotion Plan
+
+> **Status update (2026-12-03 22:40 PST):** `coach-v2` (`r=32` full-sequence SFT + thinking-OFF DPO) was held back by the eval gate (`71.9%` vs `78.1%` base; MTP accept `2.33`). **`coach-v2.1-sft`** (`completion_only_loss=True`, attention-only `r=16`, `lr=1.5e-5`, 1 epoch, SFT-only over `850` dual-mode rows from `826` Gemini Neon X-High labels) passed its 64-spot holdout (`84.4%` fast / `79.7%` think=128t vs base `73.4%` / `68.8%`; live MTP `3.69` tok/step) and was **promoted live on `current-tactical` at `2026-12-03 08:51 AM PST`**.
+>
+> **Independent frozen baseline (`baseline_coach_v2_1_20261203`, `origin/master@f7227836`, verified via `qualify_lora.py`):** `coach-v2.1-sft` vs base `gemma-4-31b-it` scored **`85.71%` vs `84.77%`** (`+1.02 pp` paired) on `B3-v3 fast`, `85.05%` vs `86.77%` (`-1.08 pp` paired, faster `p50 4.95s` vs `5.72s`) on `B3-v3 bounded128`, `90.50%` vs `92.00%` on `B3-v2`, `93.85%` vs `95.88%` on `B3`, `29/30` vs **`30/30` (`100%`)** on `S1`, and `14/16` vs **`16/16` (`100%`)** on `A1` — validating base `31B` on `current-strategic`/Hermes and setting the exact targets for **`coach-v2.2`** (`18%` winning anchors + synced prompts + better `128–256t` thinking traces). Automated code sync (`sync_code.sh`), daily watchdog (`mtgacoach-flywheel-readiness.timer`), staging guardrails (`prepare_next_lora_round.sh`), and CardFacts `--limit 5000` drain are live on `blackwell`; see [serving_and_flywheel.md](serving_and_flywheel.md) for the complete reference and playbook.
 
 This runbook records the post-December-2026 flywheel plan for training and qualifying **`coach-v2`** (custom LoRA over `Gemma-4-31B-IT`) without repeating the two failure modes observed earlier: (1) noisy pre-cutover training data from the strategic-thinking blackout, and (2) distilling from a weak teacher.
 

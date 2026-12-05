@@ -5897,6 +5897,8 @@ class ActionPlanner(_ActionLegalityMixin):
             "line_gap",
             "main2_pass",
             "face_burn",
+            "team_counter_activation",
+            "missed_lethal_cast",
         }
     )
 
@@ -6072,7 +6074,14 @@ class ActionPlanner(_ActionLegalityMixin):
             premise = [
                 text
                 for kind, text in concerns
-                if kind in ("false_cast_premise", "unevaluated_outcome", "unpayable_x_cast")
+                if kind
+                in (
+                    "false_cast_premise",
+                    "unevaluated_outcome",
+                    "unpayable_x_cast",
+                    "missed_lethal_cast",
+                    "team_counter_activation",
+                )
             ]
             if not hard and not premise:
                 logger.info(
@@ -7894,6 +7903,8 @@ class ActionPlanner(_ActionLegalityMixin):
             ("wasted_flashback", self._wasted_flashback_concern),
             ("line_gap", self._line_gap_concern),
             ("main2_pass", self._main2_pass_concern),
+            ("team_counter_activation", self._team_counter_activation_pass_concern),
+            ("missed_lethal_cast", self._missed_lethal_cast_concern),
             ("sneak_gap", self._sneak_gap_concern),
         ):
             if kind == "line_gap" and any(seen == "face_burn" for seen, _text in found):
@@ -8387,6 +8398,97 @@ class ActionPlanner(_ActionLegalityMixin):
             f"passing is {gap_note} the best line ({summary}), which casts {best_name} now. "
             f"Deploying an additional threat does not lose to a single-target removal spell — "
             f"cast {best_name} unless you have a concrete reason (such as a live board wipe) to hold it."
+        )
+
+    def _team_counter_activation_pass_concern(
+        self,
+        decision: Any,
+        game_state: dict[str, Any],
+        option_id: str,
+        _reasoning: str,
+        _source: Any,
+        _tags: dict,
+    ) -> str:
+        """Passing on our turn with open mana, no instant-speed play, and a pure team +1/+1 counter activation.
+
+        BUG-114FA0AF (2026-12-03, T24): with 0 cards in hand, 7 open mana, a chump-blocked 19/17
+        Optimistic Scavenger, and an unmodified 2/2 Skyward Spider, passing left Abandoned Air Temple
+        unactivated instead of putting +1/+1 counters on the team (and modifying Skyward Spider for flying).
+        """
+        if option_id != "pass":
+            return ""
+        from arenamcp.board_math_picks import pure_team_counter_activation
+
+        found = pure_team_counter_activation(decision, game_state)
+        if found is None:
+            return ""
+        opt, why = found
+        label = _option_text(decision, opt.option_id)
+        return (
+            f"You have mana open and no instant-speed play to hold up, and {label} ({opt.option_id}) "
+            f"is available ({why}). Activate it instead of passing unless there is a concrete reason "
+            "not to buff your creatures now."
+        )
+
+    def _missed_lethal_cast_concern(
+        self,
+        decision: Any,
+        game_state: dict[str, Any],
+        option_id: str,
+        _reasoning: str,
+        source: Any,
+        _tags: dict,
+    ) -> str:
+        """Passing on our turn when board math finds immediate non-combat lethal via an offered cast.
+
+        BUG-0BB15DA6 (2026-12-03, T16 end step): with Volcanic Geyser ({X}{R}{R}) in hand and 80+
+        mana open against an opponent at 20 life, Autopilot passed instead of casting Volcanic Geyser
+        for lethal.
+        """
+        from arenamcp.play_safety import unsafe_play_reason
+
+        if (
+            option_id != "pass"
+            or game_state.get("stack")
+            or source is None
+            or not _local_turn(game_state)
+            or not getattr(getattr(source, "model", None), "our_turn", False)
+        ):
+            return ""
+        best = getattr(source, "best", None)
+        if best is None or getattr(best, "win_at", None) != 1 or getattr(source, "posture", "") != "lethal":
+            return ""
+        steps = getattr(best, "steps", None) or ()
+        if not steps:
+            return ""
+        step = steps[0]
+        if not getattr(step, "casts", None) or getattr(step, "attack", None):
+            return ""
+        options = list(getattr(decision, "options", ()) or ())
+        if getattr(step, "land", "") and any(
+            (o.meta or {}).get("actionType") == "ActionType_Play" and o.payable is not False for o in options
+        ):
+            return ""
+        matching: list[tuple[Any, str]] = []
+        for opt in options:
+            meta = opt.meta or {}
+            if meta.get("actionType") != "ActionType_Cast" or opt.payable is not True:
+                continue
+            card = find_source(game_state, meta)
+            name = str(card.get("name") or "")
+            if (
+                name
+                and name in step.casts
+                and not unsafe_play_reason(game_state, card, "ActionType_Cast", meta)
+            ):
+                matching.append((opt, name))
+        if not matching:
+            return ""
+        opt, name = matching[0]
+        summary = best.summary(90)
+        return (
+            f"The board math finds immediate lethal this turn by casting {name} ({opt.option_id}) "
+            f"({summary}). Cast {name} to win now instead of passing."
         )
 
     def _sneak_gap_concern(
@@ -11414,7 +11516,7 @@ class ActionPlanner(_ActionLegalityMixin):
                 return []
             picked.extend(f"tgt:{iid}" for iid in pool)
         if not picked:
-            return []
+            return self._no_targets_or_decline(decision) if decision.selection_is_valid([]) else []
         logger.info("Targeting fallback: unclassified effect, one-sided candidates — picking %s", picked)
         return picked if expand_target_selection(decision, picked) else []
 

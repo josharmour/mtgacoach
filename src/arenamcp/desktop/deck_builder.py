@@ -121,8 +121,9 @@ class DeckBuilderDialog(QDialog):
             "Find a deck you can build with your cards or wildcards, then import it into Arena. "
             "Find this again in Decks → Build a stronger deck.\n"
             "Auto-queue is turned off when you enter this workspace; turn it back on when ready to play.\n"
-            "Suggestions aggregate Standard, Brawl, and Historic decks from AetherHub (Arena Bo1 & Brawl "
-            "tracker), MTGGoldfish (metagame + budget), MTGTop8 (tournament), and Moxfield (community). "
+            "Suggestions combine EDHREC synergy Brawl decks built directly from the cards you own "
+            "(and your wildcard budget) with Standard, Brawl, and Historic lists from AetherHub, "
+            "MTGGoldfish, MTGTop8, Moxfield, Archidekt, and MTG Arena Zone. "
             "Where the coach's own autopilot has at least 20 recorded games with a matching deck, its "
             "measured Arena win rate is shown; decks without data are never given one. "
             "Any other Arena deck export can be checked by pasting it below."
@@ -160,6 +161,7 @@ class DeckBuilderDialog(QDialog):
         self.source_filter = QComboBox()
         self.source_filter.setAccessibleName("Source filter")
         self.source_filter.addItem("All sources", "all")
+        self.source_filter.addItem("EDHREC (built from your collection)", "edhrec")
         self.source_filter.addItem("AetherHub (Arena tracker)", "aetherhub")
         self.source_filter.addItem("MTGGoldfish", "mtggoldfish")
         self.source_filter.addItem("MTGTop8 (tournament)", "mtgtop8")
@@ -242,9 +244,71 @@ class DeckBuilderDialog(QDialog):
         for widget in (self.source_button, self.create_arena_button, self.copy_button, close):
             footer.addWidget(widget)
         layout.addLayout(footer)
+        self._deck_op_connected = False
         if session is not None:
             session.collectionChanged.connect(self._on_collection)
+            deck_op_sig = getattr(session, "deckOpResult", None)
+            if deck_op_sig is not None and hasattr(deck_op_sig, "connect"):
+                deck_op_sig.connect(self._on_deck_op)
+                self._deck_op_connected = True
         self._select()
+
+    def _disconnect_signals(self):
+        if self._session is not None and getattr(self, "_deck_op_connected", False):
+            deck_op_sig = getattr(self._session, "deckOpResult", None)
+            if deck_op_sig is not None and hasattr(deck_op_sig, "disconnect"):
+                try:
+                    deck_op_sig.disconnect(self._on_deck_op)
+                except (RuntimeError, TypeError):
+                    pass
+            self._deck_op_connected = False
+
+    def closeEvent(self, event):
+        self._disconnect_signals()
+        super().closeEvent(event)
+
+    def done(self, result):
+        self._disconnect_signals()
+        super().done(result)
+
+    def _on_deck_op(self, payload: dict):
+        if payload.get("submitted_type") != "SyncedDeckImport":
+            return
+        name = str(payload.get("name") or "Deck")
+        if payload.get("ok") is not True:
+            self.status.setText(
+                f"Could not create '{name}' in Arena: {payload.get('error') or 'unknown error'}"
+            )
+            return
+        if payload.get("mode") == "bridge":
+            missing = int(payload.get("missing_count") or 0)
+            msg = f"Created '{name}' in Arena!"
+            if missing > 0:
+                msg += f" ({missing} missing copies — review or craft in Arena. No wildcards spent automatically.)"
+            self.status.setText(msg)
+        else:
+            export_text = str(payload.get("export_text") or "")
+            if export_text:
+                QApplication.clipboard().setText(export_text)
+            reason = str(payload.get("reason") or "").strip()
+            suffix = f" ({reason})" if reason else ""
+            self.status.setText(f"Copied '{name}' to clipboard{suffix} — in Arena, open Decks → Import.")
+
+    def set_target_format(self, target_format: str) -> None:
+        """Pre-select the format filter (e.g. 'brawl', 'Historic_Ladder', 'standard')."""
+        from arenamcp.between_match_coach import format_bucket_for_event
+
+        raw = str(target_format or "").strip()
+        if not raw:
+            return
+        key = format_bucket_for_event(raw) or raw.lower()
+        if "brawl" in key:
+            key = "brawl"
+        elif "pioneer" in key or "explorer" in key:
+            key = "explorer"
+        idx = self.format_filter.findData(key)
+        if idx >= 0:
+            self.format_filter.setCurrentIndex(idx)
 
     def refresh(self):
         if self._session is None or self._worker is not None:
@@ -323,7 +387,11 @@ class DeckBuilderDialog(QDialog):
         return deck["bo1_cost"] if self._use_bo1(deck) else deck["cost"]
 
     def _active_export(self, deck: dict) -> str:
-        return deck["bo1_export"] if self._use_bo1(deck) else deck["export"]
+        raw = str(deck["bo1_export"] if self._use_bo1(deck) else deck["export"]).strip()
+        name = " ".join(str(deck.get("name") or "").split())[:80]
+        if name and raw and not raw.casefold().startswith("about\n"):
+            return f"About\nName {name}\n\n{raw}"
+        return raw
 
     def _shortfall_for(self, cost: dict) -> dict[str, int]:
         explicit = cost.get("shortfall_wildcards")
@@ -511,7 +579,8 @@ class DeckBuilderDialog(QDialog):
         except ValueError as error:
             self.status.setText(str(error))
             return
-        deck.update(name="Pasted deck", source="User-provided export; performance statistics not supplied")
+        deck.setdefault("name", "Pasted deck")
+        deck["source"] = "User-provided export; performance statistics not supplied"
         self._checking_paste = True
         self.refresh_button.setEnabled(False)
         self.check_button.setEnabled(False)

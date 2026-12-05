@@ -94,6 +94,7 @@ class CombatChoice:
     cards_milled: int = 0
     attack_life_gain: int = 0
     block_life_gain: int = 0
+    line_push: bool = False
 
 
 def loyalty(card: dict) -> int | None:
@@ -214,6 +215,7 @@ def _line_search_hold_attack(state: dict, raw: list[dict], best: CombatChoice) -
             f"line search over the hold-all (#212): attack with {names} — {best_line.outcome_text()}; "
             f"the visible-board search held all ({best.explanation})"
         ),
+        line_push=True,
     )
 
 
