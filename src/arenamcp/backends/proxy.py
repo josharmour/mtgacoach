@@ -1696,6 +1696,7 @@ class ProxyBackend:
         pivotal: bool = False,
         combat_active: bool = False,
         remaining_clock_s: float | None = None,
+        interactive: bool = False,
     ) -> str:
         """Get completion from the API endpoint.
 
@@ -1769,7 +1770,7 @@ class ProxyBackend:
         active_trace = get_trace_context()
         resolved_class = _resolve_call_class(call_class or active_trace.get("call_class"))
         resolved_correlation_id = _valid_correlation_id(correlation_id) or active_trace.get("correlation_id")
-        budget = 120.0 if background else self._CLIENT_HARD_TIMEOUT_S
+        budget = 120.0 if (background or interactive) else self._CLIENT_HARD_TIMEOUT_S
         if idle_playbook and resolved_class == "background.deck_playbook":
             # Q3 (owner-approved scope, 2026-11-11): an idle playbook build
             # thinks for minutes, so its caller timeout may raise the 120 s
@@ -1780,7 +1781,9 @@ class ProxyBackend:
         elif request_timeout_s is not None:
             budget = min(budget, max(0.0, request_timeout_s))
         deadline = request_started + budget
-        is_background = bool(background) or resolved_class.startswith(BACKGROUND_CLASS_PREFIX)
+        is_background = (
+            bool(background) or resolved_class.startswith(BACKGROUND_CLASS_PREFIX)
+        ) and not interactive
         call = _CallContext(
             call_class=resolved_class,
             max_tokens=max_tokens,

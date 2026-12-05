@@ -342,19 +342,27 @@ class _DeckLibraryMixin:
                 from arenamcp.deck_tuner import tune_deck
                 from arenamcp.match_history import MatchHistory
 
+                record = (getattr(self, "_deck_library", None) or {}).get(deck_id) if deck_id else None
                 target_deck = dict(deck) if isinstance(deck, dict) and deck.get("main") else None
-                if target_deck is None and deck_id:
-                    record = (getattr(self, "_deck_library", None) or {}).get(deck_id)
-                    if record is not None and getattr(record, "complete", False):
-                        target_deck = {
-                            "deck_id": record.deck_id,
-                            "name": record.name,
-                            "format": record.format,
-                            "main": [{"grp_id": g, "count": c} for g, c in (record.main or [])],
-                            "sideboard": [{"grp_id": g, "count": c} for g, c in (record.sideboard or [])],
-                            "command_zone": [{"grp_id": g, "count": 1} for g in (record.command_zone or [])],
-                            "companions": [{"grp_id": g, "count": 1} for g in (record.companions or [])],
-                        }
+                if target_deck is None and record is not None and getattr(record, "complete", False):
+                    target_deck = {
+                        "deck_id": record.deck_id,
+                        "name": record.name,
+                        "format": record.format,
+                        "main": [{"grp_id": g, "count": c} for g, c in (record.main or [])],
+                        "sideboard": [{"grp_id": g, "count": c} for g, c in (record.sideboard or [])],
+                        "command_zone": [{"grp_id": g, "count": 1} for g in (record.command_zone or [])],
+                        "companions": [{"grp_id": g, "count": 1} for g in (record.companions or [])],
+                    }
+                if target_deck is not None and record is not None and not target_deck.get("strategy"):
+                    status_fn = getattr(self, "deck_strategy_status", None)
+                    if callable(status_fn):
+                        try:
+                            strat = status_fn(record)
+                            if isinstance(strat, dict):
+                                target_deck["strategy"] = strat
+                        except Exception:
+                            pass
                 if target_deck is None:
                     self._deck_library_emit(
                         "emit_deck_tune",

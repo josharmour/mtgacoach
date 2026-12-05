@@ -788,6 +788,8 @@ def _call_strategic_llm(llm_backend: Any, system_prompt: str, user_prompt: str) 
     """Invoke the strategic thinking backend with AGENTS.md-mandated parameters."""
     options: dict[str, Any] = {
         "call_class": "background.deck_study",
+        "background": False,
+        "interactive": True,
         "enable_thinking": True,
         "thinking_token_budget": 1536,
         "max_tokens": 3500,

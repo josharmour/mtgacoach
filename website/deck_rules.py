@@ -1309,20 +1309,67 @@ def tune_deck_web(
 
     warning = ""
     if llm_complete_fn is not None:
+        order = {"W": 0, "U": 1, "B": 2, "R": 3, "G": 4}
+        ci_label = (
+            ", ".join(sorted(cmd_colors, key=lambda c: order.get(c, 9)))
+            if piles["commander"] and cmd_has_ci and cmd_colors
+            else ("Colorless (C)" if piles["commander"] and cmd_has_ci else "")
+        )
+
+        def _fmt_web_line(qty: int, card_name: str, *, with_type: bool = True) -> str:
+            meta = catalog_idx.get(normalize_card_name(card_name))
+            if not isinstance(meta, dict):
+                return f"{qty} {card_name}"
+            tline = " ".join(str(meta.get("type_line") or "").split())
+            if "basic" in tline.lower() and "land" in tline.lower():
+                return f"{qty} {card_name}"
+            parts: list[str] = []
+            mcost = " ".join(str(meta.get("mana_cost") or "").split())
+            if mcost:
+                parts.append(mcost)
+            ci = _entry_color_identity(meta)
+            if ci is not None:
+                parts.append(
+                    f"CI: {','.join(sorted(ci, key=lambda c: order.get(c, 9))) if ci else 'C'}"
+                )
+            if with_type and tline:
+                parts.append(tline)
+            return f"{qty} {card_name}" + (f" ({'; '.join(parts)})" if parts else "")
+
         system_prompt = (
-            "You are an expert MTG Arena deck tuner. Propose 3 to 8 concrete, format-legal changes "
+            "You are an expert MTG Arena deck tuner. Trust Verified Legality Status and Commander Color Identity "
+            "as ground truth — if Verified Legality Status is LEGAL, do NOT invent legality or color-identity errors. "
+            "Respect intentional combo, seek, cascade, or companion deck-building constraints (such as high-land seek combos); "
+            "never label a combo deck unplayable for its core gimmick. Propose 0 to 8 concrete, strategy-compatible changes "
             'as JSON: {"diagnosis": "...", "changes": [{"kind": "swap|cut|add|swap_commander", '
             '"pile": "main|sideboard|commander", "cut_card": "...", "add_card": "...", "count": 1, "reason": "..."}]}.'
+        )
+        legality_line = (
+            f"Verified Legality Status: LEGAL in {fmt_label} (0 violations — treat as ground truth)."
+            if legality["legal"]
+            else "Verified Legality Status: ILLEGAL. Fix ONLY: " + "; ".join(i["message"] for i in legality["issues"])
+        )
+        strat_ctx = " | ".join(
+            str(x).strip()
+            for x in (deck.get("archetype") or "", deck.get("description") or "")
+            if str(x).strip()
         )
         user_lines = [
             f"Deck: {deck.get('name') or 'Deck'}",
             f"Format: {fmt_label}",
             f"Owned only: {owned_only}",
+            legality_line,
+            f"Commander Color Identity: {ci_label}" if ci_label else "",
+            f"Deck Strategy Context: {strat_ctx[:400]}" if strat_ctx else "",
             f"Goal: {goal}" if goal else "",
             f"Wildcards: {_normalize_wildcards_web(wildcards)}" if wildcards else "",
             f"Recent losses: {recent_losses[:5]}" if recent_losses else "",
-            f"Commander: {[r['name'] for r in piles['commander']]}" if piles["commander"] else "",
-            "Main:\n" + "\n".join(f"{r['count']} {r['name']}" for r in piles["main"]),
+            (
+                "Commander:\n" + "\n".join(_fmt_web_line(r["count"], r["name"]) for r in piles["commander"])
+                if piles["commander"]
+                else ""
+            ),
+            "Main:\n" + "\n".join(_fmt_web_line(r["count"], r["name"]) for r in piles["main"]),
         ]
         user_prompt = "\n".join(line for line in user_lines if line)
         try:

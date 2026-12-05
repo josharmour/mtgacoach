@@ -165,8 +165,9 @@ class MainWindow(QMainWindow):
         open_choose = getattr(self, "_open_choose_better_deck", None)
         if hasattr(self.coach_panel, "choose_deck_requested") and callable(open_choose):
             self.coach_panel.choose_deck_requested.connect(open_choose)
-        if hasattr(self.coach_panel, "limited_builder_requested"):
-            self.coach_panel.limited_builder_requested.connect(self._open_limited_builder)
+        open_limited = getattr(self, "_open_limited_builder", None)
+        if hasattr(self.coach_panel, "limited_builder_requested") and callable(open_limited):
+            self.coach_panel.limited_builder_requested.connect(open_limited)
 
         container = QWidget(self)
         self._central_container = container
@@ -191,7 +192,9 @@ class MainWindow(QMainWindow):
         self.nav_decks_btn = QPushButton("Decks")
         self.nav_decks_btn.setObjectName("navDecksButton")
         self.nav_decks_btn.setToolTip("My Decks, Build a Deck, Limited 40-Card Builder & Strategy")
-        self.nav_decks_btn.clicked.connect(self._show_decks_view)
+        show_decks = getattr(self, "_show_decks_view", None)
+        if callable(show_decks):
+            self.nav_decks_btn.clicked.connect(show_decks)
 
         self.nav_history_btn = QPushButton("History")
         self.nav_history_btn.setObjectName("navHistoryButton")
@@ -218,9 +221,13 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self.coach_panel)  # Index 0
         self._stack.addWidget(_build_page("Setup & Repair", self.repair_tab, self._show_coach_view))  # 1
         self.performance_tab = PerformanceTab()
-        self._history_page_switcher, self._history_page_perf_btn, self._history_page_lb_btn = (
-            self._build_history_switcher(active="history")
-        )
+        build_switcher = getattr(self, "_build_history_switcher", None)
+        if callable(build_switcher):
+            self._history_page_switcher, self._history_page_perf_btn, self._history_page_lb_btn = (
+                build_switcher(active="history")
+            )
+        else:
+            self._history_page_switcher = None
         self._stack.addWidget(
             _build_page(
                 "Match History",
@@ -232,9 +239,12 @@ class MainWindow(QMainWindow):
         self.decks_tab = DecksTab(session=self._session)
         self._stack.addWidget(_build_page("Decks", self.decks_tab, self._show_coach_view))  # 3
         self.leaderboard_tab = LeaderboardTab(session=self._session)
-        self._lb_page_switcher, self._lb_page_perf_btn, self._lb_page_lb_btn = self._build_history_switcher(
-            active="leaderboard"
-        )
+        if callable(build_switcher):
+            self._lb_page_switcher, self._lb_page_perf_btn, self._lb_page_lb_btn = build_switcher(
+                active="leaderboard"
+            )
+        else:
+            self._lb_page_switcher = None
         self._stack.addWidget(
             _build_page(
                 "Leaderboard & Community",
@@ -243,8 +253,10 @@ class MainWindow(QMainWindow):
                 extra_header=self._lb_page_switcher,
             )
         )  # 4
-        self._stack.currentChanged.connect(self._sync_nav_bar)
-        self._sync_nav_bar(0)
+        sync_nav = getattr(self, "_sync_nav_bar", None)
+        if callable(sync_nav):
+            self._stack.currentChanged.connect(sync_nav)
+            sync_nav(0)
 
         container_layout.addWidget(self._nav_bar)
         container_layout.addWidget(self._stack, 1)

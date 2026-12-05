@@ -321,3 +321,32 @@ def test_cancel_event_set_before_the_call_sends_nothing():
     with pytest.raises(BackendCallCancelled):
         be.complete("s", "u", cancel_event=cancel, raise_on_error=True)
     assert be._client.calls == []
+
+
+def test_interactive_strategic_call_bypasses_degraded_background_skip(monkeypatch):
+    from arenamcp.backends.health import reset_circuit_breakers
+
+    monkeypatch.setenv("ARENAMCP_LLM_CIRCUIT", "1")
+    reset_circuit_breakers()
+    be = make_backend()
+    breaker = be._circuit()
+    try:
+        breaker.record_failure("stream stalled: no data for 4s", saturation=True)
+        assert breaker.background_blocked() is True
+        assert breaker.snapshot()["state"] == "closed"
+
+        skipped = be.complete("s", "u", call_class="background.deck_study")
+        assert skipped == "[BACKEND ERROR] model server unavailable (backend down; background call skipped)"
+
+        out = be.complete(
+            "s",
+            "u",
+            call_class="background.deck_study",
+            background=False,
+            interactive=True,
+        )
+        assert out == "ok"
+        assert be.last_request_metrics["call_class"] == "background.deck_study"
+        assert be.last_request_metrics["budget_s"] == 120.0
+    finally:
+        reset_circuit_breakers()

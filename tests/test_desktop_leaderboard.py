@@ -78,7 +78,9 @@ def test_leaderboard_tab_renders_standings_decks_and_clipboard_import(qapp) -> N
             }
         ]
     )
-    assert not tab.pending_frame.isHidden()
+    assert tab.pending_frame.isHidden()
+    assert not tab.pending_sync_note.isHidden()
+    assert "Decks → My Decks" in tab.pending_sync_note.text()
     tab.pending_build_btn.click()
     assert len(session.imported) == 1
     assert session.imported[0]["name"] == "Web Burn"

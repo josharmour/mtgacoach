@@ -36,13 +36,14 @@ DECK_TUNE_SYSTEM_PROMPT = """You are an expert Magic: The Gathering Arena deck d
 Your job is to diagnose why the player's deck is losing and propose concrete, format-legal card changes.
 
 Rules:
-1. Ground every diagnosis in the supplied decklist, format rules, legality issues, curve/mana data, and recent loss context. Never fabricate match events or card text.
-2. Respect the target format strictly (100-card singleton + commander color identity + Competitive Brawl banned-as-commander list for Competitive Brawl; 60-card 4-of for Standard/Historic/Pioneer/Alchemy/Timeless).
-3. Prioritize impactful changes: fixing legality issues first, then mana base/curve issues, then underperforming/dead cards for stronger upgrades.
-4. When "owned_only" is true, prefer cards from the player's owned pool or widely owned staples/basic lands; never suggest cards banned in the target format.
-5. Return ONLY a single valid JSON object with this exact schema:
+1. Ground every diagnosis in the supplied decklist, format rules, Verified Legality Status, Commander Color Identity, card mana costs/CI/oracle text, Compiled Deck Strategy (when provided), and recent loss context. Never fabricate match events, card colors, or card text.
+2. Trust the deterministic Verified Legality Status and Commander Color Identity lines as ground truth: if Verified Legality Status is LEGAL, do NOT invent legality or color-identity violations.
+3. Read the Compiled Deck Strategy and commander/spell oracle text BEFORE judging land counts or spell counts. Respect intentional combo, seek, cascade, or companion deck-building constraints (such as 95+ land seek/Caldera Breaker combos, Tibalt's Trickery, or Treasure Hunt): never call an intentional combo deck "unplayable" for its core gimmick, and never recommend changes that break the combo constraint.
+4. Respect the target format strictly (100-card singleton + commander color identity + Competitive Brawl banned-as-commander list for Competitive Brawl; 60-card 4-of for Standard/Historic/Pioneer/Alchemy/Timeless).
+5. When "owned_only" is true, prefer cards from the player's owned pool or widely owned staples/basic lands; never suggest cards banned in the target format.
+6. Return ONLY a single valid JSON object with this exact schema:
 {
-  "diagnosis": "2-3 concise sentences explaining the main structural or matchup weaknesses.",
+  "diagnosis": "2-3 concise sentences explaining the deck's actual game plan compatibility, curve/land quality, or matchup weaknesses.",
   "changes": [
     {
       "kind": "swap" | "cut" | "add" | "swap_commander",
@@ -54,7 +55,7 @@ Rules:
     }
   ]
 }
-Keep changes focused (3 to 8 high-impact proposals)."""
+Propose 0 to 8 focused, strategy-compatible changes (utility/fixing lands, interaction, or upgrades that preserve the deck's core plan)."""
 
 
 def _extract_pile(deck: dict[str, Any], key: str) -> list[tuple[int, int]]:
@@ -96,8 +97,43 @@ def _lookup_by_name(card_db: Any, name: str) -> Any:
         return None
 
 
+def _format_card_ci_label(info: Any) -> str:
+    ci = _explicit_color_identity(info)
+    if ci is None:
+        return ""
+    if not ci:
+        return "C"
+    order = {"W": 0, "U": 1, "B": 2, "R": 3, "G": 4}
+    return ",".join(sorted(ci, key=lambda c: order.get(c, 9)))
+
+
+def _format_card_detail_line(qty: int, name: str, info: Any, *, include_oracle: bool) -> str:
+    if info is None:
+        return f"{qty} {name}"
+    type_line = " ".join(str(getattr(info, "type_line", "") or "").split())
+    if "basic" in type_line.lower() and "land" in type_line.lower():
+        return f"{qty} {name}"
+    meta_parts: list[str] = []
+    mana_cost = " ".join(str(getattr(info, "mana_cost", "") or "").split())
+    if mana_cost:
+        meta_parts.append(mana_cost)
+    ci_label = _format_card_ci_label(info)
+    if ci_label:
+        meta_parts.append(f"CI: {ci_label}")
+    if type_line:
+        meta_parts.append(type_line)
+    line = f"{qty} {name}"
+    if meta_parts:
+        line += f" ({'; '.join(meta_parts)})"
+    if include_oracle:
+        oracle = " ".join(str(getattr(info, "oracle_text", "") or "").split())
+        if oracle:
+            line += f" — {oracle[:240]}"
+    return line
+
+
 def summarize_deck_structure(deck: dict[str, Any], card_db: Any = None) -> dict[str, Any]:
-    """Compute land count, spell count, curve, and readable card lines."""
+    """Compute land count, spell count, curve, commander CI, and grounded card lines."""
     main = _extract_pile(deck, "main")
     sideboard = _extract_pile(deck, "sideboard")
     command_zone = _extract_pile(deck, "command_zone")
@@ -109,18 +145,30 @@ def summarize_deck_structure(deck: dict[str, Any], card_db: Any = None) -> dict[
     main_lines: list[str] = []
     cmd_lines: list[str] = []
     sb_lines: list[str] = []
+    cmd_ci: set[str] = set()
+    cmd_has_ci = bool(command_zone)
 
     for gid, qty in command_zone:
         info = _lookup_by_id(card_db, gid)
         name = str(getattr(info, "name", "") or f"#{gid}")
-        cmd_lines.append(f"{qty} {name}")
+        ci = _explicit_color_identity(info)
+        if ci is None:
+            cmd_has_ci = False
+        else:
+            cmd_ci |= ci
+        cmd_lines.append(_format_card_detail_line(qty, name, info, include_oracle=True))
 
+    nonbasic_detailed = 0
     for gid, qty in main:
         info = _lookup_by_id(card_db, gid)
         name = str(getattr(info, "name", "") or f"#{gid}")
         type_line = str(getattr(info, "type_line", "") or "")
         cmc = float(getattr(info, "cmc", 0.0) or 0.0)
-        main_lines.append(f"{qty} {name}")
+        is_basic = "basic" in type_line.lower() and "land" in type_line.lower()
+        include_oracle = not is_basic and nonbasic_detailed < 60
+        if not is_basic:
+            nonbasic_detailed += 1
+        main_lines.append(_format_card_detail_line(qty, name, info, include_oracle=include_oracle))
         if "land" in type_line.lower():
             lands += qty
         else:
@@ -140,8 +188,9 @@ def summarize_deck_structure(deck: dict[str, Any], card_db: Any = None) -> dict[
     for gid, qty in sideboard:
         info = _lookup_by_id(card_db, gid)
         name = str(getattr(info, "name", "") or f"#{gid}")
-        sb_lines.append(f"{qty} {name}")
+        sb_lines.append(_format_card_detail_line(qty, name, info, include_oracle=True))
 
+    order = {"W": 0, "U": 1, "B": 2, "R": 3, "G": 4}
     avg_cmc = round(cmc_sum / nonlands, 2) if nonlands > 0 else 0.0
     return {
         "total_cards": lands + nonlands + sum(q for _, q in command_zone),
@@ -149,6 +198,11 @@ def summarize_deck_structure(deck: dict[str, Any], card_db: Any = None) -> dict[
         "nonlands": nonlands,
         "avg_cmc": avg_cmc,
         "curve": curve,
+        "has_commander": bool(command_zone),
+        "commander_color_identity": (
+            sorted(cmd_ci, key=lambda c: order.get(c, 9)) if (command_zone and cmd_has_ci) else []
+        ),
+        "commander_has_known_ci": bool(command_zone and cmd_has_ci),
         "commander_lines": cmd_lines,
         "main_lines": main_lines,
         "sideboard_lines": sb_lines,
@@ -388,13 +442,56 @@ def build_tune_prompt(
         f"({structure['lands']} lands, {structure['nonlands']} spells, avg MV {structure['avg_cmc']}), "
         f"curve {structure['curve']}"
     )
-    if legality_report.issues:
-        lines.append("Legality Issues Detected:")
+    if structure.get("commander_has_known_ci"):
+        ci_vals = structure.get("commander_color_identity") or []
+        lines.append(f"Commander Color Identity: {', '.join(ci_vals) if ci_vals else 'Colorless (C)'}")
+    if legality_report.legal:
+        lines.append(
+            f"Verified Legality Status: LEGAL in {legality_report.format_label} "
+            "(0 legality or color-identity violations — treat as ground truth; DO NOT invent legality or color-identity errors)."
+        )
+    else:
+        lines.append(
+            f"Verified Legality Status: ILLEGAL in {legality_report.format_label}. Fix ONLY these verified issues:"
+        )
         for issue in legality_report.issues:
             lines.append(f"- {issue.message}")
     if legality_report.suggested_commander_swaps:
         swaps = ", ".join(s["name"] for s in legality_report.suggested_commander_swaps[:5])
         lines.append(f"Legal Commanders already in the 99: {swaps}")
+
+    strategy_raw = deck.get("strategy")
+    report = (strategy_raw.get("report") if isinstance(strategy_raw, dict) else None) or deck.get(
+        "strategy_report"
+    )
+    if isinstance(report, dict) and any(
+        report.get(k) for k in ("archetype", "summary", "primary_plan", "backup_plan", "mechanisms")
+    ):
+        lines.append(
+            "Compiled Deck Strategy / Game Plan (respect this plan and its deck-building constraints):"
+        )
+        if report.get("archetype"):
+            lines.append(f"- Archetype: {' '.join(str(report['archetype']).split())[:160]}")
+        if report.get("summary"):
+            lines.append(f"- Summary: {' '.join(str(report['summary']).split())[:360]}")
+        if report.get("primary_plan"):
+            lines.append(f"- Primary Plan: {' '.join(str(report['primary_plan']).split())[:360]}")
+        if report.get("backup_plan"):
+            lines.append(f"- Backup Plan: {' '.join(str(report['backup_plan']).split())[:260]}")
+        for mech in (report.get("mechanisms") or [])[:4]:
+            if not isinstance(mech, dict):
+                continue
+            cards = ", ".join(str(c) for c in (mech.get("cards") or [])[:5])
+            effect = " ".join(str(mech.get("effect") or "").split())[:220]
+            if effect or cards:
+                desc = f"- Mechanism ({cards}): {effect}" if cards else f"- Mechanism: {effect}"
+                if mech.get("requires"):
+                    reqs = "; ".join(" ".join(str(r).split()) for r in (mech.get("requires") or [])[:3])
+                    desc += f" | Needs: {reqs}"
+                if mech.get("avoid"):
+                    avoids = "; ".join(" ".join(str(a).split()) for a in (mech.get("avoid") or [])[:3])
+                    desc += f" | Avoid: {avoids}"
+                lines.append(desc)
 
     if recent_losses:
         lines.append("Recent Loss Context:")
@@ -741,13 +838,15 @@ def tune_deck(
         try:
             from arenamcp.backend_health import is_backend_error_text
 
-            # Strategic call: keep thinking ON on current-strategic per AGENTS.md.
+            # Strategic call: keep thinking ON on current-strategic per AGENTS.md,
+            # while marking interactive=True so user-clicked tuning is never skipped on brief degraded health.
             options: dict[str, Any] = {
                 "temperature": 0.2,
                 "max_tokens": 3500,
                 "enable_thinking": True,
                 "reasoning_effort": "medium",
-                "background": True,
+                "background": False,
+                "interactive": True,
                 "thinking_token_budget": 1536,
                 "call_class": "background.deck_study",
             }

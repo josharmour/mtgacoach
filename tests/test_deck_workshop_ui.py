@@ -354,8 +354,8 @@ def test_embedded_deck_detail_workspace_tabs_modifications_and_inplace_save(qapp
     )
 
     assert ws.tabs.count() == 3
-    assert ws.tabs.tabText(0) == "Overview & Modifications"
-    assert ws.tabs.tabText(1) == "Cards & Legality"
+    assert ws.tabs.tabText(0) == "Overview && Modifications"
+    assert ws.tabs.tabText(1) == "Cards && Legality"
     assert ws.tabs.tabText(2) == "How to Pilot"
 
     # Header shows revision progression and last-5 form
@@ -672,3 +672,19 @@ def test_deck_builder_dialog_has_adapt_button(qapp, monkeypatch):
     dlg._copy_adapted()
     assert QApplication.clipboard().text().startswith("About\nName Net Burn (Adapted)\n\n")
     dlg.close()
+
+
+def test_deck_detail_workspace_unloaded_collection_does_not_claim_all_missing(qapp, monkeypatch):
+    monkeypatch.setattr("PySide6.QtWidgets.QApplication.platformName", lambda: "offscreen")
+    deck = _brawl_deck(deck_id="d-nocol", name="Crucias Combo", commander_id=2, extra_id=1)
+    ws = DeckDetailWorkspace(session=_WorkshopSession())
+    try:
+        ws.load_deck(deck, collection={})
+        summary_txt = ws._summary.text()
+        assert "collection not loaded (read at Arena home screen)" in summary_txt
+        assert "missing from collection" not in summary_txt
+        assert ws._craft_btn.text() == "Craft Missing…"
+        assert not ws._craft_btn.isEnabled()
+        assert ws._table.item(0, 3).text() == "—"
+    finally:
+        ws.close()

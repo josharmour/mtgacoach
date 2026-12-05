@@ -284,7 +284,7 @@ class DeckDetailWorkspace(QWidget):
         ov_lay.addWidget(self._status)
         ov_lay.addStretch(0)
 
-        self.tabs.addTab(overview, "Overview & Modifications")
+        self.tabs.addTab(overview, "Overview && Modifications")
 
         # ---- Tab 1: Cards & Legality ---------------------------------------
         cards_tab = QWidget()
@@ -330,7 +330,7 @@ class DeckDetailWorkspace(QWidget):
         edit_row.addStretch(1)
         cards_lay.addLayout(edit_row)
 
-        self.tabs.addTab(cards_tab, "Cards & Legality")
+        self.tabs.addTab(cards_tab, "Cards && Legality")
 
         # ---- Tab 2: How to Pilot -------------------------------------------
         pilot_tab = QWidget()
@@ -540,6 +540,7 @@ class DeckDetailWorkspace(QWidget):
             "deck_id": str(self._deck.get("deck_id") or ""),
             "name": str(self._deck.get("name") or ""),
             "format": self._active_format_name(),
+            "strategy": self._deck.get("strategy"),
             **self.current_piles(),
         }
         if not callable(requester):
@@ -733,14 +734,15 @@ class DeckDetailWorkspace(QWidget):
                 if issue.grp_id:
                     issue_by_gid[int(issue.grp_id)] = tag
 
+        has_collection = bool(self._collection)
         rows: list[tuple[str, int]] = []
         for pile in deck_editor._DISPLAY_PILE_ORDER:
             rows.extend((pile, grp_id) for grp_id in sorted(self._counts[pile]))
-        shortfall = self._shortfall()
+        shortfall = self._shortfall() if has_collection else {}
         self._table.setRowCount(len(rows))
         for row_index, (pile, grp_id) in enumerate(rows):
             count = self._counts[pile].get(grp_id, 0)
-            owned = int(self._collection.get(grp_id, 0))
+            owned = int(self._collection.get(grp_id, 0)) if has_collection else 0
             cname = deck_editor.card_name(grp_id)
             norm = normalize_card_name(cname)
             card_issue = (
@@ -755,13 +757,14 @@ class DeckDetailWorkspace(QWidget):
             else:
                 leg_text, leg_tone = "—", "muted"
 
-            cells = [cname, deck_editor._PILE_LABELS[pile], str(count), str(owned), leg_text]
+            owned_text = str(owned) if has_collection else "—"
+            cells = [cname, deck_editor._PILE_LABELS[pile], str(count), owned_text, leg_text]
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                if column == 2 and count > owned:
+                if has_collection and column == 2 and count > owned:
                     item.setForeground(theme.qcolor("warn"))
-                elif column == 3 and owned == 0:
+                elif column == 3 and (not has_collection or owned == 0):
                     item.setForeground(theme.qcolor("muted"))
                 elif column == 4:
                     item.setForeground(theme.qcolor(leg_tone))
@@ -771,9 +774,13 @@ class DeckDetailWorkspace(QWidget):
             self._table.item(row_index, 0).setData(Qt.UserRole, (pile, grp_id))
 
         total = sum(card["count"] for pile in piles_now.values() for card in pile)
-        missing_total = sum(shortfall.values())
+        missing_total = sum(shortfall.values()) if has_collection else 0
         header = f"{self._deck.get('name', '')} · {fmt or self._deck.get('format', '')} · {total} cards"
-        if missing_total:
+        if not has_collection:
+            header += " · collection not loaded (read at Arena home screen)"
+            self._craft_btn.setEnabled(False)
+            self._craft_btn.setText("Craft Missing…")
+        elif missing_total:
             cost = deck_editor.wildcard_cost(deck_editor.craft_plan(shortfall), self._wildcards)
             header += f" · {missing_total} missing from collection"
             if cost["affordable"]:

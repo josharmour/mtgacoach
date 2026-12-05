@@ -708,3 +708,119 @@ def test_review_regressions_deck_payload_multiple_commanders_validation_and_limi
     h_draft = _H2()
     h_draft._maybe_emit_manual_loss_intervention(_Hist2(draft_recs), draft_recs[-1])
     assert h_draft.ui.items == []
+
+
+def test_tune_deck_grounds_commander_ci_legality_and_combo_strategy():
+    from arenamcp.deck_tuner import tune_deck
+
+    db = _FakeCardDB()
+    db.cards[50] = _FakeCardInfo(
+        "Crucias, Titan of the Waves",
+        arena_id=50,
+        type_line="Legendary Creature — Efreet",
+        cmc=3,
+        color_identity=["B", "R"],
+        rarity="mythic",
+        oracle_text="Whenever you discard a card, conjure a duplicate. At the beginning of your end step, seek a card with mana value less than the last discarded card.",
+        legalities={"brawl": "legal"},
+    )
+    db.cards[50].mana_cost = "{1}{B}{R}"  # type: ignore[attr-defined]
+    db.cards[51] = _FakeCardInfo(
+        "Village Rites",
+        arena_id=51,
+        type_line="Instant",
+        cmc=1,
+        color_identity=["B"],
+        rarity="common",
+        oracle_text="As an additional cost to cast this spell, sacrifice a creature. Draw two cards.",
+        legalities={"brawl": "legal"},
+    )
+    db.cards[51].mana_cost = "{B}"  # type: ignore[attr-defined]
+    db.cards[52] = _FakeCardInfo(
+        "Caldera Breaker",
+        arena_id=52,
+        type_line="Creature — Elemental",
+        cmc=4,
+        color_identity=["R"],
+        rarity="rare",
+        oracle_text="When Caldera Breaker enters, seek cards until you seek a nonland card or Mountain.",
+        legalities={"brawl": "legal"},
+    )
+    db.cards[52].mana_cost = "{2}{R}{R}"  # type: ignore[attr-defined]
+    db.cards[53] = _FakeCardInfo(
+        "Swamp",
+        arena_id=53,
+        type_line="Basic Land — Swamp",
+        cmc=0,
+        color_identity=["B"],
+        rarity="common",
+        legalities={"brawl": "legal"},
+    )
+    db.cards[54] = _FakeCardInfo(
+        "Mountain",
+        arena_id=54,
+        type_line="Basic Land — Mountain",
+        cmc=0,
+        color_identity=["R"],
+        rarity="common",
+        legalities={"brawl": "legal"},
+    )
+
+    crucias_deck = {
+        "deck_id": "d-crucias",
+        "name": "Crucias, Titan of the Waves",
+        "format": "Brawl",
+        "command_zone": [{"grp_id": 50, "count": 1}],
+        "main": [
+            {"grp_id": 51, "count": 1},
+            {"grp_id": 52, "count": 1},
+            {"grp_id": 54, "count": 50},
+            {"grp_id": 53, "count": 47},
+        ],
+        "sideboard": [],
+        "companions": [],
+        "strategy": {
+            "status": "ready",
+            "report": {
+                "archetype": "Land-Saturating Nuke",
+                "summary": "Uses Crucias and Caldera Breaker with 97 lands to consistently seek Caldera Breaker.",
+                "primary_plan": "Ramp to 3 mana, cast Crucias, and trigger seek combo without nonland dilution.",
+                "mechanisms": [
+                    {
+                        "cards": ["Crucias, Titan of the Waves", "Caldera Breaker"],
+                        "effect": "97-land library guarantees high-density seek hits.",
+                        "avoid": ["Do not dilute the nonland pool with random cheap creatures."],
+                    }
+                ],
+            },
+        },
+    }
+
+    captured: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _RecordingBackend:
+        def complete(self, system: str, user: str, **opts: Any) -> str:
+            captured.append((system, user, opts))
+            return '{"diagnosis": "Crucias BR 97-land combo stays legal in Brawl.", "changes": []}'
+
+    res = tune_deck(
+        crucias_deck,
+        format_name="Brawl",
+        owned_only=True,
+        card_db=db,
+        llm_backend=_RecordingBackend(),
+    )
+    assert res["ok"] is True
+    assert res["legal"] is True
+    assert len(captured) == 1
+    sys_prompt, user_prompt, opts = captured[0]
+    assert opts["call_class"] == "background.deck_study"
+    assert opts["enable_thinking"] is True
+    assert opts["background"] is False
+    assert opts["interactive"] is True
+    assert "Verified Legality Status: LEGAL in Brawl" in user_prompt
+    assert "Commander Color Identity: B, R" in user_prompt
+    assert "{1}{B}{R}; CI: B,R" in user_prompt
+    assert "Compiled Deck Strategy / Game Plan" in user_prompt
+    assert "Land-Saturating Nuke" in user_prompt
+    assert "Do not invent legality or color-identity" in sys_prompt or "do NOT invent legality" in sys_prompt
