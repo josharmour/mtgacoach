@@ -408,6 +408,7 @@ def test_desktop_intervention_banner_dialog_and_in_place_editor(qapp, monkeypatc
 
     db = _FakeCardDB()
     monkeypatch.setattr(deck_editor, "_card_db", db)
+    monkeypatch.setattr("arenamcp.card_db.get_card_database", lambda: db)
 
     class _Sess(QObject):
         deckOpResult = Signal(dict)
@@ -527,6 +528,7 @@ def test_review_regressions_deck_payload_multiple_commanders_validation_and_limi
         rarity="rare",
     )
     monkeypatch.setattr(deck_editor, "_card_db", db)
+    monkeypatch.setattr("arenamcp.card_db.get_card_database", lambda: db)
 
     # 1. End-to-end deck_payload() preserves full piles through DecksTab -> DeckEditorDialog -> save
     rec = DeckRecord(
