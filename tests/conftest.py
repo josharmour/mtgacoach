@@ -473,6 +473,7 @@ def _card_facts_hooks_are_inert(monkeypatch):
 def _cloud_sync_hooks_are_inert(monkeypatch):
     """Background cloud_sync hooks stay fire-and-forget no-ops in tests."""
     monkeypatch.setattr("arenamcp.cloud_sync.sync_match_async", lambda *a, **kw: None)
+    monkeypatch.setattr("arenamcp.cloud_sync.sync_rank_async", lambda *a, **kw: None)
     monkeypatch.setattr("arenamcp.cloud_sync.sync_collection_and_decks_async", lambda *a, **kw: None)
     monkeypatch.setattr("arenamcp.cloud_sync.backfill_on_startup_async", lambda *a, **kw: None)
 

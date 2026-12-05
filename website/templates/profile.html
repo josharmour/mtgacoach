@@ -4,8 +4,8 @@
 {% block description %}Your mtgacoach.com performance stats, wildcard deck builder, community deck discovery, and leaderboard.{% endblock %}
 
 {% block head %}
-    <link rel="stylesheet" href="/static/css/profile.css?v=10">
-    <script src="/static/js/profile.js?v=10" defer></script>
+    <link rel="stylesheet" href="/static/css/profile.css?v=11">
+    <script src="/static/js/profile.js?v=11" defer></script>
     <script src="/static/js/analytics.js?v=7" defer></script>
 {% endblock %}
 
@@ -96,27 +96,11 @@
                 <div class="toolbar">
                     <h2 id="my-decks-caption">Your Synced &amp; Planned Decks</h2>
                     <div class="toolbar-actions">
-                        <button type="button" class="button small-btn" id="new-deck-jump">+ New Deck in Builder</button>
+                        <button type="button" class="button primary small-btn" id="new-deck-jump">+ Build New Deck</button>
                         <button type="button" class="button quiet small-btn" id="refresh-decks-btn">Refresh</button>
                     </div>
                 </div>
-                <p class="muted small">Queue a deck for Arena to make it appear automatically in the Coach desktop app for one-click bridge creation or clipboard import.</p>
-                <div tabindex="0" role="region" aria-labelledby="my-decks-caption" class="table-wrapper">
-                    <table class="data-table" id="my-decks-table">
-                        <thead>
-                            <tr>
-                                <th>Deck</th>
-                                <th>Format</th>
-                                <th>Legality &amp; Health</th>
-                                <th>Record &amp; Form</th>
-                                <th>Wildcard Cost</th>
-                                <th>Arena Sync</th>
-                                <th>Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody id="my-decks-body"></tbody>
-                    </table>
-                </div>
+                <p class="muted small">Click <strong>Modify</strong> on any deck for Coach upgrade &amp; legality fixes (or manual card editing), or <strong>Send to Arena</strong> to push a deck to Coach Desktop.</p>
 
                 <article id="modifications-panel" class="panel-card modifications-panel" hidden>
                     <div class="toolbar">
@@ -124,7 +108,10 @@
                             <h3 id="mod-deck-name">Deck Modifications</h3>
                             <span id="mod-legality-pill" class="legality-pill warn">Checking…</span>
                         </div>
-                        <button type="button" class="button quiet small-btn" id="mod-close-btn">Close</button>
+                        <div class="toolbar-actions">
+                            <button type="button" class="button quiet small-btn" id="mod-edit-manual-btn">Edit Cards Manually</button>
+                            <button type="button" class="button quiet small-btn" id="mod-close-btn">Close</button>
+                        </div>
                     </div>
                     <div id="mod-progression" class="cost-banner" hidden></div>
                     <div class="mod-controls">
@@ -150,18 +137,55 @@
                         <button type="button" class="button primary" id="mod-apply-btn">Save &amp; Queue for Arena (In Place)</button>
                     </div>
                 </article>
+
+                <div class="deck-filter-bar">
+                    <div class="pill-group deck-bucket-pills" role="group" aria-label="Deck view filter">
+                        <button type="button" class="pill-btn" data-deck-filter="active" aria-pressed="true">Active Decks <span class="pill-count" id="deck-count-active">0</span></button>
+                        <button type="button" class="pill-btn" data-deck-filter="unplayed_arena" aria-pressed="false" hidden>Precons &amp; Unplayed <span class="pill-count" id="deck-count-unplayed">0</span></button>
+                        <button type="button" class="pill-btn" data-deck-filter="archived" aria-pressed="false" hidden>Limited &amp; Archived <span class="pill-count" id="deck-count-archived">0</span></button>
+                        <button type="button" class="pill-btn" data-deck-filter="all" aria-pressed="false">All <span class="pill-count" id="deck-count-all">0</span></button>
+                    </div>
+                    <input id="my-decks-search" class="deck-search-input" type="search" placeholder="Filter your decks..." aria-label="Filter your decks">
+                </div>
+
+                <div tabindex="0" role="region" aria-labelledby="my-decks-caption" class="table-wrapper decks-table-wrapper">
+                    <table class="data-table" id="my-decks-table">
+                        <thead>
+                            <tr>
+                                <th>Deck</th>
+                                <th>Legality</th>
+                                <th>Record</th>
+                                <th>Wildcards</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="my-decks-body"></tbody>
+                    </table>
+                </div>
             </div>
         </section>
 
         <!-- TAB 2: BUILD A DECK -->
         <section role="tabpanel" id="panel-builder" aria-labelledby="tab-builder" hidden="until-found">
             <div class="panel-inner">
-                <div class="toolbar">
-                    <h2 id="builder-heading">Build a Deck</h2>
+                <div class="builder-header">
+                    <div>
+                        <h2 id="builder-heading">Build a Deck</h2>
+                        <p class="muted small">Choose a starting point — browse proven meta lists, let Coach brew around a card, or paste/edit cards manually.</p>
+                    </div>
                     <div class="builder-mode-pills pill-group" role="group" aria-label="Builder mode">
-                        <button type="button" class="pill-btn" data-builder-mode="meta" aria-pressed="true">For My Collection &amp; Meta</button>
-                        <button type="button" class="pill-btn" data-builder-mode="brew" aria-pressed="false">Build Around a Card / Combo</button>
-                        <button type="button" class="pill-btn" data-builder-mode="manual" aria-pressed="false">Manual &amp; Import</button>
+                        <button type="button" class="pill-btn mode-card-btn" data-builder-mode="meta" aria-pressed="true">
+                            <span class="mode-title">Meta &amp; Collection</span>
+                            <span class="mode-sub">Proven decks ranked by your cards</span>
+                        </button>
+                        <button type="button" class="pill-btn mode-card-btn" data-builder-mode="brew" aria-pressed="false">
+                            <span class="mode-title">AI Brew Around Cards</span>
+                            <span class="mode-sub">Pick 1–3 cards &amp; let Coach build</span>
+                        </button>
+                        <button type="button" class="pill-btn mode-card-btn" data-builder-mode="manual" aria-pressed="false">
+                            <span class="mode-title">Manual &amp; Import</span>
+                            <span class="mode-sub">Paste Arena list or edit cards</span>
+                        </button>
                     </div>
                 </div>
 

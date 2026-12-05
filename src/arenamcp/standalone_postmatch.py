@@ -1233,6 +1233,32 @@ class _PostMatchMixin(LossStreakMixin):
                 break
         else:
             return
+        snap = reader.snapshot or {}
+        if snap:
+            acct_id = str(
+                getattr(reader, "_account_id", "") or getattr(record, "local_account_id", "") or ""
+            ).strip()
+            rank_key = (
+                acct_id,
+                snap.get("constructedClass"),
+                snap.get("constructedLevel"),
+                snap.get("constructedStep"),
+                snap.get("constructedPercentile"),
+                snap.get("constructedLeaderboardPlace"),
+                snap.get("limitedClass"),
+                snap.get("limitedLevel"),
+                snap.get("limitedStep"),
+                snap.get("limitedPercentile"),
+                snap.get("limitedLeaderboardPlace"),
+            )
+            if rank_key != getattr(self, "_last_synced_rank_tuple", None):
+                self._last_synced_rank_tuple = rank_key
+                try:
+                    from arenamcp import cloud_sync
+
+                    cloud_sync.sync_rank_async(dict(snap), arena_account_id=acct_id or None)
+                except Exception as error:
+                    logger.debug("Post-match rank sync skipped: %s", error)
         offer = invitation(history.get_recent(history.total_games), reader.snapshot)
         if offer is None:
             return

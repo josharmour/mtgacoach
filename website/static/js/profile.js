@@ -226,8 +226,10 @@
     }
 
     // ---- Profile State & Overview ----------------------------------------
-    var profileState = { profile: null, decks: [], banlist_alerts: [] };
+    var profileState = { profile: null, decks: [], deck_counts: null, banlist_alerts: [] };
     var profileModsCtrl = null;
+    var activeDeckFilter = "active";
+    var deckSearchQuery = "";
 
     function renderBanlistBanner(alerts) {
         var banner = document.getElementById("banlist-alert-banner");
@@ -267,6 +269,7 @@
         var goalInput = document.getElementById(cfg.goalId);
         var ownedOnlyCheck = document.getElementById(cfg.ownedOnlyId);
         var runBtn = document.getElementById(cfg.runBtnId);
+        var editManualBtn = cfg.editManualBtnId ? document.getElementById(cfg.editManualBtnId) : null;
         var closeBtn = cfg.closeBtnId ? document.getElementById(cfg.closeBtnId) : null;
         var warningEl = document.getElementById(cfg.warningId);
         var diagnosisEl = document.getElementById(cfg.diagnosisId);
@@ -280,6 +283,7 @@
         var state = {
             deckId: cfg.initialDeckId || "",
             deckFormat: cfg.initialFormat || "",
+            deckObj: null,
             changes: [],
             rowCheckboxes: [],
         };
@@ -439,6 +443,14 @@
         }
 
         if (runBtn) runBtn.addEventListener("click", runReview);
+        if (editManualBtn) {
+            editManualBtn.addEventListener("click", function () {
+                if (typeof cfg.onEditManual === "function" && state.deckObj) {
+                    panel.hidden = true;
+                    cfg.onEditManual(state.deckObj);
+                }
+            });
+        }
         if (closeBtn) {
             closeBtn.addEventListener("click", function () {
                 panel.hidden = true;
@@ -483,6 +495,7 @@
                     .then(function (res) {
                         showToast("Saved changes in place & queued '" + ((res.deck && res.deck.name) || "deck") + "' for Arena!");
                         if (res.deck) {
+                            state.deckObj = res.deck;
                             updateLegalityPill(res.deck.legality);
                             if (progressionEl && res.deck.revision_progression && res.deck.revision_progression.has_progression) {
                                 progressionEl.textContent = "Revision Progression: " + res.deck.revision_progression.summary_text;
@@ -504,7 +517,9 @@
             openForDeck: function (deckObj, autoRun) {
                 state.deckId = deckObj.id;
                 state.deckFormat = deckObj.format || "";
-                if (deckNameEl) deckNameEl.textContent = "Show Modifications — " + (deckObj.name || "Deck");
+                state.deckObj = deckObj;
+                if (editManualBtn) editManualBtn.hidden = false;
+                if (deckNameEl) deckNameEl.textContent = "Modify — " + (deckObj.name || "Deck");
                 updateLegalityPill(deckObj.legality);
                 if (progressionEl) {
                     if (deckObj.revision_progression && deckObj.revision_progression.has_progression) {
@@ -536,6 +551,7 @@
         goalId: "mod-goal",
         ownedOnlyId: "mod-owned-only",
         runBtnId: "mod-run-btn",
+        editManualBtnId: "mod-edit-manual-btn",
         closeBtnId: "mod-close-btn",
         warningId: "mod-warning",
         diagnosisId: "mod-diagnosis",
@@ -545,13 +561,334 @@
         wcConfirmId: "mod-wc-confirm",
         wcConfirmLabelId: "mod-wc-confirm-label",
         applyBtnId: "mod-apply-btn",
+        onEditManual: function (deckObj) {
+            loadDeckIntoBuilder(deckObj);
+            activateTab("builder");
+            activateBuilderMode("manual");
+        },
         onApplied: function () {
             loadProfile();
         },
     });
 
+    function refreshProfileHero(data) {
+        if (!data) return;
+        var prof = data.profile || null;
+        var sub = document.getElementById("profile-subtitle");
+        if (sub && prof) {
+            clear(sub);
+            sub.appendChild(document.createTextNode("Constructed: "));
+            sub.appendChild(el("strong", "", prof.constructed_rank || "Unranked"));
+            sub.appendChild(document.createTextNode(" · Limited: "));
+            sub.appendChild(el("strong", "", prof.limited_rank || "Unranked"));
+            sub.appendChild(document.createTextNode(" · Synced cards: "));
+            sub.appendChild(el("strong", "", String(prof.collection_card_count || 0)));
+        }
+        var wc = prof && prof.wildcards;
+        if (wc) {
+            ["common", "uncommon", "rare", "mythic"].forEach(function (rar) {
+                var strong = root.querySelector(".wc-pill." + rar + " strong");
+                if (strong) strong.textContent = String(wc[rar] || 0);
+            });
+        }
+        var accts = data.linked_accounts;
+        var acctBar = document.getElementById("acct-switcher-bar");
+        if (acctBar && Array.isArray(accts)) {
+            var byOwner = {};
+            accts.forEach(function (a) { if (a && a.owner) byOwner[a.owner] = a; });
+            acctBar.querySelectorAll(".js-switch-account").forEach(function (btn) {
+                var a = byOwner[btn.dataset.owner || ""];
+                if (!a) return;
+                btn.classList.toggle("is-active", Boolean(a.is_active));
+                btn.setAttribute("aria-pressed", a.is_active ? "true" : "false");
+                var rankSpan = btn.querySelector(".acct-rank");
+                if (a.constructed_rank && a.constructed_rank !== "Unranked") {
+                    if (!rankSpan) {
+                        rankSpan = el("span", "acct-rank", a.constructed_rank);
+                        btn.appendChild(rankSpan);
+                    } else {
+                        rankSpan.textContent = a.constructed_rank;
+                    }
+                } else if (rankSpan) {
+                    rankSpan.remove();
+                }
+            });
+        }
+    }
+
+    var deckFilterBtns = Array.prototype.slice.call(root.querySelectorAll("[data-deck-filter]"));
+    var myDecksSearchInput = document.getElementById("my-decks-search");
+
+    function closeAllRowMenus(exceptMenu) {
+        root.querySelectorAll("details.row-menu[open]").forEach(function (menu) {
+            if (!exceptMenu || menu !== exceptMenu) menu.open = false;
+        });
+    }
+
+    document.addEventListener("click", function (e) {
+        if (!e.target || !e.target.closest || !e.target.closest("details.row-menu")) {
+            closeAllRowMenus(null);
+        }
+    });
+
+    document.addEventListener("keydown", function (e) {
+        if (e.key !== "Escape") return;
+        var openMenu = root.querySelector("details.row-menu[open]");
+        if (!openMenu) return;
+        openMenu.open = false;
+        var summaryEl = openMenu.querySelector("summary");
+        if (summaryEl) summaryEl.focus();
+    });
+
+    function computeDeckBucketCounts(decks) {
+        var c = { active: 0, unplayed_arena: 0, archived: 0, all: decks.length };
+        decks.forEach(function (d) {
+            var b = d.deck_bucket || "active";
+            if (b === "active") c.active += 1;
+            else if (b === "unplayed_arena") c.unplayed_arena += 1;
+            else c.archived += 1;
+        });
+        return c;
+    }
+
+    function renderMyDecksTable() {
+        var decksBody = document.getElementById("my-decks-body");
+        if (!decksBody) return;
+        clear(decksBody);
+        var allDecks = profileState.decks || [];
+        var counts = computeDeckBucketCounts(allDecks);
+
+        if (activeDeckFilter === "unplayed_arena" && counts.unplayed_arena === 0) {
+            activeDeckFilter = counts.active > 0 ? "active" : "all";
+        } else if (activeDeckFilter === "archived" && counts.archived === 0) {
+            activeDeckFilter = counts.active > 0 ? "active" : "all";
+        }
+
+        var effectiveFilter = activeDeckFilter;
+        if (effectiveFilter === "active" && counts.active === 0) {
+            if (counts.unplayed_arena > 0) effectiveFilter = "unplayed_arena";
+            else if (counts.archived > 0) effectiveFilter = "archived";
+        }
+
+        var setBadge = function (id, val) {
+            var node = document.getElementById(id);
+            if (node) node.textContent = String(val);
+        };
+        setBadge("deck-count-active", counts.active);
+        setBadge("deck-count-unplayed", counts.unplayed_arena);
+        setBadge("deck-count-archived", counts.archived);
+        setBadge("deck-count-all", counts.all);
+
+        deckFilterBtns.forEach(function (btn) {
+            var key = btn.dataset.deckFilter;
+            if (key === "unplayed_arena") btn.hidden = counts.unplayed_arena === 0;
+            if (key === "archived") btn.hidden = counts.archived === 0;
+            btn.setAttribute("aria-pressed", key === effectiveFilter ? "true" : "false");
+        });
+
+        var q = (deckSearchQuery || "").trim().toLowerCase();
+        var visibleDecks = allDecks.filter(function (d) {
+            var b = d.deck_bucket || "active";
+            if (effectiveFilter === "active" && b !== "active") return false;
+            if (effectiveFilter === "unplayed_arena" && b !== "unplayed_arena") return false;
+            if (effectiveFilter === "archived" && b !== "limited" && b !== "archived") return false;
+            if (q) {
+                var hay = ((d.name || "") + " " + (d.canonical_name || "") + " " + (d.format || "") + " " + (d.archetype || "")).toLowerCase();
+                if (hay.indexOf(q) < 0) return false;
+            }
+            return true;
+        });
+
+        if (!allDecks.length) {
+            var emptyTr = el("tr");
+            var emptyTd = el("td", "muted", "No decks synced yet. Open Coach with Arena or build a deck in Build a Deck.");
+            emptyTd.colSpan = 5;
+            emptyTr.appendChild(emptyTd);
+            decksBody.appendChild(emptyTr);
+            return;
+        }
+        if (!visibleDecks.length) {
+            var filtTr = el("tr");
+            var filtTd = el("td", "muted", "No decks match this filter.");
+            filtTd.colSpan = 5;
+            filtTr.appendChild(filtTd);
+            decksBody.appendChild(filtTr);
+            return;
+        }
+
+        visibleDecks.forEach(function (d) {
+            var tr = el("tr");
+            var th = el("th");
+            var titleRow = el("div", "deck-title-line");
+            var dLink = el("a", "deck-link", d.name);
+            dLink.href = "/decks/" + encodeURIComponent(d.slug);
+            titleRow.appendChild(dLink);
+            titleRow.appendChild(el("span", "muted small", " (" + d.card_count + ")"));
+            th.appendChild(titleRow);
+            if (d.is_nicknamed && d.canonical_name) {
+                th.appendChild(el("div", "muted small", "Canonical: " + d.canonical_name));
+            }
+            var metaLine = el("div", "deck-meta-line");
+            metaLine.appendChild(el("span", "badge", (d.legality && d.legality.format_label) || d.format));
+            var statusLabel = "In Arena";
+            var statusClass = "deck-status-chip";
+            if (d.sync_to_arena_status === "pending") {
+                statusLabel = "Queued for Coach";
+                statusClass += " queued";
+            } else if (d.deck_bucket === "limited") {
+                statusLabel = "Limited Event";
+            } else if (d.source === "arena" && d.in_arena === false) {
+                statusLabel = "Removed from Arena";
+                statusClass += " archived";
+            } else if (d.source && d.source !== "arena") {
+                statusLabel = d.sync_to_arena_status === "synced" ? "Synced to Arena" : "Web Draft";
+            }
+            metaLine.appendChild(el("span", statusClass, statusLabel));
+            th.appendChild(metaLine);
+            tr.appendChild(th);
+
+            var tdLeg = el("td");
+            tdLeg.dataset.label = "Legality";
+            var leg = d.legality || { legal: true, pill_label: "Legal", tone: "good", issues: [] };
+            tdLeg.appendChild(el("span", "legality-pill " + legalityToneClass(leg), leg.pill_label || "Legal"));
+            if (!leg.legal && leg.issues && leg.issues.length) {
+                tdLeg.appendChild(el("div", "muted small", leg.issues[0].message || (leg.issues.length + " issue(s)")));
+            }
+
+            var recText = d.games ? (fmtPct(d.win_rate) + " (" + d.wins + "W-" + d.losses + "L)") : "—";
+            var tdRec = el("td");
+            var recWrap = el("div");
+            recWrap.appendChild(el("span", "", recText));
+            if (d.recent_form && d.recent_form.length) {
+                var dots = el("span", "form-dots");
+                dots.setAttribute("aria-label", "Recent form: " + d.recent_form.join(" "));
+                d.recent_form.forEach(function (resChar) {
+                    var dot = el("span", "form-dot " + (resChar === "W" ? "win" : "loss"));
+                    dot.title = resChar === "W" ? "Win" : "Loss";
+                    dots.appendChild(dot);
+                });
+                recWrap.appendChild(dots);
+            }
+            tdRec.appendChild(recWrap);
+            if (d.revision_progression && d.revision_progression.has_progression) {
+                tdRec.appendChild(el("div", "muted small", d.revision_progression.summary_text));
+            }
+            if (d.community_games && d.community_games > d.games) {
+                tdRec.appendChild(
+                    el(
+                        "div",
+                        "muted small",
+                        "All pilots: " + fmtPct(d.community_win_rate) + " (" + d.community_games + "g, " + (d.community_pilots || 1) + "p)"
+                    )
+                );
+            }
+            tdRec.dataset.label = "Record";
+
+            var tdCost = el("td", "", fmtCraftBadge(d.craftability));
+            tdCost.dataset.label = "Wildcards";
+
+            var tdAct = el("td");
+            tdAct.dataset.label = "Actions";
+            var actWrap = el("div", "row-actions compact-actions");
+
+            var modsBtn = el("button", "mini-btn accent", "Modify");
+            modsBtn.type = "button";
+            modsBtn.addEventListener("click", function () {
+                closeAllRowMenus(null);
+                if (profileModsCtrl) profileModsCtrl.openForDeck(d, true);
+            });
+
+            var sendLabel = d.sync_to_arena_status === "pending" ? "Queued ✓" : "Send to Arena";
+            var sendBtn = el("button", "mini-btn", sendLabel);
+            sendBtn.type = "button";
+            sendBtn.addEventListener("click", function () {
+                closeAllRowMenus(null);
+                api("/v1/decks/" + encodeURIComponent(d.id) + "/queue-arena", { method: "POST", body: "{}" })
+                    .then(function () {
+                        showToast("Queued '" + d.name + "' — open Coach Desktop to build or import it in Arena.");
+                        loadProfile();
+                    })
+                    .catch(function (err) { showToast(err.message, true); });
+            });
+
+            var menu = el("details", "row-menu");
+            var summary = el("summary", "mini-btn row-menu-btn", "⋯");
+            summary.setAttribute("aria-label", "More actions for " + d.name);
+            summary.setAttribute("aria-haspopup", "menu");
+            summary.setAttribute("aria-expanded", "false");
+            menu.addEventListener("toggle", function () {
+                summary.setAttribute("aria-expanded", menu.open ? "true" : "false");
+                if (menu.open) closeAllRowMenus(menu);
+            });
+            var pop = el("div", "row-menu-pop");
+            pop.setAttribute("role", "menu");
+
+            var editBtn = el("button", "row-menu-item", "Edit Cards");
+            editBtn.type = "button";
+            editBtn.addEventListener("click", function () {
+                menu.open = false;
+                loadDeckIntoBuilder(d);
+                activateTab("builder");
+                activateBuilderMode("manual");
+            });
+
+            var renameLabel = d.is_canonical_owner ? "Rename" : "Nickname";
+            var renameBtn = el("button", "row-menu-item", renameLabel);
+            renameBtn.type = "button";
+            renameBtn.addEventListener("click", function () {
+                menu.open = false;
+                openRenameDialog(d.id, d.name, Boolean(d.is_canonical_owner), d.canonical_name || d.name);
+            });
+
+            var copyBtn = el("button", "row-menu-item", "Export List");
+            copyBtn.type = "button";
+            copyBtn.addEventListener("click", function () {
+                menu.open = false;
+                openExportDialog(d.name, d.export_text || buildNamedExportText(d.name, d));
+            });
+
+            pop.append(editBtn, renameBtn, copyBtn);
+            if (d.is_public) {
+                var shareLink = el("a", "row-menu-item", "Open Share Page");
+                shareLink.href = "/decks/" + encodeURIComponent(d.slug);
+                pop.appendChild(shareLink);
+            }
+
+            var delBtn = el("button", "row-menu-item danger", "Delete");
+            delBtn.type = "button";
+            delBtn.addEventListener("click", function () {
+                menu.open = false;
+                if (!deleteDialog) return;
+                pendingDeleteId = d.id;
+                document.getElementById("delete-dialog-title").textContent = "Delete '" + d.name + "'?";
+                deleteDialog.showModal();
+            });
+            pop.appendChild(delBtn);
+
+            menu.append(summary, pop);
+            actWrap.append(modsBtn, sendBtn, menu);
+            tdAct.appendChild(actWrap);
+            tr.append(tdLeg, tdRec, tdCost, tdAct);
+            decksBody.appendChild(tr);
+        });
+    }
+
+    deckFilterBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            activeDeckFilter = btn.dataset.deckFilter || "active";
+            renderMyDecksTable();
+        });
+    });
+    if (myDecksSearchInput) {
+        myDecksSearchInput.addEventListener("input", function () {
+            deckSearchQuery = myDecksSearchInput.value || "";
+            renderMyDecksTable();
+        });
+    }
+
     function renderProfile(data) {
         profileState = data;
+        refreshProfileHero(data);
         var replaySel = document.getElementById("setting-replay-mode");
         if (replaySel && data.profile) {
             replaySel.disabled = !data.profile.is_patron;
@@ -618,141 +955,7 @@
         }
 
         renderBanlistBanner(data.banlist_alerts || []);
-
-        var decksBody = document.getElementById("my-decks-body");
-        if (decksBody) {
-            clear(decksBody);
-            var decks = data.decks || [];
-            if (!decks.length) {
-                var emptyTr = el("tr");
-                var emptyTd = el("td", "muted", "No decks synced yet. Open Coach with Arena or build a deck in Build a Deck.");
-                emptyTd.colSpan = 7;
-                emptyTr.appendChild(emptyTd);
-                decksBody.appendChild(emptyTr);
-            } else {
-                decks.forEach(function (d) {
-                    var tr = el("tr");
-                    var th = el("th");
-                    var dLink = el("a", "deck-link", d.name);
-                    dLink.href = "/decks/" + encodeURIComponent(d.slug);
-                    th.appendChild(dLink);
-                    th.appendChild(el("span", "muted small", " (" + d.card_count + ")"));
-                    if (d.is_nicknamed && d.canonical_name) {
-                        th.appendChild(el("div", "muted small", "Canonical: " + d.canonical_name));
-                    }
-                    tr.appendChild(th);
-
-                    var tdFmt = el("td", "", (d.legality && d.legality.format_label) || d.format);
-                    tdFmt.dataset.label = "Format";
-
-                    var tdLeg = el("td");
-                    tdLeg.dataset.label = "Legality";
-                    var leg = d.legality || { legal: true, pill_label: "Legal", tone: "good", issues: [] };
-                    tdLeg.appendChild(el("span", "legality-pill " + legalityToneClass(leg), leg.pill_label || "Legal"));
-                    if (!leg.legal && leg.issues && leg.issues.length) {
-                        tdLeg.appendChild(el("div", "muted small", leg.issues[0].message || (leg.issues.length + " issue(s)")));
-                    }
-
-                    var recText = d.games ? (fmtPct(d.win_rate) + " (" + d.wins + "W-" + d.losses + "L)") : "—";
-                    var tdRec = el("td");
-                    var recWrap = el("div");
-                    recWrap.appendChild(el("span", "", recText));
-                    if (d.recent_form && d.recent_form.length) {
-                        var dots = el("span", "form-dots");
-                        dots.setAttribute("aria-label", "Recent form: " + d.recent_form.join(" "));
-                        d.recent_form.forEach(function (resChar) {
-                            var dot = el("span", "form-dot " + (resChar === "W" ? "win" : "loss"));
-                            dot.title = resChar === "W" ? "Win" : "Loss";
-                            dots.appendChild(dot);
-                        });
-                        recWrap.appendChild(dots);
-                    }
-                    tdRec.appendChild(recWrap);
-                    if (d.revision_progression && d.revision_progression.has_progression) {
-                        tdRec.appendChild(el("div", "muted small", d.revision_progression.summary_text));
-                    }
-                    if (d.community_games && d.community_games > d.games) {
-                        tdRec.appendChild(
-                            el(
-                                "div",
-                                "muted small",
-                                "All pilots: " + fmtPct(d.community_win_rate) + " (" + d.community_games + "g, " + (d.community_pilots || 1) + "p)"
-                            )
-                        );
-                    }
-                    tdRec.dataset.label = "Record & Form";
-                    var tdCost = el("td", "", fmtCraftBadge(d.craftability));
-                    tdCost.dataset.label = "Wildcards";
-                    var syncLabel = d.sync_to_arena_status === "pending"
-                        ? "Queued for Coach"
-                        : (d.sync_to_arena_status === "synced" ? "Synced" : (d.sync_to_arena_status || "Local"));
-                    var tdSync = el("td", "", syncLabel);
-                    tdSync.dataset.label = "Arena Sync";
-
-                    var tdAct = el("td");
-                    tdAct.dataset.label = "Actions";
-                    var actWrap = el("div", "row-actions");
-
-                    var modsBtn = el("button", "mini-btn accent", "Show Modifications");
-                    modsBtn.type = "button";
-                    modsBtn.addEventListener("click", function () {
-                        if (profileModsCtrl) profileModsCtrl.openForDeck(d, true);
-                    });
-
-                    var sendBtn = el("button", "mini-btn", "Send to Arena");
-                    sendBtn.type = "button";
-                    sendBtn.addEventListener("click", function () {
-                        api("/v1/decks/" + encodeURIComponent(d.id) + "/queue-arena", { method: "POST", body: "{}" })
-                            .then(function () {
-                                showToast("Queued '" + d.name + "' — open Coach Desktop to build or import it in Arena.");
-                                loadProfile();
-                            })
-                            .catch(function (err) { showToast(err.message, true); });
-                    });
-
-                    var editBtn = el("button", "mini-btn", "Edit");
-                    editBtn.type = "button";
-                    editBtn.addEventListener("click", function () {
-                        loadDeckIntoBuilder(d);
-                        activateTab("builder");
-                        activateBuilderMode("manual");
-                    });
-
-                    var renameLabel = d.is_canonical_owner ? "Rename" : "Nickname";
-                    var renameBtn = el("button", "mini-btn", renameLabel);
-                    renameBtn.type = "button";
-                    renameBtn.addEventListener("click", function () {
-                        openRenameDialog(d.id, d.name, Boolean(d.is_canonical_owner), d.canonical_name || d.name);
-                    });
-
-                    var copyBtn = el("button", "mini-btn", "Export");
-                    copyBtn.type = "button";
-                    copyBtn.addEventListener("click", function () {
-                        openExportDialog(d.name, d.export_text || buildNamedExportText(d.name, d));
-                    });
-
-                    var delBtn = el("button", "mini-btn", "Delete");
-                    delBtn.type = "button";
-                    delBtn.addEventListener("click", function () {
-                        if (!deleteDialog) return;
-                        pendingDeleteId = d.id;
-                        document.getElementById("delete-dialog-title").textContent = "Delete '" + d.name + "'?";
-                        deleteDialog.showModal();
-                    });
-
-                    actWrap.append(modsBtn, sendBtn, editBtn, renameBtn, copyBtn);
-                    if (d.is_public) {
-                        var shareLink = el("a", "mini-btn", "Share");
-                        shareLink.href = "/decks/" + encodeURIComponent(d.slug);
-                        actWrap.appendChild(shareLink);
-                    }
-                    actWrap.appendChild(delBtn);
-                    tdAct.appendChild(actWrap);
-                    tr.append(tdFmt, tdLeg, tdRec, tdCost, tdSync, tdAct);
-                    decksBody.appendChild(tr);
-                });
-            }
-        }
+        renderMyDecksTable();
     }
 
     function loadSeats() {

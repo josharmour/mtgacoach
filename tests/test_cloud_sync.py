@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from arenamcp import cloud_sync
 from arenamcp.standalone_decks import _DeckLibraryMixin
 
+_REAL_SYNC_MATCH_ASYNC = cloud_sync.sync_match_async
+
 
 class _FakeCardDB:
     def __init__(self):
@@ -97,6 +99,7 @@ def test_push_sync_payload_serializes_collection_decks_and_matches() -> None:
 
 
 def test_cloud_sync_disabled_skips_background_upload(monkeypatch) -> None:
+    monkeypatch.setattr(cloud_sync, "sync_match_async", _REAL_SYNC_MATCH_ASYNC)
     monkeypatch.setattr(cloud_sync, "is_cloud_sync_enabled", lambda: False)
     called = []
     monkeypatch.setattr(cloud_sync, "push_sync_payload", lambda **kw: called.append(kw))
@@ -297,6 +300,7 @@ def test_import_synced_deck_preserves_failed_ack_when_update_deck_fails(monkeypa
 def test_backfill_from_local_pushes_history_ranks_and_decks(monkeypatch) -> None:
     db = _FakeCardDB()
     monkeypatch.setattr(cloud_sync, "_load_card_db", lambda: db)
+    monkeypatch.setattr("arenamcp.log_utils.get_local_player_id", lambda: "")
     captured = []
 
     def fake_opener(method, url, body, headers):
@@ -393,3 +397,191 @@ def test_api_call_and_upload_replay_send_hashed_arena_account_header(monkeypatch
     assert captured[-1][3]["X-Arena-Account-Id"] == explicit_hash
     wire_body = json.loads(gzip.decompress(captured[-1][2]).decode("utf-8"))
     assert wire_body["arena_account_id"] == explicit_hash
+
+
+def test_latest_rank_snapshot_defaults_omitted_bronze_and_respects_env(tmp_path, monkeypatch) -> None:
+    log_file = tmp_path / "Player.log"
+    log_file.write_text(
+        "<== RankGetCombinedRankInfo(req-1)\n"
+        '{"constructedSeasonOrdinal":96,"constructedClass":"Platinum","constructedLevel":2,"constructedStep":0,"limitedSeasonOrdinal":96,"limitedLevel":4}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MTGA_LOG_PATH", str(log_file))
+    snap = cloud_sync._latest_rank_snapshot()
+    assert snap is not None
+    assert snap["constructedClass"] == "Platinum"
+    assert snap["constructedLevel"] == 2
+    assert snap["limitedClass"] == "Bronze"
+    assert snap["limitedLevel"] == 4
+
+
+def test_backfill_and_push_isolate_multi_account_ranks_and_skip_limited_decks(monkeypatch) -> None:
+    db = _FakeCardDB()
+    monkeypatch.setattr(cloud_sync, "_load_card_db", lambda: db)
+    monkeypatch.setattr("arenamcp.log_utils.get_local_player_id", lambda: "ACCT_ACTIVE")
+
+    captured: list[tuple[dict, dict]] = []
+
+    def fake_opener(method, url, body, headers):
+        captured.append((json.loads(body.decode("utf-8")), dict(headers)))
+        return 200, json.dumps({"ok": True})
+
+    class _FakeHistory:
+        def get_recent(self, limit):
+            return [
+                SimpleNamespace(
+                    match_id="m-old",
+                    timestamp="2026-12-01T10:00:00Z",
+                    result="win",
+                    format_name="Ladder",
+                    deck_identity="id-a",
+                    deck_name="Old Deck",
+                    local_deck_colors=["W"],
+                    opponent_colors_seen=["R"],
+                    turns=6,
+                    autopilot=False,
+                    local_rank_tier=3,
+                    local_account_id="ACCT_OTHER",
+                ),
+                SimpleNamespace(
+                    match_id="m-new",
+                    timestamp="2026-12-04T10:00:00Z",
+                    result="loss",
+                    format_name="Brawl_Ladder",
+                    deck_identity="id-b",
+                    deck_name="Crucias",
+                    local_deck_colors=["U", "B", "R"],
+                    opponent_colors_seen=["G"],
+                    turns=5,
+                    autopilot=True,
+                    local_rank_tier=2,
+                    local_account_id="ACCT_ACTIVE",
+                ),
+            ]
+
+    monkeypatch.setattr("arenamcp.match_history.MatchHistory", _FakeHistory)
+    monkeypatch.setattr(
+        cloud_sync,
+        "_latest_rank_snapshot",
+        lambda: {
+            "constructedClass": "Platinum",
+            "constructedLevel": 2,
+            "limitedClass": "Bronze",
+            "limitedLevel": 4,
+        },
+    )
+    monkeypatch.setattr(
+        "arenamcp.deck_library.load_log_decks",
+        lambda: {
+            "d-con": SimpleNamespace(
+                deck_id="d-con",
+                name="Constructed Keep",
+                format="Standard",
+                main=[(102, 4), (301, 20)],
+                sideboard=[],
+                command_zone=[],
+                companions=[],
+                complete=True,
+                snapshot=False,
+                identity=lambda: "id-b",
+            ),
+            "d-lim": SimpleNamespace(
+                deck_id="d-lim",
+                name="Draft Deck",
+                format="PremierDraft_DSK_20240924",
+                main=[(102, 2), (301, 15)],
+                sideboard=[],
+                command_zone=[],
+                companions=[],
+                complete=True,
+                snapshot=False,
+                identity=lambda: "id-lim",
+            ),
+        },
+    )
+
+    res = cloud_sync.backfill_from_local(
+        license_key="sk-local", base_url="https://example.test", opener=fake_opener
+    )
+    assert res["ok"] is True
+    assert len(captured) == 2
+
+    other_hash = cloud_sync.hash_arena_account_id("ACCT_OTHER")
+    active_hash = cloud_sync.hash_arena_account_id("ACCT_ACTIVE")
+    by_acct = {p["arena_account_id"]: p for p, _h in captured}
+
+    # Other account receives ONLY its own match — never active Player.log ranks or decks.
+    assert [m["match_id"] for m in by_acct[other_hash]["matches"]] == ["m-old"]
+    assert "ranks" not in by_acct[other_hash]
+    assert "decks" not in by_acct[other_hash]
+
+    # Active account receives its match, live ranks, and ONLY Constructed decks (Draft Deck filtered out).
+    assert [m["match_id"] for m in by_acct[active_hash]["matches"]] == ["m-new"]
+    assert by_acct[active_hash]["ranks"]["constructedClass"] == "Platinum"
+    assert [d["name"] for d in by_acct[active_hash]["decks"]] == ["Constructed Keep"]
+
+    # When push_sync_payload receives full_arena_sync=True, active_arena_deck_ids is preserved cleanly.
+    captured.clear()
+    cloud_sync.push_sync_payload(
+        decks={
+            "d-con": SimpleNamespace(
+                deck_id="d-con",
+                name="Constructed Keep",
+                format="Standard",
+                main=[(102, 4), (301, 20)],
+                sideboard=[],
+                command_zone=[],
+                companions=[],
+                complete=True,
+                snapshot=False,
+                identity=lambda: "id-b",
+            )
+        },
+        full_arena_sync=True,
+        active_arena_deck_ids=["d-con", "precon-1"],
+        database=db,
+        license_key="sk-local",
+        base_url="https://example.test",
+        opener=fake_opener,
+    )
+    assert captured[0][0]["full_arena_sync"] is True
+    assert captured[0][0]["active_arena_deck_ids"] == ["d-con", "precon-1"]
+
+
+def test_sync_match_async_guards_mismatched_account_rank(monkeypatch) -> None:
+    monkeypatch.setattr(cloud_sync, "sync_match_async", _REAL_SYNC_MATCH_ASYNC)
+    monkeypatch.setattr(cloud_sync, "is_cloud_sync_enabled", lambda: True)
+    monkeypatch.setattr(cloud_sync, "_license_key", lambda: "sk-test")
+    monkeypatch.setattr("arenamcp.log_utils.get_local_player_id", lambda: "ACCT_ACTIVE")
+    monkeypatch.setattr(
+        cloud_sync,
+        "_latest_rank_snapshot",
+        lambda **_kw: {"constructedClass": "Mythic", "constructedLevel": 1},
+    )
+
+    class _SyncThread:
+        def __init__(self, target=None, **kwargs):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr("threading.Thread", _SyncThread)
+
+    calls = []
+    monkeypatch.setattr(cloud_sync, "push_sync_payload", lambda **kw: calls.append(kw) or {"ok": True})
+
+    # Mismatched account match must NOT pick up current Player.log's Mythic rank
+    cloud_sync.sync_match_async(
+        SimpleNamespace(match_id="m-mismatch", local_account_id="ACCT_OTHER"),
+        delay_s=0.0,
+    )
+    assert calls[-1]["ranks"] is None
+    assert calls[-1]["arena_account_id"] == "ACCT_OTHER"
+
+    # Matching account picks up latest rank snapshot
+    cloud_sync.sync_match_async(
+        SimpleNamespace(match_id="m-match", local_account_id="ACCT_ACTIVE"),
+        delay_s=0.0,
+    )
+    assert calls[-1]["ranks"]["constructedClass"] == "Mythic"

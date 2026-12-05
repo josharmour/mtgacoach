@@ -250,6 +250,8 @@ def test_strategic_llm_helper_payload_and_fail_open(site, monkeypatch) -> None:
     _client, _db, _app, profiles = site
     providers = sys.modules["providers"]
     state = sys.modules["state"]
+    monkeypatch.delenv("LITELLM_URL", raising=False)
+    monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
 
     # No provider configured -> fails open to None
     state.router.providers = []
@@ -805,3 +807,264 @@ def test_v2_modifications_validation_wildcards_and_discover_catalog_enrichment(s
     applied_body = r_confirmed.json()
     assert applied_body["ok"] is True
     assert any(c["name"] == "Monastery Swiftspear" for c in applied_body["deck"]["main"])
+
+
+def test_bronze_limited_rank_full_sync_archival_dedup_and_precon_alert_filtering(site) -> None:
+    client, db, _app, profiles = site
+    now = time.time()
+
+    # 1. Seed a Bronze rank where Arena protobuf omits limitedClass/constructedClass
+    push = client.post(
+        "/v1/sync/push",
+        headers=_auth_header(PATRON_KEY),
+        json={
+            "ranks": {
+                "constructedClass": "Platinum",
+                "constructedLevel": 2,
+                "constructedStep": 0,
+                "limitedLevel": 4,
+            },
+            "decks": [
+                {
+                    "arena_deck_id": "keep-1",
+                    "deck_identity": "id-keep-1",
+                    "name": "Active Red",
+                    "format": "standard",
+                    "main": [{"name": "Mountain", "count": 60}],
+                },
+                {
+                    "arena_deck_id": "gone-1",
+                    "deck_identity": "id-gone-1",
+                    "name": "Deleted From Arena",
+                    "format": "standard",
+                    "main": [{"name": "Mountain", "count": 60}],
+                },
+                {
+                    "arena_deck_id": "draft-1",
+                    "deck_identity": "id-draft-1",
+                    "name": "Draft Deck",
+                    "format": "limited",
+                    "main": [{"name": "Mountain", "count": 40}],
+                },
+            ],
+            "matches": [
+                {
+                    "match_id": "m-keep-1",
+                    "played_at": now - 120,
+                    "result": "win",
+                    "format_name": "Ladder",
+                    "deck_name": "Active Red",
+                    "deck_identity": "id-keep-1",
+                },
+                {
+                    "match_id": "m-draft-1",
+                    "played_at": now - 60,
+                    "result": "loss",
+                    "format_name": "PremierDraft",
+                    "deck_name": "Draft Deck",
+                    "deck_identity": "id-draft-1",
+                },
+            ],
+        },
+    )
+    assert push.status_code == 200
+
+    # Also seed 20 unplayed precons including one with a banned card (Karn) and a duplicate arena_deck_id
+    with db.get_db() as conn:
+        owner = next(
+            r["owner"]
+            for r in conn.execute("SELECT owner FROM synced_decks WHERE arena_deck_id = 'keep-1'").fetchall()
+        )
+        # Simulate a legacy database before idx_synced_decks_owner_arena_id existed,
+        # insert a duplicate keep-1 row + revision referencing the duplicate ID
+        conn.execute("DROP INDEX IF EXISTS idx_synced_decks_owner_arena_id")
+        dup_id = "dup-keep-row-1"
+        conn.execute(
+            """
+            INSERT INTO synced_decks (
+                id, owner, slug, arena_deck_id, deck_identity, list_hash, name, format,
+                main_json, sideboard_json, commander_json, companion_json, is_public, source,
+                wins, losses, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', 0, 'arena', 0, 0, ?, ?)
+            """,
+            (
+                dup_id,
+                owner,
+                "dupkeep123",
+                "keep-1",
+                "id-keep-1",
+                "lh-keep",
+                "Active Red",
+                "standard",
+                json.dumps([{"name": "Mountain", "count": 60}]),
+                now - 10,
+                now - 10,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO deck_revisions (owner, deck_id, old_identity, new_identity, changes_summary, created_at) VALUES (?, ?, 'a', 'b', 'dup test', ?)",
+            (owner, dup_id, now),
+        )
+        for idx in range(18):
+            main = (
+                [{"name": "Karn, the Great Creator", "count": 4}, {"name": "Mountain", "count": 56}]
+                if idx == 0
+                else [{"name": "Mountain", "count": 60}]
+            )
+            conn.execute(
+                """
+                INSERT INTO synced_decks (
+                    id, owner, slug, arena_deck_id, deck_identity, list_hash, name, format,
+                    main_json, sideboard_json, commander_json, companion_json, is_public, source,
+                    wins, losses, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', 0, 'arena', 0, 0, ?, ?)
+                """,
+                (
+                    f"precon-{idx}",
+                    owner,
+                    f"preconslug{idx}",
+                    f"precon-aid-{idx}",
+                    f"id-precon-{idx}",
+                    f"lh-precon-{idx}",
+                    f"Precon Deck {idx}",
+                    "explorer" if idx == 0 else "standard",
+                    json.dumps(main),
+                    now - idx,
+                    now - idx,
+                ),
+            )
+
+    # Running init_db() deduplicates duplicate (owner, arena_deck_id) rows, repoints revisions,
+    # and recreates the partial unique index idx_synced_decks_owner_arena_id.
+    profiles.init_db()
+    with db.get_db() as conn:
+        idx_row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_synced_decks_owner_arena_id'"
+        ).fetchone()
+        assert idx_row is not None
+        keep_rows = conn.execute("SELECT id FROM synced_decks WHERE arena_deck_id = 'keep-1'").fetchall()
+        assert len(keep_rows) == 1
+        survivor_id = keep_rows[0]["id"]
+        rev_row = conn.execute(
+            "SELECT deck_id FROM deck_revisions WHERE changes_summary = 'dup test'"
+        ).fetchone()
+        assert rev_row["deck_id"] == survivor_id
+
+    # 2. Full Arena sync with active_arena_deck_ids excluding 'gone-1' archives 'gone-1'
+    sync2 = client.post(
+        "/v1/sync/push",
+        headers=_auth_header(PATRON_KEY),
+        json={
+            "full_arena_sync": True,
+            "active_arena_deck_ids": ["keep-1", *[f"precon-aid-{i}" for i in range(18)]],
+            "decks": [
+                {
+                    "arena_deck_id": "keep-1",
+                    "deck_identity": "id-keep-1",
+                    "name": "Active Red",
+                    "format": "standard",
+                    "main": [{"name": "Mountain", "count": 60}],
+                }
+            ],
+        },
+    )
+    assert sync2.status_code == 200
+
+    me = client.get("/v1/profile/me", headers=_auth_header(PATRON_KEY)).json()
+    assert me["profile"]["constructed_rank"] == "Platinum 2"
+    assert me["profile"]["limited_rank"] == "Bronze 4"
+
+    # Banlist alert should NOT fire for unplayed precons (Karn precon) when active decks exist
+    assert me["banlist_alerts"] == []
+
+    by_name = {d["name"]: d for d in me["decks"]}
+    assert by_name["Active Red"]["deck_bucket"] == "active"
+    assert by_name["Active Red"]["in_arena"] is True
+    assert by_name["Deleted From Arena"]["deck_bucket"] == "archived"
+    assert by_name["Deleted From Arena"]["in_arena"] is False
+    assert by_name["Draft Deck"]["deck_bucket"] == "limited"
+    assert by_name["Precon Deck 0"]["deck_bucket"] == "unplayed_arena"
+    assert me["deck_counts"]["active"] == 1
+    assert me["deck_counts"]["archived"] == 1
+    assert me["deck_counts"]["limited"] == 1
+
+
+def test_strategic_llm_prefers_litellm_env_before_router_fallback(site, monkeypatch) -> None:
+    _client, _db, _app, profiles = site
+    state = sys.modules["state"]
+    state.router.providers = []
+
+    captured: list[dict[str, Any]] = []
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": '{"diagnosis": "litellm ok"}'}}]}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, json: dict[str, Any], headers: dict[str, str], timeout: float):
+            captured.append({"url": url, "json": json, "headers": headers})
+            return FakeResp()
+
+    monkeypatch.setenv("LITELLM_URL", "http://10.0.0.10:8444")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-litellm-test")
+    monkeypatch.setattr(profiles.httpx, "AsyncClient", FakeAsyncClient)
+
+    out = asyncio.run(profiles._call_strategic_llm("sys", "usr"))
+    assert out == '{"diagnosis": "litellm ok"}'
+    assert captured[0]["url"] == "http://10.0.0.10:8444/v1/chat/completions"
+    assert captured[0]["headers"]["Authorization"] == "Bearer sk-litellm-test"
+    assert captured[0]["json"]["extra_body"]["thinking_token_budget"] == 1536
+
+    # Non-200 from LITELLM_URL falls back cleanly to state.router
+    providers = sys.modules["providers"]
+    fallback_urls: list[str] = []
+
+    class _RouterResp:
+        def __init__(self, status_code: int, payload: dict[str, Any]):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class FallbackClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, json: dict[str, Any], headers: dict[str, str], timeout: float):
+            fallback_urls.append(url)
+            if "10.0.0.10:8444" in url:
+                return _RouterResp(503, {})
+            return _RouterResp(200, {"choices": [{"message": {"content": '{"diagnosis": "fallback ok"}'}}]})
+
+    state.router.providers = [
+        providers.Provider(
+            name="coach-fallback",
+            base_url="https://fallback.example.test/v1",
+            api_key="sk-fallback",
+            models=["current"],
+        )
+    ]
+    monkeypatch.setattr(profiles.httpx, "AsyncClient", FallbackClient)
+    fallback_out = asyncio.run(profiles._call_strategic_llm("sys", "usr"))
+    assert fallback_out == '{"diagnosis": "fallback ok"}'
+    assert len(fallback_urls) == 2
+    assert "10.0.0.10:8444" in fallback_urls[0]
+    assert "fallback.example.test" in fallback_urls[1]

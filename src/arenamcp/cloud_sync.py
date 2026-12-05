@@ -81,14 +81,20 @@ def hash_arena_account_id(raw_account_id: str | None) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def _current_arena_account_hash(arena_account_id: str | None = None) -> str:
-    """Resolve the active Arena account hash without leaking raw Wizards IDs."""
+def _current_arena_account_raw(arena_account_id: str | None = None) -> str:
+    """Resolve the active raw Wizards account ID, if available."""
     raw = str(arena_account_id or "").strip()
     if not raw:
         with contextlib.suppress(Exception):
             from arenamcp.log_utils import get_local_player_id
 
             raw = str(get_local_player_id() or "").strip()
+    return raw
+
+
+def _current_arena_account_hash(arena_account_id: str | None = None) -> str:
+    """Resolve the active Arena account hash without leaking raw Wizards IDs."""
+    raw = _current_arena_account_raw(arena_account_id)
     return hash_arena_account_id(raw) if raw else ""
 
 
@@ -434,6 +440,13 @@ def _serialize_decks(decks: Any, database: Any = None) -> tuple[list[dict[str, A
             ident = rec.identity() if callable(getattr(rec, "identity", None)) else ""
         if not name or name.startswith("?=?Loc/") or not main:
             continue
+        fmt_norm = " ".join(fmt.replace("_", " ").replace("-", " ").lower().split())
+        name_low = name.strip().casefold()
+        if any(tok in fmt_norm for tok in ("limited", "draft", "sealed")) or name_low in {
+            "draft deck",
+            "sealed deck",
+        }:
+            continue
         main_conv = _convert_pairs(main)
         if not main_conv:
             continue
@@ -458,6 +471,8 @@ def push_sync_payload(
     ranks: dict[str, Any] | None = None,
     collection_payload: dict[str, Any] | None = None,
     decks: Any = None,
+    full_arena_sync: bool = False,
+    active_arena_deck_ids: list[str] | None = None,
     arena_account_id: str | None = None,
     database: Any = None,
     license_key: str | None = None,
@@ -468,12 +483,33 @@ def push_sync_payload(
     payload: dict[str, Any] = {}
     catalog: list[dict[str, Any]] = []
     acct_raw = str(arena_account_id or "").strip()
-    if not acct_raw and matches:
-        for m in matches:
-            cand = m.get("local_account_id") if isinstance(m, dict) else getattr(m, "local_account_id", "")
-            if cand:
-                acct_raw = str(cand).strip()
-                break
+    has_live_log_or_lib = bool(
+        ranks or decks or (collection_payload and collection_payload.get("ok") is True)
+    )
+    if not acct_raw:
+        cur_raw = _current_arena_account_raw()
+        match_accts: list[str] = []
+        if matches:
+            for m in matches:
+                cand = (
+                    m.get("local_account_id") if isinstance(m, dict) else getattr(m, "local_account_id", "")
+                )
+                c_str = str(cand or "").strip()
+                if c_str and c_str not in match_accts:
+                    match_accts.append(c_str)
+        if has_live_log_or_lib:
+            if cur_raw:
+                acct_raw = cur_raw
+            elif len(match_accts) == 1:
+                acct_raw = match_accts[0]
+        elif matches:
+            for m in reversed(matches):
+                cand = (
+                    m.get("local_account_id") if isinstance(m, dict) else getattr(m, "local_account_id", "")
+                )
+                if cand:
+                    acct_raw = str(cand).strip()
+                    break
     acct_hash = hash_arena_account_id(acct_raw) if acct_raw else _current_arena_account_hash()
     if acct_hash:
         payload["arena_account_id"] = acct_hash
@@ -490,6 +526,10 @@ def push_sync_payload(
         if deck_list:
             payload["decks"] = deck_list
         catalog.extend(deck_cat)
+    clean_active_ids = [str(x).strip() for x in (active_arena_deck_ids or []) if str(x).strip()]
+    if full_arena_sync and clean_active_ids:
+        payload["full_arena_sync"] = True
+        payload["active_arena_deck_ids"] = clean_active_ids
     if catalog:
         deduped: dict[str, dict[str, Any]] = {}
         for item in catalog:
@@ -526,35 +566,106 @@ def _cache_replay_mode(mode: Any) -> None:
             settings.set("replay_mode", val)
 
 
-def _latest_rank_snapshot() -> dict[str, Any] | None:
+def _resolve_log_path() -> Any:
+    from pathlib import Path
+
+    env_path = os.environ.get("MTGA_LOG_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    from arenamcp.watcher import _default_log_path
+
+    return Path(_default_log_path())
+
+
+def _latest_rank_snapshot(
+    log_path: Any = None,
+    *,
+    expected_account_id: str | None = None,
+) -> dict[str, Any] | None:
     try:
         from pathlib import Path
 
         from arenamcp.ladder import RankLog
-        from arenamcp.watcher import _default_log_path
 
-        log_path = Path(_default_log_path())
-        if not log_path.exists():
+        path = Path(log_path) if log_path is not None else _resolve_log_path()
+        if not path.exists():
             return None
         rlog = RankLog()
-        while rlog.read(log_path):
+        while rlog.read(path):
             pass
-        return rlog.snapshot or None
+        exp = str(expected_account_id or "").strip()
+        observed = str(getattr(rlog, "_account_id", "") or "").strip()
+        if exp and observed and observed != exp:
+            return None
+        snap = dict(rlog.snapshot or {})
+        if not snap:
+            return None
+        # Arena protobuf omits enum 0 ("Bronze") when sending RankGetCombinedRankInfo
+        if not snap.get("constructedClass") and int(snap.get("constructedLevel") or 0) > 0:
+            snap["constructedClass"] = "Bronze"
+        if not snap.get("limitedClass") and int(snap.get("limitedLevel") or 0) > 0:
+            snap["limitedClass"] = "Bronze"
+        return snap
     except Exception:
         return None
 
 
-def sync_match_async(record: Any, rank_snapshot: dict[str, Any] | None = None) -> None:
+def sync_match_async(
+    record: Any,
+    rank_snapshot: dict[str, Any] | None = None,
+    *,
+    delay_s: float = 2.5,
+) -> None:
     """Fire-and-forget upload of a finished match and current rank snapshot."""
     if not is_cloud_sync_enabled() or not _license_key():
         return
+    rec_acct = str(
+        record.get("local_account_id")
+        if isinstance(record, dict)
+        else getattr(record, "local_account_id", "")
+    ).strip()
 
     def _work() -> None:
         with contextlib.suppress(Exception):
-            ranks = rank_snapshot if rank_snapshot is not None else _latest_rank_snapshot()
-            push_sync_payload(matches=[record], ranks=ranks)
+            ranks = rank_snapshot
+            if ranks is None:
+                cur_before = _current_arena_account_raw()
+                if not rec_acct or not cur_before or rec_acct == cur_before:
+                    if delay_s > 0:
+                        time.sleep(delay_s)
+                    cur_after = _current_arena_account_raw()
+                    if not rec_acct or not cur_after or rec_acct == cur_after:
+                        ranks = _latest_rank_snapshot(expected_account_id=rec_acct or cur_after or None)
+            push_sync_payload(
+                matches=[record],
+                ranks=ranks,
+                arena_account_id=rec_acct or None,
+            )
 
     threading.Thread(target=_work, name="cloud-sync-match", daemon=True).start()
+
+
+def sync_rank_async(
+    rank_snapshot: dict[str, Any] | None = None,
+    *,
+    arena_account_id: str | None = None,
+) -> None:
+    """Fire-and-forget upload of the current ladder rank snapshot."""
+    if not is_cloud_sync_enabled() or not _license_key():
+        return
+    captured_acct = str(arena_account_id or "").strip() or _current_arena_account_raw()
+
+    def _work() -> None:
+        with contextlib.suppress(Exception):
+            ranks = (
+                rank_snapshot
+                if rank_snapshot is not None
+                else _latest_rank_snapshot(expected_account_id=captured_acct or None)
+            )
+            if ranks:
+                push_sync_payload(ranks=ranks, arena_account_id=captured_acct or None)
+
+    threading.Thread(target=_work, name="cloud-sync-rank", daemon=True).start()
 
 
 def upload_replay(
@@ -625,17 +736,24 @@ def sync_collection_and_decks_async(
     *,
     collection_payload: dict[str, Any] | None = None,
     decks: Any = None,
+    full_arena_sync: bool = False,
+    active_arena_deck_ids: list[str] | None = None,
+    arena_account_id: str | None = None,
 ) -> None:
     """Fire-and-forget upload of owned cards, wildcards, and Arena deck library."""
     if not is_cloud_sync_enabled() or not _license_key():
         return
+    captured_acct = str(arena_account_id or "").strip() or _current_arena_account_raw()
 
     def _work() -> None:
         with contextlib.suppress(Exception):
             push_sync_payload(
                 collection_payload=collection_payload,
                 decks=decks,
-                ranks=_latest_rank_snapshot(),
+                full_arena_sync=full_arena_sync,
+                active_arena_deck_ids=active_arena_deck_ids,
+                arena_account_id=captured_acct or None,
+                ranks=_latest_rank_snapshot(expected_account_id=captured_acct or None),
             )
 
     threading.Thread(target=_work, name="cloud-sync-library", daemon=True).start()
@@ -669,14 +787,55 @@ def backfill_from_local(
     ranks = _latest_rank_snapshot()
     if not matches and not decks and not ranks:
         return {"ok": True, "skipped": True}
-    return push_sync_payload(
-        matches=matches or None,
-        ranks=ranks,
-        decks=decks or None,
-        license_key=license_key,
-        base_url=base_url,
-        opener=opener,
-    )
+
+    cur_raw = _current_arena_account_raw()
+    by_acct: dict[str, list[Any]] = {}
+    for m in matches:
+        acct = str(
+            (m.get("local_account_id") if isinstance(m, dict) else getattr(m, "local_account_id", "")) or ""
+        ).strip()
+        by_acct.setdefault(acct, []).append(m)
+
+    named_accts = [a for a in by_acct if a]
+    unattributed = by_acct.pop("", [])
+    if unattributed and (not named_accts or (cur_raw and named_accts == [cur_raw])):
+        by_acct.setdefault(cur_raw, []).extend(unattributed)
+
+    results: list[dict[str, Any]] = []
+    for acct_id, acct_matches in by_acct.items():
+        if acct_id == cur_raw:
+            continue
+        results.append(
+            push_sync_payload(
+                matches=acct_matches,
+                arena_account_id=acct_id or None,
+                license_key=license_key,
+                base_url=base_url,
+                opener=opener,
+            )
+        )
+
+    cur_matches = by_acct.get(cur_raw, [])
+    if cur_matches or decks or ranks:
+        results.append(
+            push_sync_payload(
+                matches=cur_matches or None,
+                ranks=ranks,
+                decks=decks or None,
+                arena_account_id=cur_raw or None,
+                license_key=license_key,
+                base_url=base_url,
+                opener=opener,
+            )
+        )
+
+    if not results:
+        return {"ok": True, "skipped": True}
+    if len(results) == 1:
+        return results[0]
+    merged = dict(results[-1])
+    merged["ok"] = all(bool(r.get("ok")) for r in results)
+    return merged
 
 
 def backfill_on_startup_async(delay_s: float = 4.0) -> None:

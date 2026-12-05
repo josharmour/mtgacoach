@@ -1166,9 +1166,229 @@ dialog#link-account-dialog::backdrop {
 }
 
 .modifications-panel {
-    margin-top: 18px;
+    margin-top: 0;
+    margin-bottom: 18px;
+    border-color: var(--accent);
     display: grid;
     gap: 12px;
+}
+
+#detail-modifications-panel {
+    margin-top: 16px;
+}
+
+.decks-table-wrapper {
+    overflow-x: auto;
+    overflow-y: visible;
+    max-block-size: none;
+}
+
+@media (min-width: 860px) {
+    .decks-table-wrapper {
+        overflow: visible;
+    }
+}
+
+.decks-table-wrapper .data-table th,
+.decks-table-wrapper .data-table td {
+    padding: 10px 10px;
+}
+
+.decks-table-wrapper tbody tr:nth-child(n + 3):nth-last-child(-n + 2) .row-menu-pop {
+    top: auto;
+    bottom: calc(100% + 4px);
+}
+
+.deck-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px 14px;
+    margin: 12px 0;
+}
+
+.deck-bucket-pills .pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.deck-bucket-pills .pill-btn[hidden] {
+    display: none;
+}
+
+.pill-count {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(128, 128, 128, 0.22);
+    font-size: 0.72rem;
+    font-weight: 700;
+}
+
+.pill-btn[aria-pressed="true"] .pill-count {
+    background: rgba(0, 0, 0, 0.18);
+}
+
+.deck-search-input {
+    min-width: 180px;
+    max-width: 260px;
+    width: auto;
+    padding: 6px 10px;
+    font-size: 0.84rem;
+}
+
+.deck-title-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px;
+}
+
+.deck-meta-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.deck-meta-line .badge {
+    margin-left: 0;
+}
+
+.deck-status-chip {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--rule);
+    background: var(--bg-3);
+    font-size: 0.72rem;
+    color: var(--faint);
+    white-space: nowrap;
+}
+
+.deck-status-chip.queued {
+    border-color: var(--good);
+    color: var(--good);
+    background: rgba(127, 176, 105, 0.12);
+}
+
+.deck-status-chip.archived {
+    border-color: var(--warn);
+    color: var(--warn);
+}
+
+.compact-actions {
+    flex-wrap: nowrap;
+    align-items: center;
+    white-space: nowrap;
+}
+
+@container (width < 640px) {
+    .compact-actions {
+        flex-wrap: wrap;
+        white-space: normal;
+    }
+    .row-menu-pop {
+        left: 0;
+        right: auto;
+    }
+}
+
+.row-menu {
+    position: relative;
+}
+
+.row-menu > summary {
+    list-style: none;
+}
+
+.row-menu > summary::-webkit-details-marker {
+    display: none;
+}
+
+.row-menu-btn {
+    min-inline-size: 32px;
+    text-align: center;
+    font-weight: 700;
+}
+
+.row-menu-pop {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    min-width: 156px;
+    padding: 4px;
+    border-radius: 8px;
+    border: 1px solid var(--rule);
+    background: var(--bg-2);
+    box-shadow: var(--shadow);
+    display: grid;
+    gap: 2px;
+    z-index: 30;
+}
+
+.row-menu-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 0.82rem;
+    cursor: pointer;
+    text-decoration: none;
+}
+
+.row-menu-item:hover {
+    background: var(--bg-3);
+    color: var(--accent);
+    text-decoration: none;
+}
+
+.row-menu-item.danger {
+    color: #e67e67;
+}
+
+.row-menu-item.danger:hover {
+    background: rgba(179, 84, 63, 0.16);
+    color: #f4b8aa;
+}
+
+.builder-header {
+    display: grid;
+    gap: 12px;
+    margin-bottom: 14px;
+}
+
+.builder-mode-pills {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 6px;
+    width: 100%;
+}
+
+.mode-card-btn {
+    display: grid;
+    gap: 2px;
+    text-align: left;
+    padding: 9px 13px;
+}
+
+.mode-title {
+    font-size: 0.9rem;
+    font-weight: 700;
+}
+
+.mode-sub {
+    font-size: 0.75rem;
+    font-weight: 400;
+    opacity: 0.82;
 }
 
 .modifications-panel[hidden] {
@@ -1272,11 +1492,7 @@ dialog#link-account-dialog::backdrop {
     background: rgba(212, 161, 60, 0.1);
 }
 
-.builder-mode-pills {
-    display: inline-flex;
-    flex-wrap: wrap;
-    gap: 4px;
-}
+/* builder mode pills styled above in Deck Builder v2 */
 
 .builder-mode-panel[hidden] {
     display: none;

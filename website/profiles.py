@@ -13,6 +13,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import uuid
@@ -197,6 +198,7 @@ def init_db() -> None:
                 sync_to_arena_status TEXT NOT NULL DEFAULT '',
                 sync_to_arena_error TEXT NOT NULL DEFAULT '',
                 sync_requested_at REAL,
+                in_arena INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
@@ -305,6 +307,47 @@ def init_db() -> None:
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(synced_decks)").fetchall()}
         if "list_hash" not in cols:
             conn.execute("ALTER TABLE synced_decks ADD COLUMN list_hash TEXT NOT NULL DEFAULT ''")
+        if "in_arena" not in cols:
+            conn.execute("ALTER TABLE synced_decks ADD COLUMN in_arena INTEGER NOT NULL DEFAULT 1")
+        dup_groups = conn.execute(
+            """
+            SELECT owner, arena_deck_id
+            FROM synced_decks
+            WHERE arena_deck_id != ''
+            GROUP BY owner, arena_deck_id
+            HAVING COUNT(*) > 1
+            """
+        ).fetchall()
+        for dg in dup_groups:
+            group_rows = conn.execute(
+                """
+                SELECT id FROM synced_decks
+                WHERE owner = ? AND arena_deck_id = ?
+                ORDER BY (wins + losses) DESC, updated_at DESC, id ASC
+                """,
+                (dg["owner"], dg["arena_deck_id"]),
+            ).fetchall()
+            if len(group_rows) < 2:
+                continue
+            survivor_id = str(group_rows[0]["id"])
+            dup_ids = [str(r["id"]) for r in group_rows[1:]]
+            d_ph = ",".join("?" for _ in dup_ids)
+            conn.execute(
+                f"UPDATE deck_revisions SET deck_id = ? WHERE owner = ? AND deck_id IN ({d_ph})",
+                (survivor_id, dg["owner"], *dup_ids),
+            )
+            conn.execute(
+                f"UPDATE synced_decks SET parent_deck_id = ? WHERE parent_deck_id IN ({d_ph})",
+                (survivor_id, *dup_ids),
+            )
+            conn.execute(f"DELETE FROM synced_decks WHERE id IN ({d_ph})", tuple(dup_ids))
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_synced_decks_owner_arena_id
+                ON synced_decks(owner, arena_deck_id)
+                WHERE arena_deck_id != ''
+            """
+        )
         cat_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(card_catalog_cache)").fetchall()}
         if "color_identity" not in cat_cols:
             conn.execute("ALTER TABLE card_catalog_cache ADD COLUMN color_identity TEXT NOT NULL DEFAULT ''")
@@ -839,18 +882,6 @@ def _check_deck_ai_rate_limit(owner: str, *, limit: int = 10, window_s: float = 
 
 async def _call_strategic_llm(system_prompt: str, user_prompt: str) -> Optional[str]:
     """Call strategic LLM (thinking ON, background.deck_study, 1536t budget). Fails open to None."""
-    router_obj = getattr(state, "provider_router", None) or getattr(state, "router", None)
-    if router_obj is None:
-        return None
-    provider = None
-    if hasattr(router_obj, "select_provider"):
-        provider = router_obj.select_provider("current")
-    if provider is None:
-        providers_list = getattr(router_obj, "providers", None) or []
-        provider = next((p for p in providers_list if getattr(p, "available", True)), None)
-    if provider is None:
-        return None
-
     body: dict[str, Any] = {
         "model": "current",
         "messages": [
@@ -865,8 +896,54 @@ async def _call_strategic_llm(system_prompt: str, user_prompt: str) -> Optional[
             "thinking_token_budget": 1536,
         },
     }
+
+    litellm_url = os.environ.get("LITELLM_URL", "").strip()
+    if litellm_url:
+        base = litellm_url.rstrip("/")
+        if not base.endswith("/v1"):
+            base = f"{base}/v1"
+        headers = {"Content-Type": "application/json"}
+        litellm_key = os.environ.get("LITELLM_MASTER_KEY", "").strip()
+        if litellm_key:
+            headers["Authorization"] = f"Bearer {litellm_key}"
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(
+                    f"{base}/chat/completions",
+                    json=body,
+                    headers=headers,
+                    timeout=25.0,
+                )
+            if getattr(resp, "status_code", 0) == 200:
+                data = resp.json()
+                choices = data.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    if isinstance(content, str) and content.strip():
+                        return content.strip()
+            else:
+                logger.warning(
+                    "Strategic deck LiteLLM HTTP %s; falling back to router",
+                    getattr(resp, "status_code", 0),
+                )
+        except Exception as exc:
+            logger.warning("Strategic deck LiteLLM request failed: %s", exc)
+
+    router_obj = getattr(state, "provider_router", None) or getattr(state, "router", None)
+    if router_obj is None:
+        return None
+    provider = None
+    if hasattr(router_obj, "select_provider"):
+        provider = router_obj.select_provider("current")
+    if provider is None:
+        providers_list = getattr(router_obj, "providers", None) or []
+        provider = next((p for p in providers_list if getattr(p, "available", True)), None)
+    if provider is None:
+        return None
+
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=25.0) as client:
             if hasattr(provider, "forward_chat"):
                 resp = await provider.forward_chat(body, client)
             else:
@@ -881,7 +958,7 @@ async def _call_strategic_llm(system_prompt: str, user_prompt: str) -> Optional[
                     f"{base_url}/chat/completions",
                     json=body,
                     headers=headers,
-                    timeout=45.0,
+                    timeout=25.0,
                 )
         if getattr(resp, "status_code", 0) != 200:
             return None
@@ -911,7 +988,11 @@ async def _run_deck_ai_sync(fn, *args, **kwargs):
 
     def _llm_complete_fn(sys_p: str, usr_p: str, **_opts: Any) -> Optional[str]:
         fut = asyncio.run_coroutine_threadsafe(_invoke(sys_p, usr_p), loop)
-        return fut.result(timeout=60.0)
+        try:
+            return fut.result(timeout=65.0)
+        except Exception as exc:
+            logger.warning("Strategic deck LLM worker future failed: %s", exc)
+            return None
 
     return await asyncio.to_thread(fn, *args, llm_complete_fn=_llm_complete_fn, **kwargs)
 
@@ -1739,10 +1820,19 @@ def _deck_row_to_dict(
     ap_total = ap_wins + ap_losses
     lh = _deck_row_list_hash(row)
     c_name = str(canonical_info.get("canonical_name") or "").strip() if canonical_info else ""
+    try:
+        in_arena_val = bool(int(row["in_arena"])) if row["in_arena"] is not None else True
+    except (KeyError, IndexError, TypeError, ValueError):
+        in_arena_val = True
+    fmt_low = str(row["format"] or "").strip().lower()
+    name_low = str(row["name"] or "").strip().lower()
+    is_limited_event = fmt_low == "limited" or name_low in {"draft deck", "sealed deck"}
     deck_dict: dict[str, Any] = {
         "id": row["id"],
         "slug": row["slug"],
         "arena_deck_id": row["arena_deck_id"] or "",
+        "in_arena": in_arena_val,
+        "is_limited_event": is_limited_event,
         "deck_identity": row["deck_identity"] or "",
         "list_hash": lh,
         "name": row["name"],
@@ -1803,6 +1893,67 @@ def _deck_row_to_dict(
             deck_dict, collection or {}, wildcards or {}, catalog_rarities
         )
     return deck_dict
+
+
+def _classify_and_sort_owner_decks(
+    decks: list[dict[str, Any]],
+    *,
+    catalog_by_name: Optional[dict[str, dict[str, Any]]] = None,
+) -> tuple[list[dict[str, Any]], dict[str, int], list[dict[str, Any]]]:
+    """Tag each owner deck into active/unplayed_arena/limited/archived, sort, and scope banlist alerts."""
+    counts = {
+        "active": 0,
+        "unplayed_arena": 0,
+        "limited": 0,
+        "archived": 0,
+        "limited_or_archived": 0,
+        "total": len(decks),
+    }
+    for d in decks:
+        if d.get("is_limited_event"):
+            bucket = "limited"
+        elif d.get("source") == "arena" and not d.get("in_arena", True):
+            bucket = "archived"
+        elif (
+            d.get("source") != "arena"
+            or d.get("sync_to_arena_status") in {"pending", "synced"}
+            or int(d.get("games") or 0) > 0
+            or bool((d.get("revision_progression") or {}).get("has_progression"))
+        ):
+            bucket = "active"
+        else:
+            bucket = "unplayed_arena"
+        d["deck_bucket"] = bucket
+        d["is_active_deck"] = bucket == "active"
+        counts[bucket] += 1
+        if bucket in ("limited", "archived"):
+            counts["limited_or_archived"] += 1
+
+    bucket_rank = {"active": 0, "unplayed_arena": 1, "limited": 2, "archived": 3}
+    sorted_decks = sorted(
+        decks,
+        key=lambda d: (
+            bucket_rank.get(str(d.get("deck_bucket") or "unplayed_arena"), 9),
+            0 if d.get("sync_to_arena_status") == "pending" else 1,
+            -int(d.get("games") or 0),
+            -float(d.get("updated_at") or 0.0),
+        ),
+    )
+
+    active_for_alerts = [d for d in sorted_decks if d["deck_bucket"] == "active"]
+    unplayed_for_alerts = [d for d in sorted_decks if d["deck_bucket"] == "unplayed_arena"]
+    if active_for_alerts:
+        alert_candidates = active_for_alerts
+    elif len(unplayed_for_alerts) <= 15:
+        alert_candidates = unplayed_for_alerts
+    else:
+        alert_candidates = []
+    banlist_alerts = (
+        deck_rules.build_banlist_alerts(alert_candidates, catalog_by_name=catalog_by_name)
+        if alert_candidates
+        else []
+    )
+    return sorted_decks, counts, banlist_alerts
 
 
 def _summarize_match_window(
@@ -2181,7 +2332,9 @@ def _build_profile_summary(conn, owner: str, *, include_private_replays: bool = 
                 community_summary=comm_by_hash.get(_deck_row_list_hash(r)),
             )
         )
-    banlist_alerts = deck_rules.build_banlist_alerts(decks, catalog_by_name=catalog_by_name)
+    decks, deck_counts, banlist_alerts = _classify_and_sort_owner_decks(
+        decks, catalog_by_name=catalog_by_name
+    )
 
     constructed_label = format_rank_label(
         prof.get("constructed_rank_class", ""),
@@ -2247,6 +2400,7 @@ def _build_profile_summary(conn, owner: str, *, include_private_replays: bool = 
             ],
         },
         "decks": decks,
+        "deck_counts": deck_counts,
         "banlist_alerts": banlist_alerts,
         "recent_matches": recent_matches,
         "linked_accounts": list_linked_accounts(conn, owner),
@@ -2472,6 +2626,7 @@ def _upsert_deck_record(
     queue_for_arena: bool = False,
     deck_id: Optional[str] = None,
     clear_empty_meta: bool = True,
+    mark_in_arena: bool = False,
 ) -> str:
     now = time.time()
     enriched = _enrich_piles_from_catalog(conn, piles)
@@ -2489,7 +2644,12 @@ def _upsert_deck_record(
         ).fetchone()
     elif arena_deck_id:
         existing = conn.execute(
-            "SELECT * FROM synced_decks WHERE owner = ? AND arena_deck_id = ?",
+            """
+            SELECT * FROM synced_decks
+            WHERE owner = ? AND arena_deck_id = ?
+            ORDER BY (wins + losses) DESC, updated_at DESC, id ASC
+            LIMIT 1
+            """,
             (owner, arena_deck_id),
         ).fetchone()
 
@@ -2499,18 +2659,20 @@ def _upsert_deck_record(
     comp_json = json.dumps(enriched.get("companion") or [])
     list_hash = _deck_identity_from_piles(enriched)
 
-    if existing is not None:
-        sync_status = "pending" if queue_for_arena else existing["sync_to_arena_status"]
-        sync_ts = now if queue_for_arena else existing["sync_requested_at"]
-        resolved_public = existing["is_public"] if is_public is None else (1 if is_public else 0)
-        resolved_arch = clean_arch if clear_empty_meta else (clean_arch or existing["archetype"])
-        resolved_desc = clean_desc if clear_empty_meta else (clean_desc or existing["description"])
+    def _update_existing_row(row_obj: Any) -> str:
+        sync_status = "pending" if queue_for_arena else row_obj["sync_to_arena_status"]
+        sync_ts = now if queue_for_arena else row_obj["sync_requested_at"]
+        resolved_public = row_obj["is_public"] if is_public is None else (1 if is_public else 0)
+        resolved_arch = clean_arch if clear_empty_meta else (clean_arch or row_obj["archetype"])
+        resolved_desc = clean_desc if clear_empty_meta else (clean_desc or row_obj["description"])
         conn.execute(
             """
             UPDATE synced_decks
             SET name = ?, format = ?, deck_identity = ?, list_hash = ?, archetype = ?, colors = ?, description = ?,
                 main_json = ?, sideboard_json = ?, commander_json = ?, companion_json = ?,
-                is_public = ?, sync_to_arena_status = ?, sync_requested_at = ?, updated_at = ?
+                is_public = ?, sync_to_arena_status = ?, sync_requested_at = ?,
+                in_arena = CASE WHEN ? THEN 1 ELSE in_arena END,
+                updated_at = ?
             WHERE id = ? AND owner = ?
             """,
             (
@@ -2519,7 +2681,7 @@ def _upsert_deck_record(
                 ident,
                 list_hash,
                 resolved_arch,
-                clean_colors or existing["colors"],
+                clean_colors or row_obj["colors"],
                 resolved_desc,
                 main_json,
                 side_json,
@@ -2528,52 +2690,71 @@ def _upsert_deck_record(
                 resolved_public,
                 sync_status,
                 sync_ts,
+                1 if mark_in_arena else 0,
                 now,
-                existing["id"],
+                row_obj["id"],
                 owner,
             ),
         )
         _ensure_canonical_deck(conn, list_hash, clean_name, owner, now)
-        return str(existing["id"])
+        return str(row_obj["id"])
+
+    if existing is not None:
+        return _update_existing_row(existing)
 
     new_id = uuid.uuid4().hex
     slug = secrets.token_urlsafe(8).replace("-", "").replace("_", "")[:10]
     if not slug:
         slug = new_id[:10]
     initial_public = 1 if (default_public if is_public is None else is_public) else 0
-    conn.execute(
-        """
-        INSERT INTO synced_decks (
-            id, owner, slug, arena_deck_id, deck_identity, list_hash, name, format, archetype, colors, description,
-            main_json, sideboard_json, commander_json, companion_json, is_public, source, parent_deck_id,
-            sync_to_arena_status, sync_requested_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            new_id,
-            owner,
-            slug,
-            arena_deck_id,
-            ident,
-            list_hash,
-            clean_name,
-            clean_fmt,
-            clean_arch,
-            clean_colors,
-            clean_desc,
-            main_json,
-            side_json,
-            cmd_json,
-            comp_json,
-            initial_public,
-            source,
-            parent_deck_id,
-            "pending" if queue_for_arena else "",
-            now if queue_for_arena else None,
-            now,
-            now,
-        ),
-    )
+    try:
+        conn.execute(
+            """
+            INSERT INTO synced_decks (
+                id, owner, slug, arena_deck_id, deck_identity, list_hash, name, format, archetype, colors, description,
+                main_json, sideboard_json, commander_json, companion_json, is_public, source, parent_deck_id,
+                sync_to_arena_status, sync_requested_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                new_id,
+                owner,
+                slug,
+                arena_deck_id,
+                ident,
+                list_hash,
+                clean_name,
+                clean_fmt,
+                clean_arch,
+                clean_colors,
+                clean_desc,
+                main_json,
+                side_json,
+                cmd_json,
+                comp_json,
+                initial_public,
+                source,
+                parent_deck_id,
+                "pending" if queue_for_arena else "",
+                now if queue_for_arena else None,
+                now,
+                now,
+            ),
+        )
+    except sqlite3.IntegrityError:
+        if arena_deck_id:
+            raced = conn.execute(
+                """
+                SELECT * FROM synced_decks
+                WHERE owner = ? AND arena_deck_id = ?
+                ORDER BY (wins + losses) DESC, updated_at DESC, id ASC
+                LIMIT 1
+                """,
+                (owner, arena_deck_id),
+            ).fetchone()
+            if raced is not None:
+                return _update_existing_row(raced)
+        raise
     _ensure_canonical_deck(conn, list_hash, clean_name, owner, now)
     return new_id
 
@@ -3641,40 +3822,48 @@ async def api_sync_push(request: Request):
             c_raw = ranks.get("constructed") if isinstance(ranks.get("constructed"), dict) else ranks
             l_raw = ranks.get("limited") if isinstance(ranks.get("limited"), dict) else ranks
 
-            if isinstance(c_raw, dict) and (c_raw.get("rank_class") or c_raw.get("constructedClass")):
-                cls = str(c_raw.get("rank_class") or c_raw.get("constructedClass") or "")[:32]
+            if isinstance(c_raw, dict):
                 tier = _safe_int(c_raw.get("tier") or c_raw.get("constructedLevel"), 0)
-                step = _safe_int(c_raw.get("step") or c_raw.get("constructedStep"), 0)
-                pct = _safe_opt_float(c_raw.get("mythic_pct", c_raw.get("constructedPercentile")))
-                place = _safe_opt_int(c_raw.get("mythic_place", c_raw.get("constructedLeaderboardPlace")))
-                score = compute_rank_score(cls, tier, step, pct, place)
-                conn.execute(
-                    """
-                    UPDATE player_profiles
-                    SET constructed_rank_class = ?, constructed_rank_tier = ?, constructed_rank_step = ?,
-                        constructed_mythic_pct = ?, constructed_mythic_place = ?, constructed_rank_score = ?,
-                        updated_at = ?
-                    WHERE owner = ?
-                    """,
-                    (cls, tier, step, pct, place, score, now, owner),
-                )
-            if isinstance(l_raw, dict) and (l_raw.get("rank_class") or l_raw.get("limitedClass")):
-                cls = str(l_raw.get("rank_class") or l_raw.get("limitedClass") or "")[:32]
+                cls = str(c_raw.get("rank_class") or c_raw.get("constructedClass") or "").strip()[:32]
+                if not cls and tier > 0:
+                    cls = "Bronze"
+                if cls:
+                    step = _safe_int(c_raw.get("step") or c_raw.get("constructedStep"), 0)
+                    pct = _safe_opt_float(c_raw.get("mythic_pct", c_raw.get("constructedPercentile")))
+                    place = _safe_opt_int(
+                        c_raw.get("mythic_place", c_raw.get("constructedLeaderboardPlace"))
+                    )
+                    score = compute_rank_score(cls, tier, step, pct, place)
+                    conn.execute(
+                        """
+                        UPDATE player_profiles
+                        SET constructed_rank_class = ?, constructed_rank_tier = ?, constructed_rank_step = ?,
+                            constructed_mythic_pct = ?, constructed_mythic_place = ?, constructed_rank_score = ?,
+                            updated_at = ?
+                        WHERE owner = ?
+                        """,
+                        (cls, tier, step, pct, place, score, now, owner),
+                    )
+            if isinstance(l_raw, dict):
                 tier = _safe_int(l_raw.get("tier") or l_raw.get("limitedLevel"), 0)
-                step = _safe_int(l_raw.get("step") or l_raw.get("limitedStep"), 0)
-                pct = _safe_opt_float(l_raw.get("mythic_pct", l_raw.get("limitedPercentile")))
-                place = _safe_opt_int(l_raw.get("mythic_place", l_raw.get("limitedLeaderboardPlace")))
-                score = compute_rank_score(cls, tier, step, pct, place)
-                conn.execute(
-                    """
-                    UPDATE player_profiles
-                    SET limited_rank_class = ?, limited_rank_tier = ?, limited_rank_step = ?,
-                        limited_mythic_pct = ?, limited_mythic_place = ?, limited_rank_score = ?,
-                        updated_at = ?
-                    WHERE owner = ?
-                    """,
-                    (cls, tier, step, pct, place, score, now, owner),
-                )
+                cls = str(l_raw.get("rank_class") or l_raw.get("limitedClass") or "").strip()[:32]
+                if not cls and tier > 0:
+                    cls = "Bronze"
+                if cls:
+                    step = _safe_int(l_raw.get("step") or l_raw.get("limitedStep"), 0)
+                    pct = _safe_opt_float(l_raw.get("mythic_pct", l_raw.get("limitedPercentile")))
+                    place = _safe_opt_int(l_raw.get("mythic_place", l_raw.get("limitedLeaderboardPlace")))
+                    score = compute_rank_score(cls, tier, step, pct, place)
+                    conn.execute(
+                        """
+                        UPDATE player_profiles
+                        SET limited_rank_class = ?, limited_rank_tier = ?, limited_rank_step = ?,
+                            limited_mythic_pct = ?, limited_mythic_place = ?, limited_rank_score = ?,
+                            updated_at = ?
+                        WHERE owner = ?
+                        """,
+                        (cls, tier, step, pct, place, score, now, owner),
+                    )
 
         # 3. Collection & wildcards
         col = body.get("collection")
@@ -3866,8 +4055,45 @@ async def api_sync_push(request: Request):
                     default_public=owner_default_public,
                     source="arena",
                     clear_empty_meta=False,
+                    mark_in_arena=True,
                 )
                 counts["decks"] += 1
+
+        if body.get("full_arena_sync") is True:
+            active_ids: set[str] = set()
+            for x in (body.get("active_arena_deck_ids") or [])[:500]:
+                sx = str(x or "").strip()[:120]
+                if sx:
+                    active_ids.add(sx)
+            if isinstance(decks_in, list):
+                for d in decks_in[:MAX_DECKS_PER_SYNC]:
+                    if isinstance(d, dict):
+                        aid_d = str(d.get("arena_deck_id") or d.get("deck_id") or "").strip()[:120]
+                        if aid_d:
+                            active_ids.add(aid_d)
+            if active_ids:
+                a_ph = ",".join("?" for _ in active_ids)
+                a_tuple = tuple(active_ids)
+                conn.execute(
+                    f"""
+                    UPDATE synced_decks
+                    SET in_arena = 1
+                    WHERE owner = ? AND source = 'arena' AND arena_deck_id IN ({a_ph})
+                    """,
+                    (owner, *a_tuple),
+                )
+                conn.execute(
+                    f"""
+                    UPDATE synced_decks
+                    SET in_arena = 0
+                    WHERE owner = ?
+                      AND source = 'arena'
+                      AND arena_deck_id != ''
+                      AND sync_to_arena_status != 'pending'
+                      AND arena_deck_id NOT IN ({a_ph})
+                    """,
+                    (owner, *a_tuple),
+                )
 
         refresh_owner_deck_stats(conn, owner)
 
@@ -3986,9 +4212,16 @@ async def api_my_decks(request: Request):
                     community_summary=comm_by_hash.get(_deck_row_list_hash(r)),
                 )
             )
-        banlist_alerts = deck_rules.build_banlist_alerts(decks, catalog_by_name=catalog_by_name)
+        decks, deck_counts, banlist_alerts = _classify_and_sort_owner_decks(
+            decks, catalog_by_name=catalog_by_name
+        )
     return JSONResponse(
-        {"ok": True, "decks": decks, "banlist_alerts": banlist_alerts},
+        {
+            "ok": True,
+            "decks": decks,
+            "deck_counts": deck_counts,
+            "banlist_alerts": banlist_alerts,
+        },
         headers={"Cache-Control": "no-store"},
     )
 
@@ -4182,6 +4415,7 @@ async def api_update_deck(request: Request, deck_id: str):
             colors=str(body.get("colors", existing["colors"])),
             description=str(body.get("description", existing["description"])),
             is_public=bool(body.get("is_public", existing["is_public"])),
+            source=str(existing["source"] or "arena"),
             queue_for_arena=bool(body.get("queue_for_arena", False)),
         )
         if "name" in body and next_name != old_name:
@@ -4572,6 +4806,7 @@ async def api_apply_deck_modifications(request: Request, deck_id: str):
             colors=str(existing["colors"] or ""),
             description=str(existing["description"] or ""),
             is_public=bool(existing["is_public"]),
+            source=str(existing["source"] or "arena"),
             queue_for_arena=bool(body.get("queue_for_arena", True)),
             clear_empty_meta=False,
         )

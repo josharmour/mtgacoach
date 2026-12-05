@@ -179,7 +179,9 @@ class _DeckLibraryMixin:
 
             cloud_sync.sync_collection_and_decks_async(
                 collection_payload=collection_payload,
-                decks=library,
+                decks=bridge_decks if bridge_decks else library,
+                full_arena_sync=bool(bridge_decks),
+                active_arena_deck_ids=list(bridge_decks.keys()) if bridge_decks else None,
             )
         except Exception as error:
             logger.debug("Cloud deck sync skipped: %s", error)

@@ -173,31 +173,36 @@ def test_profile_renders_four_tabs_banlist_banner_and_three_builder_modes(site) 
     assert 'id="panel-leaderboard" aria-labelledby="tab-leaderboard" hidden="until-found"' in html
 
     # Version bump on assets
-    assert "/static/css/profile.css?v=10" in html
-    assert "/static/js/profile.js?v=10" in html
+    assert "/static/css/profile.css?v=11" in html
+    assert "/static/js/profile.js?v=11" in html
 
     # Banlist banner hidden when 0 alerts
     assert re.search(r'<div id="banlist-alert-banner"[^>]*\bhidden\b', html)
 
-    # Upgraded My Decks table + inline modifications panel
+    # Upgraded My Decks table + top-mounted inline modifications panel + deck filter bar
     for col in (
         "Deck",
-        "Format",
-        "Legality &amp; Health",
-        "Record &amp; Form",
-        "Wildcard Cost",
-        "Arena Sync",
+        "Legality",
+        "Record",
+        "Wildcards",
         "Actions",
     ):
         assert f"<th>{col}</th>" in html
+    assert html.index('id="modifications-panel"') < html.index('id="my-decks-table"')
+    assert 'data-deck-filter="active"' in html
+    assert 'data-deck-filter="unplayed_arena"' in html
+    assert 'data-deck-filter="archived"' in html
+    assert 'data-deck-filter="all"' in html
     for elem_id in (
         "modifications-panel",
+        "mod-edit-manual-btn",
         "mod-goal",
         "mod-owned-only",
         "mod-run-btn",
         "mod-diagnosis",
         "mod-list",
         "mod-apply-btn",
+        "my-decks-search",
     ):
         assert f'id="{elem_id}"' in html
 
@@ -270,8 +275,8 @@ def test_deck_detail_renders_legality_pill_progression_and_owner_vs_non_owner_ac
     owner_minsc = client.get(f"/decks/{minsc_slug}")
     assert owner_minsc.status_code == 200
     _assert_csp_clean(owner_minsc)
-    assert "/static/css/profile.css?v=10" in owner_minsc.text
-    assert "/static/js/profile.js?v=10" in owner_minsc.text
+    assert "/static/css/profile.css?v=11" in owner_minsc.text
+    assert "/static/js/profile.js?v=11" in owner_minsc.text
     assert 'id="detail-legality-pill"' in owner_minsc.text
     assert "Legal</span>" in owner_minsc.text
     assert 'id="detail-revision-progression"' in owner_minsc.text
@@ -333,6 +338,8 @@ def test_static_assets_serve_200_and_js_css_invariants(site) -> None:
         ".mod-card",
         ".builder-mode-pills",
         ".brew-finish-bar",
+        ".deck-filter-bar",
+        ".row-menu-pop",
     ):
         assert selector in css_text
 
