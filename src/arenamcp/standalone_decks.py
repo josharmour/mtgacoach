@@ -80,6 +80,39 @@ def _call_prepare_playbook(
 class _DeckLibraryMixin:
     _deck_library: dict[str, Any]
     _deck_analysis_running: set[str]
+    _IDLE_SWEEP_MAX_DECKS = 5
+    _IDLE_SWEEP_UNPLAYED_FALLBACK = 3
+    _IDLE_PREP_FAILURE_BASE_S = 300.0
+    _IDLE_PREP_FAILURE_MAX_S = 21600.0
+    _IDLE_PREP_MAX_FAILURES = 3
+
+    def _idle_prep_failures_map(self) -> dict[str, tuple[int, float]]:
+        return self.__dict__.setdefault("_deck_prep_failures", {})
+
+    def _idle_prep_blocked(self, identity: str) -> bool:
+        if not identity or not isinstance(identity, str):
+            return False
+        entry = self._idle_prep_failures_map().get(identity)
+        if not entry:
+            return False
+        fail_count, retry_after = entry
+        return fail_count >= self._IDLE_PREP_MAX_FAILURES or time.monotonic() < retry_after
+
+    def _record_idle_prep_failure(self, identity: str) -> None:
+        if not identity or not isinstance(identity, str):
+            return
+        failures = self._idle_prep_failures_map()
+        prev_count, _ = failures.get(identity, (0, 0.0))
+        fail_count = prev_count + 1
+        delay = min(
+            self._IDLE_PREP_FAILURE_BASE_S * (2 ** (fail_count - 1)),
+            self._IDLE_PREP_FAILURE_MAX_S,
+        )
+        failures[identity] = (fail_count, time.monotonic() + delay)
+
+    def _clear_idle_prep_failure(self, identity: str) -> None:
+        if identity and isinstance(identity, str):
+            self._idle_prep_failures_map().pop(identity, None)
 
     # -- listing ---------------------------------------------------------------
 
@@ -702,28 +735,35 @@ class _DeckLibraryMixin:
         ):
             return
         state = record.game_state()
-        self._deck_prep_identity = record.identity()
-        if self._has_complete_idle_playbook(record) or cancel.is_set():
+        identity = record.identity()
+        self._deck_prep_identity = identity
+        if (
+            self._has_complete_idle_playbook(record)
+            or self._idle_prep_blocked(identity)
+            or cancel.is_set()
+        ):
             return
         try:
             playbook = self._prepare_playbook_with_study(state, cancel=cancel)
         except Exception:
             if cancel.is_set() or self._deck_library_in_match():
                 return
+            self._record_idle_prep_failure(identity)
             raise
         if playbook is not None and not cancel.is_set() and not self._deck_library_in_match():
+            self._clear_idle_prep_failure(identity)
             if getattr(playbook, "study_withheld", False):
                 logger.info("Pre-match playbook built for %s (study withheld)", record.name)
             else:
                 logger.info("Pre-match playbook ready for %s", record.name)
 
     def _build_missing_playbooks(self, cancel: threading.Event) -> None:
-        """Idle sweep (Q3 2026-11): one thinking playbook per deck without one.
+        """Idle sweep (Q3 2026-11): one thinking playbook per recent deck without one.
 
         Builds used to start only when a match began — 37-89 s in on the Mac —
         so early turns ran on generic heuristics or waited on a compact build.
-        After the selected deck is warm this walks every other complete deck
-        without an idle-mode playbook, most recently played first, one at a
+        After the selected deck is warm this walks up to the most recently played
+        (or winning-recommended) decks without an idle-mode playbook, one at a
         time (they share the model server), and stops at once when a match
         starts or the worker is cancelled.
         """
@@ -745,12 +785,22 @@ class _DeckLibraryMixin:
         records.sort(key=lambda record: record.last_played, reverse=True)
         if winning_id:
             records.sort(key=lambda record: record.deck_id != winning_id)
-        for record in records:
+        recent = [r for r in records if r.last_played or (winning_id and r.deck_id == winning_id)]
+        candidates = (
+            recent[: self._IDLE_SWEEP_MAX_DECKS]
+            if recent
+            else records[: self._IDLE_SWEEP_UNPLAYED_FALLBACK]
+        )
+        for record in candidates:
             if cancel.is_set() or self._deck_library_in_match():
                 return
             state = record.game_state()
             identity = record.identity()
-            if not identity or self._has_complete_idle_playbook(record):
+            if (
+                not identity
+                or self._has_complete_idle_playbook(record)
+                or self._idle_prep_blocked(identity)
+            ):
                 continue
             try:
                 playbook = self._prepare_playbook_with_study(state, cancel=cancel)
@@ -759,6 +809,7 @@ class _DeckLibraryMixin:
                         return
                     continue
                 if not cancel.is_set() and not self._deck_library_in_match():
+                    self._clear_idle_prep_failure(identity)
                     if getattr(playbook, "study_withheld", False):
                         logger.info("Idle playbook built for %s (study withheld)", record.name)
                     else:
@@ -766,6 +817,7 @@ class _DeckLibraryMixin:
             except Exception as error:
                 if cancel.is_set() or self._deck_library_in_match():
                     return
+                self._record_idle_prep_failure(identity)
                 logger.warning("Idle playbook for %s failed: %s", record.name, error)
 
     def _poll_deck_preparation(self, idle: bool, state: dict | None = None) -> None:
@@ -853,6 +905,7 @@ class _DeckLibraryMixin:
             )
 
         try:
+            self._clear_idle_prep_failure(record.identity())
             playbook = self._prepare_playbook_with_study(
                 record.game_state(),
                 refresh=refresh,
@@ -861,6 +914,7 @@ class _DeckLibraryMixin:
             if playbook is None:
                 raise ValueError("Deck preparation paused for active play")
             coach.save_deck_strategy(playbook)
+            self._clear_idle_prep_failure(record.identity())
             payload = {
                 "deck_id": record.deck_id,
                 "identity": record.identity(),

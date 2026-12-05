@@ -236,9 +236,11 @@ def playbook_response_format(catalog: dict[int, dict], commanders: list[int]) ->
 
     card = {"type": "integer", "enum": sorted(catalog)}
     mechanism_id = {"type": "string", "enum": [f"engine_{i}" for i in range(1, 7)]}
-    roles = obj({str(gid): text(240) for gid in catalog}, [str(gid) for gid in commanders])
-    roles["minProperties"] = 1
-    roles["maxProperties"] = 10
+    required_roles = [str(gid) for gid in dict.fromkeys(commanders) if gid in catalog]
+    roles = obj({str(gid): text(240) for gid in catalog}, required_roles)
+    if catalog:
+        roles["minProperties"] = max(1, len(required_roles))
+        roles["maxProperties"] = min(len(catalog), max(10, len(required_roles)))
     schema = obj(
         {
             "archetype": text(160),

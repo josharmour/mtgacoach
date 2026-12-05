@@ -816,3 +816,102 @@ def test_manual_build_yields_before_server_if_match_begins_during_input(
     assert "active play" in result["error"] or "changed during analysis" in result["error"]
     backend.complete.assert_not_called()
     assert not coach._playbook_cache
+
+
+def test_idle_sweep_caps_to_recent_decks(library):
+    """Libraries with 100+ decks only auto-warm the top 5 recently played decks (or 3 if none played)."""
+    from arenamcp.deck_library import DeckRecord
+
+    records = {
+        f"p{i}": DeckRecord(
+            f"p{i}",
+            f"Played-{i}",
+            main=[(100 + i, 60)],
+            last_played=f"2026-11-{10 + i:02d}",
+        )
+        for i in range(1, 9)
+    }
+    for j in range(1, 5):
+        records[f"u{j}"] = DeckRecord(f"u{j}", f"Unplayed-{j}", main=[(200 + j, 60)], last_played="")
+
+    coach = SweepCoach()
+    lib = library(coach, log_decks=records)
+    lib._build_missing_playbooks(threading.Event())
+    # Top 5 most recently played only (Played-8 down to Played-4); never Played-1..3 or Unplayed-*.
+    assert coach.prepared == ["Played-8", "Played-7", "Played-6", "Played-5", "Played-4"]
+
+    # Control: when no decks have last_played, warm at most 3 unplayed decks.
+    unplayed_only = {
+        f"u{j}": DeckRecord(f"u{j}", f"Deck-{j:02d}", main=[(300 + j, 60)], last_played="")
+        for j in range(1, 7)
+    }
+    coach2 = SweepCoach()
+    lib2 = library(coach2, log_decks=unplayed_only)
+    lib2._build_missing_playbooks(threading.Event())
+    assert coach2.prepared == ["Deck-01", "Deck-02", "Deck-03"]
+
+
+def test_idle_prep_backs_off_on_failure_and_ignores_cancellation(library, monkeypatch):
+    """Repeated errors back off and cap at 3 attempts; match cancellations do not count."""
+    from arenamcp.deck_library import DeckRecord
+
+    records = {
+        "bad": DeckRecord("bad", "BrokenDeck", main=[(100, 60)], last_played="2026-12-01"),
+        "ok": DeckRecord("ok", "GoodDeck", main=[(200, 60)], last_played="2026-11-30"),
+    }
+
+    now = [1000.0]
+    monkeypatch.setattr("arenamcp.standalone_decks.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("arenamcp.server.get_last_queue_selection", lambda: {"deck_id": "bad"})
+
+    class FailingCoach(SweepCoach):
+        def __init__(self) -> None:
+            super().__init__()
+            self.should_fail = True
+
+        def prepare_playbook(
+            self, state, backend=None, *, refresh=False, progress=None, cancel=None, in_match=None
+        ):
+            self.prepared.append(state["deck_name"])
+            if state["deck_name"] == "BrokenDeck" and self.should_fail:
+                raise RuntimeError("Unsatisfiable schema")
+            return FakePlaybook()
+
+    coach = FailingCoach()
+    lib = library(coach, log_decks=records)
+    lib.collect_decks()
+
+    # 1st failure: sweep skips BrokenDeck next poll while GoodDeck still warms.
+    lib._build_missing_playbooks(threading.Event())
+    assert coach.prepared == ["BrokenDeck", "GoodDeck"]
+
+    # Immediate re-poll (still within 300s backoff): BrokenDeck is skipped in both selected & sweep.
+    coach.prepared.clear()
+    lib._prepare_selected_deck(threading.Event())
+    lib._build_missing_playbooks(threading.Event())
+    assert "BrokenDeck" not in coach.prepared
+
+    # Advance past 1st (300s) and 2nd (600s) backoff windows to hit 3rd total failure, then verify permanent skip.
+    now[0] += 301.0
+    with pytest.raises(RuntimeError):
+        lib._prepare_selected_deck(threading.Event())
+    now[0] += 601.0
+    with pytest.raises(RuntimeError):
+        lib._prepare_selected_deck(threading.Event())
+    assert coach.prepared.count("BrokenDeck") == 2  # 2 retries after the initial failure above (=3 total)
+
+    # Even far in the future, >=3 failures keeps BrokenDeck blocked from automatic idle prep.
+    now[0] += 100000.0
+    coach.prepared.clear()
+    lib._prepare_selected_deck(threading.Event())
+    lib._build_missing_playbooks(threading.Event())
+    assert coach.prepared == ["GoodDeck"]
+
+    # Cancellation during idle prep is NOT recorded as a failure.
+    coach2 = FailingCoach()
+    lib2 = library(coach2, log_decks=records)
+    lib2.collect_decks()
+    cancel = threading.Event()
+    cancel.set()
+    lib2._prepare_selected_deck(cancel)
+    assert lib2._idle_prep_failures_map() == {}

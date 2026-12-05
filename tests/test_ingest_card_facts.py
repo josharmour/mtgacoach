@@ -586,3 +586,50 @@ def test_set_and_wanted_inventory_withhold_layout_only_front(ingest):
     cache._name_index["example front"]["layout"] = "normal"
     records, failures = ingest.build_work_list("wanted", None, cache, server, 15)
     assert not failures and [v["rules_hash"] for v in records] == [digest]
+
+
+def test_review_cards_are_skipped_by_default_and_retried_with_flag(
+    ingest, server, monkeypatch, tmp_path, capsys
+):
+    """Cards already marked 'review' on the server are skipped unless --retry-review is set."""
+    compiled: list[str] = []
+
+    def failing_fake(identifier, resolver, backend):
+        compiled.append(identifier)
+        return CompileResult(
+            identifier=str(identifier),
+            name=identifier,
+            rules_hash=_expected_hash(identifier),
+            status="needs_review",
+            problems=["oracle mismatch"],
+            record=_compiled_record(identifier, confidence="failed"),
+        )
+
+    out = tmp_path / "r"
+    scryfall = FakeScryfall({"Fury": "neo"})
+    assert _run(ingest, server, ["--set", "neo", "--out", str(out)], monkeypatch, fake=failing_fake, scryfall=scryfall) == 0
+    assert compiled == ["Fury"]
+    assert server.statuses() == {_expected_hash("Fury"): "review"}
+    capsys.readouterr()
+
+    # Second run without --retry-review makes 0 model calls and reports already_review_on_server == 1.
+    compiled.clear()
+    assert _run(ingest, server, ["--set", "neo", "--out", str(out)], monkeypatch, scryfall=scryfall) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["to_compile"] == 0
+    assert summary["already_review_on_server"] == 1
+    assert compiled == []
+
+    # Control: --retry-review DOES recompile the review card.
+    assert (
+        _run(
+            ingest,
+            server,
+            ["--set", "neo", "--out", str(out), "--retry-review"],
+            monkeypatch,
+            fake=failing_fake,
+            scryfall=scryfall,
+        )
+        == 0
+    )
+    assert compiled == ["Fury"]

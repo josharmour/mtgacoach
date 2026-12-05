@@ -343,16 +343,18 @@ def classify_work(
     out_dir: Path,
     server: CardFactsServer | None,
     log: Any,
+    *,
+    retry_review: bool = False,
 ) -> tuple[dict[str, str], dict[str, CardFacts]]:
     """Split the work list into what can be skipped and what must be compiled.
 
     Returns ``(server_statuses, cached_records)``:
 
     * ``server_statuses`` maps hash -> stored status for every hash the store
-      knows about (only ``ok`` ones are skipped; ``review``/``failed`` rows do
-      not serve customers and are worth refreshing).
+      knows about (``ok`` is always skipped; ``review`` is skipped unless
+      ``retry_review`` is True).
     * ``cached_records`` maps hash -> locally cached usable record for hashes
-      that are neither ok on the server nor missing locally; these are
+      that are neither skipped on the server nor missing locally; these are
       uploaded without a model call. A cached file is only trusted after it
       passes the same checks a fresh compile must pass — provenance (stamped
       hash and printed facts match the requested card) and the full F1
@@ -366,10 +368,11 @@ def classify_work(
     if server is not None and hashes:
         statuses = server.statuses(hashes)
 
+    skip_statuses = {"ok"} if retry_review else {"ok", "review"}
     cached: dict[str, CardFacts] = {}
     for item in work_items:
         digest = item["rules_hash"]
-        if statuses.get(digest) == "ok":
+        if statuses.get(digest) in skip_statuses:
             continue
         record = load_local_record(out_dir, digest)
         if record is None:
@@ -452,6 +455,7 @@ def run_job(
     batch_size: int,
     wanted_limit: int,
     dry_run: bool,
+    retry_review: bool = False,
     log: Any,
 ) -> dict[str, Any]:
     """Execute one ingest run and return its summary."""
@@ -462,6 +466,7 @@ def run_job(
         "dry_run": dry_run,
         "work_list": 0,
         "already_ok_on_server": 0,
+        "already_review_on_server": 0,
         "uploaded_from_cache": 0,
         "to_compile": 0,
         "compiled_ok": 0,
@@ -485,12 +490,16 @@ def run_job(
     )
     summary["unresolved_hashes"] += unresolved_hashes
 
-    statuses, cached = classify_work(work_items, out_dir, server, log)
+    statuses, cached = classify_work(work_items, out_dir, server, log, retry_review=retry_review)
+    skip_statuses = {"ok"} if retry_review else {"ok", "review"}
     summary["work_list"] = len(work_items)
     if server is None:
         log("no server configured; records will only be written locally")
     summary["already_ok_on_server"] = sum(
         1 for item in work_items if statuses.get(item["rules_hash"]) == "ok"
+    )
+    summary["already_review_on_server"] = sum(
+        1 for item in work_items if statuses.get(item["rules_hash"]) == "review"
     )
 
     uploader = Uploader(server, batch_size, summary, log)
@@ -501,9 +510,14 @@ def run_job(
     staged_cached = len(cached)
     for record in cached.values():
         uploader.stage(record)
+    to_compile = [
+        item
+        for item in work_items
+        if statuses.get(item["rules_hash"]) not in skip_statuses and item["rules_hash"] not in cached
+    ]
     if dry_run:
         summary["uploaded_from_cache"] = staged_cached
-        summary["to_compile"] = len(work_items) - summary["already_ok_on_server"] - len(cached)
+        summary["to_compile"] = len(to_compile)
         summary["seconds"] = round(time.monotonic() - started, 2)
         return summary
     if staged_cached and not uploader.flush_all():
@@ -514,11 +528,6 @@ def run_job(
         return summary
     summary["uploaded_from_cache"] = staged_cached
 
-    to_compile = [
-        item
-        for item in work_items
-        if statuses.get(item["rules_hash"]) != "ok" and item["rules_hash"] not in cached
-    ]
     summary["to_compile"] = len(to_compile)
     if not to_compile:
         summary["seconds"] = round(time.monotonic() - started, 2)
@@ -695,6 +704,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="plan the run (server reads allowed) but compile and upload nothing",
     )
+    parser.add_argument(
+        "--retry-review",
+        action="store_true",
+        help="recompile cards whose server status is 'review' instead of skipping them",
+    )
     args = parser.parse_args(argv)
     args.mode = "wanted" if args.wanted else ("set" if args.set_code else "all")
     return args
@@ -730,6 +744,7 @@ def main(
             batch_size=max(1, args.batch_size),
             wanted_limit=max(1, args.limit),
             dry_run=args.dry_run,
+            retry_review=args.retry_review,
             log=lambda message: print(message, file=sys.stderr),
         )
     except (IngestError, ServerError) as error:

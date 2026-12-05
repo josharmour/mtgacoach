@@ -473,3 +473,29 @@ def test_commander_playbook_rejects_invented_loyalty_activation(deck):
     response["card_roles"][str(gid)] = "Its -3 sacrifices a creature."
     with pytest.raises(ValueError, match="loyalty abilities"):
         DeckPlaybook.parse(json.dumps(response), catalog, [gid])
+
+
+def test_playbook_response_format_keeps_card_roles_satisfiable():
+    from arenamcp.deck_strategy import playbook_response_format
+
+    catalog = {gid: {"name": f"Card {gid}"} for gid in range(100, 190)}
+    # Control: 1 commander in a 90-card catalog preserves minProperties=1, maxProperties=10.
+    normal = playbook_response_format(catalog, [100])["json_schema"]["schema"]["properties"]["card_roles"]
+    assert normal["required"] == ["100"]
+    assert normal["minProperties"] == 1
+    assert normal["maxProperties"] == 10
+
+    # Reported case: >10 required commanders and a commander missing from catalog.
+    many_cmds = list(range(100, 185)) + [9999]
+    many = playbook_response_format(catalog, many_cmds)["json_schema"]["schema"]["properties"]["card_roles"]
+    assert "9999" not in many["required"]
+    assert len(many["required"]) == 85
+    assert many["minProperties"] == 85
+    assert many["maxProperties"] == 85
+    assert many["minProperties"] <= many["maxProperties"] <= len(many["properties"])
+
+    # Empty catalog omits minProperties/maxProperties rather than forcing >=1 on 0 keys.
+    empty = playbook_response_format({}, [100])["json_schema"]["schema"]["properties"]["card_roles"]
+    assert empty["required"] == []
+    assert "minProperties" not in empty
+    assert "maxProperties" not in empty
