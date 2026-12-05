@@ -1569,6 +1569,7 @@ class GREBridge:
         try:
             resp = self._send_safe({"action": "submit_x", "value": value})
             if resp.get("ok"):
+                self.invalidate_game_state_cache()
                 logger.info(f"GRE bridge submitted X value: {value} (type={resp.get('submitted_type', '?')})")
                 return True
             logger.warning(f"GRE bridge submit_x failed: {resp.get('error')}")

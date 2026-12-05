@@ -820,6 +820,7 @@ def build_pending_decision(
     resolve_prompt: Callable[[int], str] | None = None,
     resolve_player: Callable[[int], str] | None = None,
     mana_source_ids: frozenset[int] = frozenset(),
+    game_state: dict[str, Any] | None = None,
 ) -> PendingDecision | None:
     """Build a PendingDecision from a raw get_pending_actions() response.
 
@@ -860,11 +861,42 @@ def build_pending_decision(
     )
 
     if rtype in _CASTING_TYPES or request_class in _CASTING_TYPES:
-        options = tuple(
+        options_list = [
             DecisionOption(f"idx:{index}", _casting_label(action, resolve_instance), meta=dict(action))
             for index, action in enumerate(poll.get("actions") or [])
             if action.get("actionType") == "CastingTimeOption"
-        )
+        ]
+        if game_state and options_list:
+            from arenamcp.casting_options import extra_choose_x_for_actions
+
+            template_meta, extras = extra_choose_x_for_actions(
+                game_state,
+                (opt.meta for opt in options_list),
+                default_min=poll.get("numeric_min"),
+                default_max=poll.get("numeric_max"),
+                step=poll.get("numeric_step") or 1,
+                disallowed=poll.get("numeric_disallowed") or (),
+                disallow_even=bool(poll.get("numeric_disallow_even")),
+                disallow_odd=bool(poll.get("numeric_disallow_odd")),
+                default_source_id=int(poll.get("source_instance_id") or 0),
+                default_grp_id=int(poll.get("grp_id") or 0),
+                resolve_card=resolve_card,
+            )
+            if template_meta is not None:
+                for val in extras:
+                    options_list.append(
+                        DecisionOption(
+                            f"x:{val}",
+                            f"X = {val}",
+                            meta={
+                                **template_meta,
+                                "numericValue": val,
+                                "label": f"X = {val}",
+                                "submitVia": "submit_x",
+                            },
+                        )
+                    )
+        options = tuple(options_list)
         return (
             PendingDecision(
                 request_id,
@@ -3272,6 +3304,12 @@ def submit_option(
         return bool(
             bridge.submit_optional(first == "optional:accept", expected_request_id=decision.request_id)
         )
+    if first.startswith("x:") and decision.request_type == "CastingTimeOptions":
+        opt = decision.find(first)
+        val = (opt.meta or {}).get("numericValue") if opt is not None else None
+        if type(val) is not int:
+            return False
+        return bool(bridge.submit_x(val))
     if first.startswith("idx:"):
         # Identity travels with the index so a bridge that checks it (the
         # native Mac bridge) refuses a stale index instead of submitting

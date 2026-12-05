@@ -2153,21 +2153,35 @@ def _get_bridge_overlay(
     if not bridge_state:
         return overlay
 
-    bridge_turn_raw = bridge_state.get("turn") if isinstance(bridge_state.get("turn"), dict) else {}
-    # Windows puts the id at the top level, the Mac adapter inside "turn" (compared here
-    # only: the autopilot's window checks treat _bridge_game_state_id as authoritative).
-    bridge_gsid_raw = bridge_state.get("game_state_id")
-    if bridge_gsid_raw is None:
-        bridge_gsid_raw = bridge_turn_raw.get("game_state_id")
-    has_bridge_gsid = bridge_gsid_raw is not None and _coerce_int(bridge_gsid_raw, None) is not None
-    bridge_game_state_id = _coerce_int(bridge_gsid_raw, 0) or 0
     log_turn = _coerce_int(fallback_turn.get("turn_number"), 0) or 0
-    bridge_turn_num_raw = bridge_turn_raw.get("turn_number")
-    has_bridge_turn = bridge_turn_num_raw is not None and _coerce_int(bridge_turn_num_raw, None) is not None
-    bridge_turn = _coerce_int(bridge_turn_num_raw, 0) or 0
-    if (has_bridge_gsid and log_game_state_id and bridge_game_state_id < log_game_state_id) or (
-        has_bridge_turn and log_turn and bridge_turn < log_turn
-    ):
+
+    def _is_bridge_behind(state: dict[str, Any]) -> tuple[bool, dict[str, Any], int, int]:
+        turn_raw = state.get("turn") if isinstance(state.get("turn"), dict) else {}
+        # Windows puts the id at the top level, the Mac adapter inside "turn" (compared here
+        # only: the autopilot's window checks treat _bridge_game_state_id as authoritative).
+        gsid_raw = state.get("game_state_id")
+        if gsid_raw is None:
+            gsid_raw = turn_raw.get("game_state_id")
+        has_gsid = gsid_raw is not None and _coerce_int(gsid_raw, None) is not None
+        gsid = _coerce_int(gsid_raw, 0) or 0
+        turn_num_raw = turn_raw.get("turn_number")
+        has_turn = turn_num_raw is not None and _coerce_int(turn_num_raw, None) is not None
+        turn_num = _coerce_int(turn_num_raw, 0) or 0
+        behind = (has_gsid and log_game_state_id and gsid < log_game_state_id) or (
+            has_turn and log_turn and turn_num < log_turn
+        )
+        return bool(behind), turn_raw, gsid, turn_num
+
+    behind, bridge_turn_raw, bridge_game_state_id, bridge_turn = _is_bridge_behind(bridge_state)
+    if behind:
+        try:
+            refreshed = bridge.get_game_state(force=True)
+        except TypeError:
+            refreshed = None
+        if isinstance(refreshed, dict) and refreshed and refreshed.get("ok") is not False:
+            bridge_state = refreshed
+            behind, bridge_turn_raw, bridge_game_state_id, bridge_turn = _is_bridge_behind(bridge_state)
+    if behind:
         logger.debug(
             "Bridge state behind the log (gameStateId %s < %s, turn %s vs %s); keeping the log's board",
             bridge_game_state_id,

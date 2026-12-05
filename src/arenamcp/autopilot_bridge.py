@@ -2941,7 +2941,7 @@ class _BridgeSubmitMixin:
             from arenamcp.decisions import build_pending_decision, submit_option
             from arenamcp.play_safety import filter_play_options
 
-            decision = build_pending_decision(pending)
+            decision = build_pending_decision(pending, game_state=game_state)
             if decision is not None:
                 decision = filter_play_options(decision, game_state)
                 selected, reason = casting_fallback_choice(decision, game_state)

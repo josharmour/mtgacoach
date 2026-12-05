@@ -512,3 +512,163 @@ def test_other_native_errors_are_not_reclassified_as_missing_state():
         "ok": False,
         "error": "getter failed",
     }
+
+
+def _dual_state_probe(
+    current_id: int,
+    current_lands: int,
+    latest_id: int | None,
+    latest_lands: int,
+    *,
+    latest_total_override: int | None = None,
+    fail_latest: bool = False,
+):
+    """Probe mock supporting separate CurrentGameState and LatestGameState."""
+    local = player(1, local=True, life=25)
+    opp = player(2, life=20)
+
+    def make_zones(land_count: int) -> dict[str, Any]:
+        lands = [card(800 + i, grp=65385, cardTypes_=[enum("Land")]) for i in range(land_count)]
+        return {
+            "Battlefield": zone(31, "Battlefield", *lands),
+            "Stack": zone(28, "Stack"),
+            "LocalHand": zone(33, "Hand"),
+            "OpponentHand": zone(34, "Hand"),
+            "LocalGraveyard": zone(35, "Graveyard"),
+            "OpponentGraveyard": zone(36, "Graveyard"),
+            "Exile": zone(37, "Exile"),
+            "Command": zone(38, "Command"),
+            "LocalLibrary": zone(39, "Library", card_ids=[1, 2]),
+            "OpponentLibrary": zone(40, "Library", card_ids=[3, 4]),
+        }
+
+    current_zones = make_zones(current_lands)
+    latest_zones = make_zones(latest_lands)
+    if latest_total_override is not None:
+        latest_zones["Battlefield"]["TotalCardCount"] = latest_total_override
+
+    cur_node = state_node(77)
+    lat_node = state_node(88) if latest_id is not None else None
+    mgr = game_manager(77)
+    batches: list[list[dict]] = []
+
+    def send(command: dict, timeout: float | None) -> dict:
+        ops = command["ops"]
+        batches.append(ops)
+        state_member = ops[1]["member"]
+        if state_member == "LatestGameState" and fail_latest:
+            return {"ok": False, "error": "LatestGameState transient error"}
+        active_node = lat_node if state_member == "LatestGameState" else cur_node
+        active_zones = latest_zones if state_member == "LatestGameState" else current_zones
+        active_id = (latest_id or 0) if state_member == "LatestGameState" else current_id
+
+        results: list[Any] = []
+        objects: list[Any] = []
+        for op in ops:
+            kind = op["op"]
+            if kind == "find":
+                results.append(mgr)
+                objects.append(mgr)
+                continue
+            target_idx = op.get("target", {}).get("ref")
+            target = objects[target_idx] if target_idx is not None and target_idx < len(objects) else None
+            member = op.get("member", "")
+            if kind == "get" and target is None:
+                if not op.get("optional"):
+                    return {"ok": False, "error": "ref does not name an object result", "results": results}
+                results.append(None)
+                objects.append(None)
+                continue
+            if target is mgr:
+                if member == state_member:
+                    results.append(active_node)
+                    objects.append(active_node)
+                elif member == "LatestGameState":
+                    results.append(lat_node)
+                    objects.append(lat_node)
+                else:
+                    results.append(None)
+                    objects.append(None)
+                continue
+            if target is lat_node and member == "Id":
+                results.append(latest_id)
+                objects.append(None)
+                continue
+            if target is active_node:
+                if member in active_zones:
+                    z = active_zones[member]
+                    results.append(z)
+                    objects.append(z)
+                elif member == "Players":
+                    p = listing(local, opp)
+                    results.append(p)
+                    objects.append(p)
+                elif member == "Id":
+                    results.append(active_id)
+                    objects.append(None)
+                elif member == "GameWideTurn":
+                    results.append(10)
+                    objects.append(None)
+                elif member == "CurrentPhase":
+                    results.append(enum("Main1"))
+                    objects.append(None)
+                elif member == "CurrentStep":
+                    results.append(enum("None"))
+                    objects.append(None)
+                elif member == "Stage":
+                    results.append(enum("Play"))
+                    objects.append(None)
+                elif member in ("ActivePlayer", "DecidingPlayer"):
+                    p_ref = {"$c": "GreClient.Rules.MtgPlayer", "$h": 201}
+                    results.append(p_ref)
+                    objects.append(p_ref)
+                else:
+                    results.append(None)
+                    objects.append(None)
+                continue
+            if isinstance(target, dict) and member == "TotalCardCount":
+                results.append(target.get("TotalCardCount"))
+                objects.append(None)
+                continue
+            results.append(None)
+            objects.append(None)
+        return {"ok": True, "results": results}
+
+    return send, batches
+
+
+def test_fetch_game_state_promotes_newer_latest_game_state():
+    send, batches = _dual_state_probe(current_id=236, current_lands=5, latest_id=244, latest_lands=84)
+    response = fetch_game_state(send, None)
+    assert response["ok"] is True
+    assert response["turn"]["game_state_id"] == 244
+    assert len(response["zones"]["battlefield"]["cards"]) == 84
+    assert len(batches) == 2
+
+
+@pytest.mark.parametrize("latest_id", [None, 230, 236])
+def test_fetch_game_state_skips_latest_when_not_newer(latest_id):
+    send, batches = _dual_state_probe(current_id=236, current_lands=5, latest_id=latest_id, latest_lands=84)
+    response = fetch_game_state(send, None)
+    assert response["ok"] is True
+    assert response["turn"]["game_state_id"] == 236
+    assert len(response["zones"]["battlefield"]["cards"]) == 5
+    assert len(batches) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"latest_total_override": 99},
+        {"fail_latest": True},
+    ],
+)
+def test_fetch_game_state_falls_back_to_current_when_latest_unusable(kwargs):
+    send, batches = _dual_state_probe(
+        current_id=236, current_lands=5, latest_id=244, latest_lands=84, **kwargs
+    )
+    response = fetch_game_state(send, None)
+    assert response["ok"] is True
+    assert response["turn"]["game_state_id"] == 236
+    assert len(response["zones"]["battlefield"]["cards"]) == 5
+    assert len(batches) == 2

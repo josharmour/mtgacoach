@@ -1366,12 +1366,22 @@ class RulesEngine:
             max_x = min(max_x, int(numeric.get("maxValue")))
         except (TypeError, ValueError):
             pass
-        max_x = min(max(max_x, min_x), min_x + 20)
+        capped_max_x = min(max(max_x, min_x), min_x + 20)
+        base_values = list(range(min_x, capped_max_x + 1))
+        from arenamcp.casting_options import extra_choose_x_values
         from arenamcp.play_safety import useful_tutor_x, x_choice_reason
+
+        values = base_values + extra_choose_x_values(
+            game_state,
+            existing_values=base_values,
+            min_value=min_x,
+            max_value=max(max_x, min_x),
+            card=card,
+        )
 
         return [
             f"X = {value}"
-            for value in range(min_x, max_x + 1)
+            for value in values
             if useful_tutor_x(game_state, card or {}, value)
             and not (card and x_choice_reason(game_state, card, value))
         ] or ["No useful X values"]

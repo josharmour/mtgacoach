@@ -5387,7 +5387,11 @@ class AutopilotEngine(
         return bool(self._safe_default_blocks(state, pending, accepted))
 
     def _cancel_on_request_change(
-        self, decision: Any, fp: Any, cancel: threading.Event
+        self,
+        decision: Any,
+        fp: Any,
+        cancel: threading.Event,
+        game_state: dict[str, Any] | None = None,
     ) -> Callable[[], None]:
         """Set ``cancel`` once the bridge shows a different request than ``decision``.
 
@@ -5409,6 +5413,7 @@ class AutopilotEngine(
                     mana_source_ids=frozenset(
                         o.meta["instanceId"] for o in decision.options if o.meta.get("hasteRelayMana")
                     ),
+                    game_state=game_state,
                 )
             except Exception:
                 return
@@ -5799,7 +5804,10 @@ class AutopilotEngine(
 
         mana_source_ids = haste_relay_mana_sources(game_state)
         decision = build_pending_decision(
-            poll, resolve_instance=_resolve_instance, mana_source_ids=mana_source_ids
+            poll,
+            resolve_instance=_resolve_instance,
+            mana_source_ids=mana_source_ids,
+            game_state=game_state,
         )
         from arenamcp.card_name_choice import is_card_name_request
 
@@ -5949,7 +5957,7 @@ class AutopilotEngine(
         corr_id = f"req_{uuid.uuid4().hex[:12]}"
         cancel = threading.Event()
         cancel._cancel_source = "request_changed"
-        unwatch = self._cancel_on_request_change(decision, fp, cancel)
+        unwatch = self._cancel_on_request_change(decision, fp, cancel, game_state=game_state)
         set_cancel = getattr(self._planner, "set_decision_cancel_event", None)
         set_corr = getattr(self._planner, "set_decision_correlation_id", None)
         if callable(set_cancel):
@@ -6006,7 +6014,10 @@ class AutopilotEngine(
         try:
             fresh_poll = self._gre_bridge.get_pending_actions() or {}
             fresh_decision = build_pending_decision(
-                fresh_poll, resolve_instance=_resolve_instance, mana_source_ids=mana_source_ids
+                fresh_poll,
+                resolve_instance=_resolve_instance,
+                mana_source_ids=mana_source_ids,
+                game_state=game_state,
             )
         except Exception as exc:
             logger.info("typed-decision: cannot revalidate request after planning: %s", exc)
@@ -6308,7 +6319,7 @@ class AutopilotEngine(
             return True
         if decision.request_type in {"OptionalAction", "CastingTimeOptions"}:
             latest = self._gre_bridge.get_pending_actions() or {}
-            current = build_pending_decision(latest)
+            current = build_pending_decision(latest, game_state=game_state)
             if current is None or current.request_id != decision.request_id:
                 self._request_tracker.observe(decision_fingerprint(current) if current else None)
                 self._state = AutopilotState.IDLE

@@ -482,3 +482,86 @@ def test_windows_board_response_contains_its_own_state_id():
         "private static JObject SerializeZones", 1
     )[0]
     assert '["game_state_id"] = gs.Id' in handler
+
+
+class _RefreshingDummyBridge:
+    connected = True
+
+    def __init__(self, cached: dict, forced: dict):
+        self._cached = cached
+        self._forced = forced
+        self.calls: list[bool] = []
+
+    def get_game_state(self, force: bool = False) -> dict:
+        self.calls.append(force)
+        return self._forced if force else self._cached
+
+
+def test_stale_cached_bridge_refreshes_with_force_and_overlays(monkeypatch):
+    cached = {
+        "ok": True,
+        "turn": {"turn_number": 10, "phase": "Main1", "active_player": 2, "game_state_id": 236},
+        "players": [{"seat_id": 1, "life_total": 25}, {"seat_id": 2, "life_total": 20}],
+        "zones": {
+            "battlefield": {
+                "total_count": 5,
+                "cards": [{"instance_id": i, "grp_id": 1002} for i in range(5)],
+            },
+            "local_hand": {"total_count": 0, "cards": []},
+            "stack": {"total_count": 0, "cards": []},
+        },
+    }
+    fresh_cards = [{"instance_id": 800 + i, "grp_id": 1002} for i in range(84)]
+    forced = {
+        "ok": True,
+        "turn": {"turn_number": 10, "phase": "Main1", "active_player": 2, "game_state_id": 244},
+        "players": [{"seat_id": 1, "life_total": 25}, {"seat_id": 2, "life_total": 20}],
+        "zones": {
+            "battlefield": {"total_count": 84, "cards": fresh_cards},
+            "local_hand": {"total_count": 0, "cards": []},
+            "stack": {"total_count": 0, "cards": []},
+        },
+    }
+    bridge = _RefreshingDummyBridge(cached, forced)
+    monkeypatch.setattr(gre_bridge_module, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(server_module, "enrich_with_oracle_text", _fake_enrich_with_oracle_text)
+
+    log_turn = {
+        "turn_number": 10,
+        "active_player": 2,
+        "priority_player": 1,
+        "phase": "Phase_Main1",
+        "step": "",
+    }
+    overlay = server_module._get_bridge_overlay(log_turn, [], {}, 1, 2, log_game_state_id=244)
+
+    assert bridge.calls == [False, True]
+    assert "_bridge_state_stale" not in overlay
+    assert overlay["_bridge_visible_game_state_id"] == 244
+    assert len(overlay["battlefield"]) == 84
+
+
+def test_still_stale_bridge_after_force_refresh_stays_marked_stale(monkeypatch):
+    cached = {
+        **_STALE_MAC_BRIDGE,
+        "turn": {"turn_number": 10, "phase": "Main1", "active_player": 2, "game_state_id": 236},
+    }
+    forced = {
+        **_STALE_MAC_BRIDGE,
+        "turn": {"turn_number": 10, "phase": "Main1", "active_player": 2, "game_state_id": 237},
+    }
+    bridge = _RefreshingDummyBridge(cached, forced)
+    monkeypatch.setattr(gre_bridge_module, "get_bridge", lambda: bridge)
+
+    log_turn = {
+        "turn_number": 10,
+        "active_player": 2,
+        "priority_player": 1,
+        "phase": "Phase_Main1",
+        "step": "",
+    }
+    overlay = server_module._get_bridge_overlay(log_turn, [], {}, 1, 2, log_game_state_id=244)
+
+    assert bridge.calls == [False, True]
+    assert overlay.get("_bridge_state_stale") is True
+    assert "battlefield" not in overlay

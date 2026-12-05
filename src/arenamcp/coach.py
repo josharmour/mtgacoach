@@ -1917,11 +1917,13 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
     def _resolve_modal_legal_actions(self, game_state: dict[str, Any]) -> list[str]:
         """Resolve bridge CastingTimeOption modal entries to readable legal actions."""
         bridge_actions = game_state.get("_bridge_actions") or []
-        modal_actions: list[tuple[int, str]] = []
+        modal_actions: list[tuple[int, int, str]] = []
+        casting_entries: list[dict[str, Any]] = []
 
         for ba in bridge_actions:
             if ba.get("actionType") != "CastingTimeOption":
                 continue
+            casting_entries.append(ba)
             kind = ba.get("choiceKind", "")
             opt_idx = ba.get("optionIndex", 0)
             grp_id = ba.get("grpId", 0)
@@ -1938,21 +1940,37 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                     )
                 except Exception:
                     label = f"Mode {opt_idx + 1}"
-                modal_actions.append((opt_idx, f"Mode {opt_idx}: {label}"))
+                modal_actions.append((0, int(opt_idx), f"Mode {opt_idx}: {label}"))
             elif kind == "numeric_input":
                 # X chooser entries (P3-1): the plugin enumerates legal X
                 # values as per-entry SubmitX actions.
                 val = ba.get("numericValue")
                 if val is not None:
-                    modal_actions.append((500 + int(val), f"X = {val}"))
+                    modal_actions.append((1, int(val), f"X = {int(val)}"))
             elif kind == "done":
-                modal_actions.append((999, "Done (confirm cast)"))
+                modal_actions.append((2, 0, "Done (confirm cast)"))
+
+        if casting_entries:
+            from arenamcp.casting_options import extra_choose_x_for_actions
+
+            _, extras = extra_choose_x_for_actions(
+                game_state,
+                casting_entries,
+                default_min=game_state.get("_bridge_numeric_min"),
+                default_max=game_state.get("_bridge_numeric_max"),
+                step=game_state.get("_bridge_numeric_step") or 1,
+                disallowed=game_state.get("_bridge_numeric_disallowed") or (),
+                disallow_even=bool(game_state.get("_bridge_numeric_disallow_even")),
+                disallow_odd=bool(game_state.get("_bridge_numeric_disallow_odd")),
+            )
+            for val in extras:
+                modal_actions.append((1, val, f"X = {val}"))
 
         if not modal_actions:
             return []
 
-        modal_actions.sort(key=lambda x: x[0])
-        return [label for _, label in modal_actions]
+        modal_actions.sort(key=lambda x: (x[0], x[1]))
+        return [label for _, _, label in modal_actions]
 
     def _format_post_land_planning(
         self,

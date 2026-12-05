@@ -116,11 +116,11 @@ def zone_index(key: str) -> int:
     raise KeyError(key)
 
 
-def build_state_ops() -> tuple[_Ops, dict[str, int]]:
+def build_state_ops(state_member: str = "CurrentGameState") -> tuple[_Ops, dict[str, int]]:
     """One reflect batch yielding every piece of HandleGetGameState's payload."""
     ops = _Ops()
     game_manager = ops.add("find", **{"class": "GameManager"}, depth=_SCALAR_DEPTH)
-    state_ref = ops.add("get", target=game_manager, member="CurrentGameState", depth=_SCALAR_DEPTH)
+    state_ref = ops.add("get", target=game_manager, member=state_member, depth=_SCALAR_DEPTH)
     index: dict[str, int] = {"game_manager": IDX_GAME_MANAGER, "state": IDX_STATE}
 
     for offset, (getter_name, key) in enumerate(ZONE_GETTERS):
@@ -165,21 +165,37 @@ def build_state_ops() -> tuple[_Ops, dict[str, int]]:
         ops.add("get", target={"ref": index[key]}, member="TotalCardCount", depth=2, optional=True)
         index[f"{key}_count"] = len(ops.ops) - 1
 
-    # Same CurrentGameState as the visible board, even after the log resets at intermission.
+    # Same state as the visible board, even after the log resets at intermission.
     info = ops.get(state_ref, "GameInfo", optional=True)
     index["visible_match_id"] = ops.get(info, "MatchID", optional=True)["ref"]
+    if state_member == "CurrentGameState":
+        # LatestGameState tracks GRE while CurrentGameState plays back animations;
+        # keep these optional scalar ops at the tail so earlier indices stay fixed.
+        latest_ref = ops.get(game_manager, "LatestGameState", optional=True)
+        index["latest_state_id"] = ops.get(latest_ref, "Id", optional=True)["ref"]
     return ops, index
 
 
-def fetch_game_state(send: Any, timeout: float | None) -> dict[str, Any]:
-    """Run the state batch through the raw bridge `send` and assemble the payload."""
-    try:
-        ops, index = build_state_ops()
-        response = send({"action": "reflect_batch", "ops": ops.ops}, timeout)
-    except AdapterError as exc:
-        return {"ok": False, "error": str(exc)}
-    except Exception as exc:  # defensive: never crash the bridge pump
-        return {"ok": False, "error": f"game state assembly failed: {exc}"}
+def _is_usable_latest_state(payload: dict[str, Any], min_gsid: int) -> bool:
+    """Whether a LatestGameState snapshot is newer than ``min_gsid`` and complete."""
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return False
+    if num((payload.get("turn") or {}).get("game_state_id")) <= min_gsid:
+        return False
+    if not payload.get("players"):
+        return False
+    bf = (payload.get("zones") or {}).get("battlefield")
+    if not isinstance(bf, dict) or not isinstance(bf.get("cards"), list):
+        return False
+    total = bf.get("total_count")
+    return type(total) is int and len(bf["cards"]) >= total
+
+
+def _assemble_batch(
+    send: Any, timeout: float | None, state_member: str = "CurrentGameState"
+) -> tuple[dict[str, Any], list[Any], dict[str, int]]:
+    ops, index = build_state_ops(state_member=state_member)
+    response = send({"action": "reflect_batch", "ops": ops.ops}, timeout)
     if not isinstance(response, dict) or not response.get("ok"):
         error = response.get("error") if isinstance(response, dict) else None
         # At match transitions, a successful find/get can return null. The
@@ -189,14 +205,35 @@ def fetch_game_state(send: Any, timeout: float | None) -> dict[str, Any]:
         partial = response.get("results") if isinstance(response, dict) else None
         if error == "ref does not name an object result" and isinstance(partial, list):
             if len(partial) > IDX_GAME_MANAGER and partial[IDX_GAME_MANAGER] is None:
-                return {"ok": False, "error": "GameManager not found"}
+                return {"ok": False, "error": "GameManager not found"}, [], index
             if len(partial) > IDX_STATE and partial[IDX_STATE] is None:
-                return {"ok": False, "error": "No active game state"}
-        return {"ok": False, "error": error or "reflect_batch failed"}
+                return {"ok": False, "error": "No active game state"}, [], index
+        return {"ok": False, "error": error or "reflect_batch failed"}, [], index
+    results = response.get("results") or []
+    return assemble_state(results, index), results, index
+
+
+def fetch_game_state(send: Any, timeout: float | None) -> dict[str, Any]:
+    """Run the state batch through the raw bridge `send` and assemble the payload."""
     try:
-        return assemble_state(response.get("results") or [], index)
+        current, results, index = _assemble_batch(send, timeout, state_member="CurrentGameState")
+    except AdapterError as exc:
+        return {"ok": False, "error": str(exc)}
     except Exception as exc:  # defensive: never crash the bridge pump
         return {"ok": False, "error": f"game state assembly failed: {exc}"}
+    if not current.get("ok"):
+        return current
+    current_id = num((current.get("turn") or {}).get("game_state_id"))
+    latest_idx = index.get("latest_state_id")
+    latest_id = num(results[latest_idx]) if latest_idx is not None and latest_idx < len(results) else 0
+    if latest_id > current_id:
+        try:
+            latest, _, _ = _assemble_batch(send, timeout, state_member="LatestGameState")
+        except (AdapterError, Exception):
+            return current
+        if _is_usable_latest_state(latest, current_id):
+            return latest
+    return current
 
 
 def assemble_state(results: list[Any], index: dict[str, int]) -> dict[str, Any]:

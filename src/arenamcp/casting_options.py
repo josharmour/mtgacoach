@@ -30,6 +30,7 @@ as "Passing", because "Done" read as a pass.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from arenamcp.decisions import casting_selection_bounds
@@ -328,6 +329,259 @@ def casting_fallback_choice(
         if decision.selection_is_valid(first):
             return first, f"cast {name} with its first legal choice ({group[0].label})"
     return [], ""
+
+
+def _snap_legal_x(
+    target: int,
+    *,
+    min_value: int,
+    upper_bound: int,
+    step: int,
+    disallowed: set[int],
+    disallow_even: bool,
+    disallow_odd: bool,
+    direction: int = 1,
+) -> int | None:
+    """Find ``target`` or the nearest legal value in ``direction`` (+1 up, -1 down)."""
+    v = target
+    while min_value <= v <= upper_bound:
+        if (
+            (v - min_value) % step == 0
+            and v not in disallowed
+            and not (disallow_even and v % 2 == 0)
+            and not (disallow_odd and v % 2 == 1)
+        ):
+            return v
+        v += direction
+    return None
+
+
+def resolve_casting_source_card(
+    game_state: dict[str, Any] | None,
+    *,
+    source_id: int = 0,
+    grp_id: int = 0,
+) -> dict[str, Any] | None:
+    """Find the card being cast across public/hand zones by ``source_id`` or ``grp_id``."""
+    if not game_state or (not source_id and not grp_id):
+        return None
+    fallback: dict[str, Any] | None = None
+    for zone in ("stack", "hand", "command", "battlefield"):
+        for card in game_state.get(zone) or []:
+            if not isinstance(card, dict):
+                continue
+            if source_id and card.get("instance_id") == source_id:
+                return card
+            if fallback is None and grp_id and card.get("grp_id") == grp_id:
+                fallback = card
+    return fallback
+
+
+def extra_choose_x_values(
+    game_state: dict[str, Any] | None,
+    *,
+    existing_values: Iterable[int],
+    min_value: int,
+    max_value: int,
+    step: int = 1,
+    disallowed: Iterable[int] = (),
+    disallow_even: bool = False,
+    disallow_odd: bool = False,
+    card: dict[str, Any] | None = None,
+) -> list[int]:
+    """Synthesize high-X values above the bridge's 20-entry ChooseX cap.
+
+    The Windows/Mac bridges enumerate at most ``MAX_NUMERIC_INPUT_ENTRIES = 20``
+    options (typically ``X = 0..19``), which cuts off lethal or max-mana casts
+    when a deck puts dozens of lands onto the battlefield (e.g. Caldera Breaker
+    + Volcanic Geyser against 20+ opponent life).
+    """
+    existing = [int(v) for v in existing_values if v is not None]
+    if not game_state or not existing:
+        return []
+    upper_existing = max(existing)
+    if max_value <= upper_existing:
+        return []
+
+    from arenamcp.play_safety import affordable_x, find_source, pending_x_source
+    from arenamcp.rules_engine import RulesEngine
+
+    players = game_state.get("players") or []
+    local_seat = next((p.get("seat_id") for p in players if isinstance(p, dict) and p.get("is_local")), None)
+    if local_seat is None:
+        local_seat = game_state.get("local_seat_id")
+
+    resolved_card = card if isinstance(card, dict) and card else None
+    if resolved_card is None:
+        resolved_card = pending_x_source(game_state) or None
+    if resolved_card is None:
+        resolved_card = next(
+            (
+                c
+                for c in game_state.get("stack") or []
+                if isinstance(c, dict)
+                and "{X}" in str(c.get("mana_cost") or "").upper()
+                and (
+                    local_seat is None
+                    or (c.get("controller_seat_id") or c.get("owner_seat_id")) == local_seat
+                )
+            ),
+            None,
+        )
+    if resolved_card is None:
+        ctx = game_state.get("decision_context") or {}
+        source_id = ctx.get("source_id") or ctx.get("sourceId")
+        if source_id:
+            resolved_card = find_source(game_state, {"instanceId": source_id}) or None
+
+    max_affordable: int | None = affordable_x(game_state, resolved_card) if resolved_card else None
+    if max_affordable is None:
+        try:
+            pool_total = int(RulesEngine._get_mana_pool(game_state, local_seat).get("total") or 0)
+        except Exception:
+            pool_total = 0
+        if pool_total > 0:
+            mana_cost = str((resolved_card or {}).get("mana_cost") or "")
+            x_count = max(1, mana_cost.upper().count("{X}"))
+            max_affordable = max(0, (pool_total - RulesEngine._parse_cmc(mana_cost)) // x_count)
+
+    if max_affordable is not None:
+        upper_bound = min(int(max_value), int(max_affordable))
+    elif int(max_value) <= 200:
+        upper_bound = int(max_value)
+    else:
+        return []
+
+    if upper_bound <= upper_existing:
+        return []
+
+    step_n = max(1, int(step or 1))
+    min_val = int(min_value)
+    disallowed_set = {int(v) for v in disallowed}
+    even_banned = bool(disallow_even)
+    odd_banned = bool(disallow_odd)
+
+    def _snap(target: int, direction: int) -> int | None:
+        return _snap_legal_x(
+            target,
+            min_value=min_val,
+            upper_bound=upper_bound,
+            step=step_n,
+            disallowed=disallowed_set,
+            disallow_even=even_banned,
+            disallow_odd=odd_banned,
+            direction=direction,
+        )
+
+    candidates: set[int] = set()
+    for v in range(upper_existing + 1, min(upper_bound, 25) + 1):
+        candidates.add(v)
+
+    for player in players:
+        if not isinstance(player, dict):
+            continue
+        is_opp = (
+            (not player.get("is_local"))
+            if "is_local" in player
+            else (local_seat is not None and player.get("seat_id") != local_seat)
+        )
+        if not is_opp:
+            continue
+        opp_life = _int(player.get("life_total"))
+        if opp_life > 0:
+            snapped = _snap(opp_life, 1)
+            if snapped is not None:
+                candidates.add(snapped)
+
+    for perm in game_state.get("battlefield") or []:
+        if not isinstance(perm, dict):
+            continue
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        if local_seat is not None and ctrl == local_seat:
+            continue
+        tough = perm.get("toughness")
+        if tough is not None:
+            t_val = _int(tough)
+            if upper_existing < t_val <= upper_bound:
+                snapped = _snap(t_val, 1)
+                if snapped is not None:
+                    candidates.add(snapped)
+        loyal = perm.get("loyalty")
+        if loyal is None and isinstance(perm.get("counters"), dict):
+            loyal = perm["counters"].get("Loyalty")
+        if loyal is not None:
+            l_val = _int(loyal)
+            if upper_existing < l_val <= upper_bound:
+                snapped = _snap(l_val, 1)
+                if snapped is not None:
+                    candidates.add(snapped)
+
+    max_legal = _snap(upper_bound, -1)
+    if max_legal is not None:
+        candidates.add(max_legal)
+
+    return sorted(
+        v
+        for v in candidates
+        if upper_existing < v <= upper_bound
+        and min_val <= v
+        and (v - min_val) % step_n == 0
+        and v not in disallowed_set
+        and not (even_banned and v % 2 == 0)
+        and not (odd_banned and v % 2 == 1)
+    )
+
+
+def extra_choose_x_for_actions(
+    game_state: dict[str, Any] | None,
+    actions: Iterable[dict[str, Any]],
+    *,
+    default_min: Any = None,
+    default_max: Any = None,
+    step: Any = 1,
+    disallowed: Iterable[int] = (),
+    disallow_even: bool = False,
+    disallow_odd: bool = False,
+    default_source_id: int = 0,
+    default_grp_id: int = 0,
+    resolve_card: Callable[[int], dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, list[int]]:
+    """Shared constraint/source extraction for CastingTimeOption numeric entries."""
+    numeric_entries = [
+        dict(action)
+        for action in actions
+        if isinstance(action, dict)
+        and action.get("choiceKind") == "numeric_input"
+        and action.get("numericValue") is not None
+    ]
+    if not game_state or not numeric_entries:
+        return None, []
+    template = numeric_entries[0]
+    min_raw = template.get("min") if template.get("min") is not None else default_min
+    max_raw = template.get("max") if template.get("max") is not None else default_max
+    if min_raw is None or max_raw is None or int(max_raw) <= int(min_raw):
+        return template, []
+    src_id = int(template.get("sourceId") or default_source_id or 0)
+    grp_id = int(template.get("grpId") or default_grp_id or 0)
+    src_card = resolve_casting_source_card(game_state, source_id=src_id, grp_id=grp_id)
+    if src_card is None and src_id and resolve_card is not None:
+        candidate = resolve_card(src_id)
+        if isinstance(candidate, dict) and candidate:
+            src_card = candidate
+    extras = extra_choose_x_values(
+        game_state,
+        existing_values=[int(entry["numericValue"]) for entry in numeric_entries],
+        min_value=int(min_raw),
+        max_value=int(max_raw),
+        step=int(step or 1),
+        disallowed=disallowed,
+        disallow_even=bool(disallow_even),
+        disallow_odd=bool(disallow_odd),
+        card=src_card,
+    )
+    return template, extras
 
 
 def casting_option_speech(decision: Any, option_ids: list[str], state: dict[str, Any]) -> str:
