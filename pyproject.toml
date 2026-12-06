@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "arenamcp"
+dynamic = ["version"]
+description = "Open-source spoken AI coach for Magic: The Gathering Arena"
+requires-python = ">=3.10"
+license = "MIT"
+readme = "README.md"
+keywords = ["mtga", "magic-the-gathering", "coaching", "ollama", "voice"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Games/Entertainment",
+]
+
+dependencies = [
+    "watchdog>=3.0.0",
+    "beautifulsoup4>=4.12.0",
+    "requests>=2.28.0",
+    "PySide6>=6.7.0",
+    "kokoro-onnx",
+    "sounddevice>=0.4.6",
+    "soundfile>=0.12.0",
+    "numpy>=1.24.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/josharmour/mtgacoach"
+Releases = "https://github.com/josharmour/mtgacoach/releases"
+Issues = "https://github.com/josharmour/mtgacoach/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.gui-scripts]
+mtgacoach-desktop = "arenamcp.desktop.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/arenamcp"]
+
+[tool.hatch.version]
+path = "src/arenamcp/__init__.py"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+src = ["src", "tests"]
+exclude = ["installer", "scripts", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
