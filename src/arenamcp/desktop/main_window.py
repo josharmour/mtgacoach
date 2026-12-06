@@ -1,0 +1,226 @@
+"""Clean spoken-advice companion window for MTGA Coach Open."""
+
+from __future__ import annotations
+
+import logging
+import os
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from arenamcp import __version__
+from arenamcp.coach import CoachEngine
+from arenamcp.desktop.settings_dialog import SettingsDialog
+from arenamcp.desktop.tts_manager import TtsManager
+from arenamcp.llm_backend import create_backend
+from arenamcp.settings import get_settings
+from arenamcp.subscription import SUBSCRIBE_URL
+
+
+def _check_detailed_logs(log_path: str | Path) -> tuple[bool, str]:
+    p = Path(log_path)
+    if not p.is_file():
+        return False, f"Player.log not found at {p}. Start MTG Arena once and enable Detailed Logs."
+    try:
+        head = p.read_text(encoding="utf-8", errors="ignore")[:65536]
+        if "DETAILED LOGS: ENABLED" in head or "GreToClientEvent" in head:
+            return True, f"Detailed Logs enabled ({p})"
+    except OSError as exc:
+        return False, f"Could not read {p}: {exc}"
+    return (
+        False,
+        "Detailed Logs not detected yet. In Arena: Options -> Account -> Detailed Logs (Plugin Support), then restart Arena.",
+    )
+
+
+logger = logging.getLogger(__name__)
+
+
+class MainWindow(QMainWindow):
+    """Read-only MTGA log-following spoken companion."""
+
+    adviceArrived = Signal(str)
+    stateUpdated = Signal(dict)
+    statusUpdated = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"MTGA Coach Open {__version__}")
+        self.resize(520, 640)
+
+        self._settings = get_settings()
+        self._tts = TtsManager(self)
+        self._tts.statusLine.connect(lambda msg: self.statusBar().showMessage(msg, 5000))
+        self._tts.errorLine.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+
+        self.adviceArrived.connect(self._on_advice_ui)
+        self.stateUpdated.connect(self._on_state_ui)
+        self.statusUpdated.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+
+        self._engine = CoachEngine(
+            on_advice=self.adviceArrived.emit,
+            on_state=self.stateUpdated.emit,
+            on_status=self.statusUpdated.emit,
+            log_path=str(self._settings.get("log_path") or "").strip() or None,
+        )
+
+        self._build_menu()
+        self._build_ui()
+        self._refresh_provider_chip()
+
+        QShortcut(QKeySequence("F5"), self, activated=self._request_advice)
+        QShortcut(QKeySequence("F10"), self, activated=self._engine.repeat_last_advice)
+
+        if not os.environ.get("MTGACOACH_SKIP_ENGINE_START"):
+            QTimer.singleShot(100, self._engine.start)
+
+    def _build_menu(self) -> None:
+        menu = self.menuBar()
+        tools = menu.addMenu("Tools")
+        adv = QAction("Get Advice Now\tF5", self)
+        adv.triggered.connect(self._request_advice)
+        tools.addAction(adv)
+
+        rep = QAction("Repeat Last Advice\tF10", self)
+        rep.triggered.connect(self._engine.repeat_last_advice)
+        tools.addAction(rep)
+
+        logs_act = QAction("Check Arena Detailed Logs…", self)
+        logs_act.triggered.connect(self._check_logs)
+        tools.addAction(logs_act)
+
+        tools.addSeparator()
+        cfg_act = QAction("Model && Voice Settings…", self)
+        cfg_act.triggered.connect(self._open_settings)
+        tools.addAction(cfg_act)
+
+        upgrade_act = QAction("Upgrade to Custom Model (Patreon)…", self)
+        upgrade_act.triggered.connect(lambda: webbrowser.open(SUBSCRIBE_URL))
+        tools.addAction(upgrade_act)
+
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        header = QHBoxLayout()
+        title = QLabel("MTGA Coach Open")
+        title.setProperty("role", "title")
+        header.addWidget(title)
+        header.addStretch(1)
+        self.provider_chip = QLabel("Ollama")
+        self.provider_chip.setProperty("chip", True)
+        header.addWidget(self.provider_chip)
+        root.addLayout(header)
+
+        self.turn_label = QLabel("Waiting for MTG Arena match in Player.log…")
+        self.turn_label.setObjectName("turnStrip")
+        root.addWidget(self.turn_label)
+
+        self.board_label = QLabel("Enable Detailed Logs (Plugin Support) in MTGA Options → Account.")
+        self.board_label.setProperty("role", "muted")
+        self.board_label.setWordWrap(True)
+        root.addWidget(self.board_label)
+
+        self.advice_log = QPlainTextEdit()
+        self.advice_log.setReadOnly(True)
+        self.advice_log.setPlaceholderText("Spoken coaching advice appears here during matches and drafts…")
+        root.addWidget(self.advice_log, 1)
+
+        controls = QHBoxLayout()
+        self.advice_btn = QPushButton("Get Advice (F5)")
+        self.advice_btn.setProperty("variant", "primary")
+        self.advice_btn.clicked.connect(self._request_advice)
+        controls.addWidget(self.advice_btn)
+
+        self.repeat_btn = QPushButton("Repeat (F10)")
+        self.repeat_btn.clicked.connect(self._engine.repeat_last_advice)
+        controls.addWidget(self.repeat_btn)
+
+        self.stop_btn = QPushButton("Stop Speech")
+        self.stop_btn.clicked.connect(self._tts.stop)
+        controls.addWidget(self.stop_btn)
+
+        self.settings_btn = QPushButton("Model && Voice…")
+        self.settings_btn.clicked.connect(self._open_settings)
+        controls.addWidget(self.settings_btn)
+        root.addLayout(controls)
+
+        footer = QLabel(
+            "Free open-source log companion (Ollama / BYO model). "
+            '<a href="https://mtgacoach.com/subscribe">Optional: Patreon custom MTGA model</a>'
+        )
+        footer.setProperty("role", "small")
+        footer.setOpenExternalLinks(True)
+        footer.setAlignment(Qt.AlignCenter)
+        root.addWidget(footer)
+
+        self.setCentralWidget(central)
+        self.statusBar().showMessage("Ready")
+
+    def _refresh_provider_chip(self) -> None:
+        prov = str(self._settings.get("provider", "ollama")).lower()
+        if prov == "mtgacoach":
+            self.provider_chip.setText("Patreon Custom Model")
+        elif prov == "openai_compatible":
+            self.provider_chip.setText(str(self._settings.get("api_model") or "Custom API"))
+        else:
+            self.provider_chip.setText(f"Ollama: {self._settings.get('ollama_model', 'qwen3:8b')}")
+
+    def _request_advice(self) -> None:
+        self._engine.request_advice(force=True)
+
+    def _on_advice_ui(self, text: str) -> None:
+        self.advice_log.appendPlainText(f"• {text}\n")
+        self._tts.speak(text)
+
+    def _on_state_ui(self, snap: dict[str, Any]) -> None:
+        turn = snap.get("turn") or {}
+        tnum = int(turn.get("turn_number") or 0)
+        if tnum <= 0 and not snap.get("pending_decision"):
+            return
+        you = snap.get("you") or {}
+        opp = snap.get("opponent") or {}
+        is_you = turn.get("priority_player") == snap.get("local_seat_id")
+        self.turn_label.setText(
+            f"Turn {tnum} · {turn.get('phase', '')} · You {you.get('life', 20)} / Opp {opp.get('life', 20)}"
+        )
+        self.turn_label.setProperty("who", "you" if is_you else "opp")
+        hand_names = ", ".join(c.get("name", "") for c in you.get("hand") or []) or "(empty)"
+        self.board_label.setText(f"Hand: {hand_names}")
+
+    def _check_logs(self) -> None:
+        ok, msg = _check_detailed_logs(self._engine.watcher.log_path)
+        if ok:
+            QMessageBox.information(self, "Arena Detailed Logs", f"OK: {msg}")
+        else:
+            QMessageBox.warning(self, "Arena Detailed Logs", msg)
+
+    def _open_settings(self) -> None:
+        dlg = SettingsDialog(self)
+        if dlg.exec() == QDialog.Accepted:
+            try:
+                self._engine.set_backend(create_backend())
+            except Exception as exc:
+                self.statusBar().showMessage(str(exc), 6000)
+            self._refresh_provider_chip()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._engine.stop()
+        self._tts.shutdown()
+        super().closeEvent(event)
