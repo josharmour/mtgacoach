@@ -23,6 +23,20 @@ _ZONE_NAMES = {
 }
 
 
+def _ensure_int_list(raw: Any) -> list[int]:
+    """Normalize a single int or iterable of ints into a list[int]."""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    out: list[int] = []
+    for item in items:
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 @dataclass
 class PlayerInfo:
     seat_id: int
@@ -70,6 +84,7 @@ class GameState:
         with self._lock:
             self.match_id: str = ""
             self.local_seat_id: int = 1
+            self._local_seat_confirmed: bool = False
             self.players: dict[int, PlayerInfo] = {}
             self.zones: dict[int, dict[str, Any]] = {}
             self.objects: dict[int, GameObject] = {}
@@ -109,12 +124,15 @@ class GameState:
             if mid and mid != self.match_id:
                 self.reset()
                 self.match_id = mid
-            for p in cfg.get("reservedPlayers") or []:
-                seat = int(p.get("systemSeatId") or 0)
-                if seat:
-                    pi = self.players.setdefault(seat, PlayerInfo(seat_id=seat))
-                    if p.get("playerName"):
-                        pi.name = str(p["playerName"])
+            for player_list in (cfg.get("reservedPlayers") or [], info.get("players") or []):
+                for p in player_list:
+                    if not isinstance(p, dict):
+                        continue
+                    seat = int(p.get("systemSeatId") or 0)
+                    if seat:
+                        pi = self.players.setdefault(seat, PlayerInfo(seat_id=seat))
+                        if p.get("playerName"):
+                            pi.name = str(p["playerName"])
             final_res = (info.get("finalMatchResult") or {}).get("resultList") or []
             if final_res:
                 self.game_over = True
@@ -140,6 +158,7 @@ class GameState:
                 seats = msg.get("systemSeatIds") or []
                 if len(seats) == 1 and isinstance(seats[0], int) and seats[0] > 0:
                     self.local_seat_id = seats[0]
+                    self._local_seat_confirmed = True
                 if "Req" in mtype:
                     self.pending_decision = mtype.removeprefix("GREMessageType_")
                 elif mtype == "GREMessageType_GameStateMessage" or "gameStateMessage" in msg:
@@ -149,14 +168,25 @@ class GameState:
                     self.game_over = True
 
     def _apply_gsm(self, gsm: dict[str, Any]) -> None:
+        if gsm.get("type") == "GameStateType_Full":
+            self.objects.clear()
+            self.zones.clear()
+
         gs_id = int(gsm.get("gameStateId") or 0)
         if gs_id:
             self.game_state_id = gs_id
 
         for z in gsm.get("zones") or []:
             zid = int(z.get("zoneId") or 0)
-            if zid:
-                self.zones[zid] = z
+            if not zid:
+                continue
+            cur = self.zones.setdefault(zid, {"zoneId": zid})
+            for key in ("type", "ownerSeatId", "visibility"):
+                if key in z:
+                    cur[key] = z[key]
+            if z.get("objectInstanceIds") is not None:
+                cur["objectInstanceIds"] = _ensure_int_list(z["objectInstanceIds"])
+                cur["_ids_tracked"] = True
 
         for p in gsm.get("players") or []:
             seat = int(p.get("systemSeatNumber") or p.get("controllerSeatId") or 0)
@@ -181,15 +211,22 @@ class GameState:
             if self.turn.priority_player != self.local_seat_id and self.pending_decision:
                 self.pending_decision = ""
 
-        for diff in gsm.get("diffDeletedInstanceIds") or []:
-            self.objects.pop(int(diff), None)
+        deleted = set(_ensure_int_list(gsm.get("diffDeletedInstanceIds") or []))
+        if deleted:
+            for z in self.zones.values():
+                if "objectInstanceIds" in z:
+                    z["objectInstanceIds"] = [iid for iid in z["objectInstanceIds"] if iid not in deleted]
+            for iid in deleted:
+                self.objects.pop(iid, None)
 
         for obj in gsm.get("gameObjects") or []:
             iid = int(obj.get("instanceId") or 0)
             if not iid:
                 continue
             prev = self.objects.get(iid)
-            grp_id = int(obj.get("grpId") or (prev.grp_id if prev else 0) or 0)
+            grp_id = int(
+                obj.get("grpId") or obj.get("objectSourceGrpId") or (prev.grp_id if prev else 0) or 0
+            )
             zid = int(obj.get("zoneId") or (prev.zone_id if prev else 0) or 0)
             ztype = str((self.zones.get(zid) or {}).get("type") or (prev.zone_type if prev else "") or "")
 
@@ -222,6 +259,8 @@ class GameState:
             controller_seat = int(
                 obj.get("controllerSeatId") or (prev.controller_seat_id if prev else 0) or owner_seat or 0
             )
+            if not self._local_seat_confirmed and ztype == "ZoneType_Hand" and grp_id > 0 and owner_seat > 0:
+                self.local_seat_id = owner_seat
             self.objects[iid] = GameObject(
                 instance_id=iid,
                 grp_id=grp_id,
@@ -260,12 +299,28 @@ class GameState:
             local = self.local_seat_id
             opp = next((s for s in self.players if s != local), 2 if local == 1 else 1)
 
+            def _zone_count(ztype: str, owner: int) -> int | None:
+                for z in self.zones.values():
+                    if z.get("type") != ztype:
+                        continue
+                    try:
+                        z_owner = int(z.get("ownerSeatId") or 0)
+                    except (TypeError, ValueError):
+                        z_owner = 0
+                    if z_owner == owner and z.get("_ids_tracked"):
+                        return len(z.get("objectInstanceIds") or [])
+                return None
+
             def zone_items(zkey: str, controller: int | None = None) -> list[dict[str, Any]]:
                 out = []
                 for obj in self.objects.values():
                     mapped = _ZONE_NAMES.get(obj.zone_type, "")
                     if mapped != zkey:
                         continue
+                    z = self.zones.get(obj.zone_id)
+                    if z is not None and z.get("_ids_tracked"):
+                        if obj.instance_id not in (z.get("objectInstanceIds") or ()):
+                            continue
                     if controller is not None and (obj.controller_seat_id or obj.owner_seat_id) != controller:
                         continue
                     out.append(self._serialize_obj(obj))
@@ -273,6 +328,13 @@ class GameState:
 
             you_p = self.players.get(local, PlayerInfo(seat_id=local))
             opp_p = self.players.get(opp, PlayerInfo(seat_id=opp))
+
+            opp_hand_items = zone_items("hand", opp)
+            counted_opp_hand = _zone_count("ZoneType_Hand", opp)
+            opp_hand_count = counted_opp_hand if counted_opp_hand is not None else len(opp_hand_items)
+            revealed_hand = [c for c in opp_hand_items if int(c.get("grp_id") or 0) > 0]
+            if opp_hand_count >= 0 and len(revealed_hand) > opp_hand_count:
+                revealed_hand = revealed_hand[-opp_hand_count:] if opp_hand_count > 0 else []
 
             return {
                 "match_id": self.match_id,
@@ -293,21 +355,46 @@ class GameState:
                     "seat_id": local,
                     "name": you_p.name or "You",
                     "life": you_p.life_total,
+                    "library_count": _zone_count("ZoneType_Library", local),
                     "hand": zone_items("hand", local),
                     "battlefield": zone_items("battlefield", local),
                     "graveyard": zone_items("graveyard", local),
+                    "command": zone_items("command", local),
                 },
                 "opponent": {
                     "seat_id": opp,
                     "name": opp_p.name or "Opponent",
                     "life": opp_p.life_total,
-                    "hand_count": len(zone_items("hand", opp)),
+                    "hand_count": opp_hand_count,
+                    "library_count": _zone_count("ZoneType_Library", opp),
+                    "revealed_hand": revealed_hand,
                     "battlefield": zone_items("battlefield", opp),
                     "graveyard": zone_items("graveyard", opp),
+                    "command": zone_items("command", opp),
                 },
                 "stack": zone_items("stack"),
                 "exile": zone_items("exile"),
             }
+
+    def get_zones_debug_summary(self) -> list[dict[str, Any]]:
+        """Return compact zone metadata for local debug reports."""
+        with self._lock:
+            out: list[dict[str, Any]] = []
+            for zid in sorted(self.zones):
+                z = self.zones[zid]
+                ids = list(z.get("objectInstanceIds") or [])
+                out.append(
+                    {
+                        "zone_id": zid,
+                        "type": z.get("type") or "",
+                        "owner_seat_id": z.get("ownerSeatId"),
+                        "visibility": z.get("visibility") or "",
+                        "ids_tracked": bool(z.get("_ids_tracked")),
+                        "object_count": len(ids),
+                        "sample_ids": ids[:10],
+                    }
+                )
+            return out
 
     def format_board_summary(self) -> str:
         snap = self.get_snapshot()
@@ -325,13 +412,27 @@ class GameState:
             suffix = f" ({', '.join(flags)})" if flags else ""
             return f"{c['name']}{stats}{suffix}"
 
+        opp_label = (
+            f"Opponent ({opp['name']})" if opp.get("name") and opp["name"] != "Opponent" else "Opponent"
+        )
+        opp_details = [f"hand: {opp['hand_count']}"]
+        if opp.get("library_count") is not None:
+            opp_details.append(f"deck: {opp['library_count']}")
+        you_deck = f" (deck: {you['library_count']})" if you.get("library_count") is not None else ""
+
         lines = [
             f"Turn {t['turn_number']} | Phase: {t['phase']} {t['step']} | Priority seat: {t['priority_player']} (You={you['seat_id']})",
-            f"Life — You: {you['life']} | Opponent: {opp['life']} (hand: {opp['hand_count']})",
+            f"Life — You{you_deck}: {you['life']} | {opp_label}: {opp['life']} ({', '.join(opp_details)})",
             "Your Hand: " + (", ".join(c["name"] for c in you["hand"]) or "(empty)"),
             "Your Board: " + (", ".join(fmt_perm(c) for c in you["battlefield"]) or "(empty)"),
             "Opp Board: " + (", ".join(fmt_perm(c) for c in opp["battlefield"]) or "(empty)"),
         ]
+        if you.get("command"):
+            lines.append("Your Command: " + ", ".join(c["name"] for c in you["command"]))
+        if opp.get("command"):
+            lines.append("Opp Command: " + ", ".join(c["name"] for c in opp["command"]))
+        if opp.get("revealed_hand"):
+            lines.append("Opp Revealed Hand: " + ", ".join(c["name"] for c in opp["revealed_hand"]))
         if snap["stack"]:
             lines.append("Stack (top first): " + ", ".join(c["name"] for c in snap["stack"]))
         if snap["pending_decision"]:

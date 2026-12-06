@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from arenamcp.draft_eval import evaluate_pack, format_pick_recommendation
@@ -73,6 +75,7 @@ class CoachEngine:
         self._last_draft_pack: tuple[int, int, tuple[int, ...]] | None = None
         self._lock = threading.Lock()
         self._advice_lock = threading.Lock()
+        self._recent_llm_calls: deque[dict[str, Any]] = deque(maxlen=10)
 
     def set_backend(self, backend: LLMBackend) -> None:
         with self._lock:
@@ -88,6 +91,15 @@ class CoachEngine:
     def _emit_status(self, msg: str) -> None:
         if self._on_status:
             self._on_status(msg)
+
+    def _record_llm_call(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            self._recent_llm_calls.append(entry)
+
+    def get_recent_llm_calls(self) -> list[dict[str, Any]]:
+        """Return recent advice requests and responses for debug reports."""
+        with self._lock:
+            return [dict(item) for item in self._recent_llm_calls]
 
     def _emit_advice(self, text: str) -> None:
         clean = " ".join((text or "").split()).strip()
@@ -131,17 +143,51 @@ class CoachEngine:
                 return ""
             summary = self.game_state.format_board_summary()
             prompt = f"Current MTGA board state:\n{summary}\n\nWhat is the best play right now?"
+            ts = datetime.now(timezone.utc).isoformat()
+            started = time.monotonic()
+            provider = ""
+            model = ""
             try:
                 backend = self._get_backend()
-                self._emit_status(f"Thinking with {backend.provider_name} ({backend.model})…")
+                provider = str(getattr(backend, "provider_name", "") or "")
+                model = str(getattr(backend, "model", "") or "")
+                self._emit_status(f"Thinking with {provider} ({model})…")
                 advice = backend.chat(SYSTEM_PROMPT, prompt)
+                elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+                self._record_llm_call(
+                    {
+                        "timestamp_utc": ts,
+                        "provider": provider,
+                        "model": model,
+                        "force": force,
+                        "elapsed_ms": elapsed_ms,
+                        "board_summary": summary,
+                        "prompt": prompt,
+                        "advice": advice or "",
+                        "error": "" if advice else "empty_response",
+                    }
+                )
                 if not advice:
                     self._emit_status("Model returned empty advice — try another model or press F5.")
                     return ""
                 self._emit_advice(advice)
-                self._emit_status(f"Advice ready ({backend.model})")
+                self._emit_status(f"Advice ready ({model})")
                 return advice
             except Exception as exc:
+                elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+                self._record_llm_call(
+                    {
+                        "timestamp_utc": ts,
+                        "provider": provider,
+                        "model": model,
+                        "force": force,
+                        "elapsed_ms": elapsed_ms,
+                        "board_summary": summary,
+                        "prompt": prompt,
+                        "advice": "",
+                        "error": str(exc),
+                    }
+                )
                 self._emit_status(f"Model error: {exc}")
                 logger.warning("Advice request failed: %s", exc)
                 return ""
@@ -182,6 +228,7 @@ class CoachEngine:
     def _loop(self) -> None:
         while self._running:
             try:
+                self.watcher.poll()
                 self._check_draft_pack()
                 snap = self.game_state.get_snapshot()
                 turn = snap["turn"]

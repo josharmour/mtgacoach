@@ -9,7 +9,7 @@ Settings and downloaded TTS assets live under `~/.mtgacoach-open/`.
 ## Commit & Release Workflow
 - `origin` is `https://github.com/josharmour/mtgacoach.git`, branch `main`.
 - Pushing verified changes to `origin main` triggers CI (`tests.yml`) and automatically builds + publishes `4.2.x` cross-platform installers via `.github/workflows/open-desktop.yml` to the public `coach-open-feed` GitHub Release.
-- **Keep this repository strictly Open-edition only:** never commit proprietary modules, hosted/backend gateway internals, website code, or memory/autopilot bridge code here.
+- **Keep this repository strictly Open-edition only:** never commit proprietary modules, hosted/backend gateway internals, website code, or game-memory or automation bridge code here.
 
 ## Verification
 ```bash

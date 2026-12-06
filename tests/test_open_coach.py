@@ -337,3 +337,319 @@ def test_desktop_main_window_constructs_offscreen(monkeypatch, tmp_path: Path) -
     assert not hasattr(dlg, "rb_openai")
     dlg.close()
     win.close()
+
+
+def test_gamestate_tracks_hidden_opponent_hand_zones_command_and_full_reset(monkeypatch) -> None:
+    from arenamcp.card_db import CardInfo
+
+    class _FakeCardDB:
+        def get_card_by_arena_id(self, grp_id: int) -> CardInfo | None:
+            cards = {
+                97815: CardInfo(
+                    name="Anti-Venom, Horrifying Healer", type_line="Legendary Creature — Symbiote Hero"
+                ),
+                84185: CardInfo(name="Crucias, Titan of the Waves", type_line="Legendary Creature"),
+                75557: CardInfo(name="Swamp", type_line="Basic Land — Swamp"),
+            }
+            return cards.get(grp_id)
+
+    monkeypatch.setattr("arenamcp.gamestate.get_card_database", lambda: _FakeCardDB())
+
+    gs = GameState()
+    # info.players (without reservedPlayers) should populate player names, and visible hand should infer seat 2
+    gs.apply_match_room_event(
+        {
+            "matchGameRoomStateChangedEvent": {
+                "gameRoomInfo": {
+                    "gameRoomConfig": {"matchId": "match-brawl"},
+                    "players": [
+                        {"systemSeatId": 1, "playerName": "greenlight96"},
+                        {"systemSeatId": 2, "playerName": "armour.tv"},
+                    ],
+                }
+            }
+        }
+    )
+    gs.apply_gre_event(
+        {
+            "greToClientEvent": {
+                "greToClientMessages": [
+                    {
+                        "type": "GREMessageType_GameStateMessage",
+                        "gameStateMessage": {
+                            "type": "GameStateType_Full",
+                            "gameStateId": 1,
+                            "players": [
+                                {"systemSeatNumber": 1, "lifeTotal": 25},
+                                {"systemSeatNumber": 2, "lifeTotal": 23},
+                            ],
+                            "turnInfo": {
+                                "turnNumber": 8,
+                                "activePlayer": 2,
+                                "priorityPlayer": 2,
+                                "phase": "Phase_Main2",
+                            },
+                            "zones": [
+                                {
+                                    "zoneId": 26,
+                                    "type": "ZoneType_Command",
+                                    "visibility": "Visibility_Public",
+                                    "objectInstanceIds": [301],
+                                },
+                                {
+                                    "zoneId": 31,
+                                    "type": "ZoneType_Hand",
+                                    "ownerSeatId": 1,
+                                    "objectInstanceIds": [401, 402, 403, 404],
+                                },
+                                {
+                                    "zoneId": 32,
+                                    "type": "ZoneType_Library",
+                                    "ownerSeatId": 1,
+                                    "objectInstanceIds": [501, 502],
+                                },
+                                {
+                                    "zoneId": 35,
+                                    "type": "ZoneType_Hand",
+                                    "ownerSeatId": 2,
+                                    "objectInstanceIds": [601],
+                                },
+                                {
+                                    "zoneId": 36,
+                                    "type": "ZoneType_Library",
+                                    "ownerSeatId": 2,
+                                    "objectInstanceIds": [701, 702, 703],
+                                },
+                                {"zoneId": 28, "type": "ZoneType_Battlefield", "objectInstanceIds": [801]},
+                            ],
+                            "gameObjects": [
+                                {
+                                    "instanceId": 301,
+                                    "grpId": 97815,
+                                    "ownerSeatId": 1,
+                                    "controllerSeatId": 1,
+                                    "zoneId": 26,
+                                },
+                                {
+                                    "instanceId": 601,
+                                    "grpId": 75557,
+                                    "ownerSeatId": 2,
+                                    "controllerSeatId": 2,
+                                    "zoneId": 35,
+                                },
+                                {
+                                    "instanceId": 801,
+                                    "grpId": 84185,
+                                    "ownerSeatId": 2,
+                                    "controllerSeatId": 2,
+                                    "zoneId": 28,
+                                    "power": {"value": 3},
+                                    "toughness": {"value": 1},
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        }
+    )
+
+    snap = gs.get_snapshot()
+    assert snap["local_seat_id"] == 2
+    assert snap["you"]["name"] == "armour.tv"
+    assert snap["you"]["library_count"] == 3
+    assert snap["opponent"]["name"] == "greenlight96"
+    assert snap["opponent"]["hand_count"] == 4
+    assert snap["opponent"]["library_count"] == 2
+    assert [c["name"] for c in snap["opponent"]["command"]] == ["Anti-Venom, Horrifying Healer"]
+
+    summary = gs.format_board_summary()
+    assert "Opponent (greenlight96): 25 (hand: 4, deck: 2)" in summary
+    assert "Opp Command: Anti-Venom, Horrifying Healer" in summary
+
+    # Partial zone update omitting objectInstanceIds + diffDeletedInstanceIds pruning last battlefield card
+    gs.apply_gre_event(
+        {
+            "greToClientEvent": {
+                "greToClientMessages": [
+                    {
+                        "type": "GREMessageType_GameStateMessage",
+                        "systemSeatIds": [2],
+                        "gameStateMessage": {
+                            "type": "GameStateType_Diff",
+                            "gameStateId": 2,
+                            "zones": [{"zoneId": 28, "type": "ZoneType_Battlefield"}],
+                            "diffDeletedInstanceIds": [801],
+                        },
+                    }
+                ]
+            }
+        }
+    )
+    snap2 = gs.get_snapshot()
+    assert snap2["you"]["battlefield"] == []
+    assert snap2["opponent"]["hand_count"] == 4
+
+    # GameStateType_Full clears stale objects/zones
+    gs.apply_gre_event(
+        {
+            "greToClientEvent": {
+                "greToClientMessages": [
+                    {
+                        "type": "GREMessageType_GameStateMessage",
+                        "systemSeatIds": [2],
+                        "gameStateMessage": {
+                            "type": "GameStateType_Full",
+                            "gameStateId": 1,
+                            "zones": [
+                                {
+                                    "zoneId": 31,
+                                    "type": "ZoneType_Hand",
+                                    "ownerSeatId": 1,
+                                    "objectInstanceIds": [],
+                                }
+                            ],
+                            "gameObjects": [],
+                        },
+                    }
+                ]
+            }
+        }
+    )
+    snap3 = gs.get_snapshot()
+    assert snap3["opponent"]["hand_count"] == 0
+    assert snap3["opponent"]["command"] == []
+
+
+def test_mtga_database_adapter_computes_cmc_without_external_mana_module() -> None:
+    from types import SimpleNamespace
+
+    from arenamcp.card_db import MTGADatabaseAdapter, _mana_cost_to_cmc
+
+    assert _mana_cost_to_cmc("{1}{B}{R}") == 3
+    assert _mana_cost_to_cmc("{W}{W}{W}{W}{W}") == 5
+    assert _mana_cost_to_cmc("{X}{2}{R}") == 3
+    assert _mana_cost_to_cmc("{10}") == 10
+    assert _mana_cost_to_cmc("{W/U}") == 1
+    assert _mana_cost_to_cmc("") == 0
+
+    fake_card = SimpleNamespace(
+        grp_id=84185,
+        name="Crucias, Titan of the Waves",
+        oracle_text="Whenever you discard a card...",
+        type_line="Legendary Creature — Human Pirate",
+        mana_cost="{1}{B}{R}",
+        colors="3,4",
+        rarity="Mythic",
+        power="3",
+        toughness="1",
+        linked_face_ids=[],
+        is_token=False,
+    )
+
+    class _FakeRawMTGA:
+        available = True
+
+        def get_card(self, arena_id: int):
+            return fake_card if arena_id == 84185 else None
+
+    adapter = MTGADatabaseAdapter(_FakeRawMTGA())
+    info = adapter.get_card_by_arena_id(84185)
+    assert info is not None
+    assert info.name == "Crucias, Titan of the Waves"
+    assert info.cmc == 3.0
+    assert info.colors == ["B", "R"]
+
+
+def test_debug_report_builds_redacts_and_saves(tmp_path: Path) -> None:
+    from arenamcp.debug_report import build_debug_report, save_debug_report
+
+    log_file = tmp_path / "Player.log"
+    log_file.write_text("DETAILED LOGS: ENABLED\nline 2\n", encoding="utf-8")
+
+    class _FakeBackend(LLMBackend):
+        def chat(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 2048) -> str:
+            return "Hold up Village Rites."
+
+    engine = CoachEngine(
+        log_path=str(log_file),
+        backend=_FakeBackend(base_url="http://localhost:11434/v1", model="qwen3:8b", provider_name="Ollama"),
+    )
+    engine.game_state.apply_gre_event(
+        {
+            "greToClientEvent": {
+                "greToClientMessages": [
+                    {
+                        "type": "GREMessageType_GameStateMessage",
+                        "systemSeatIds": [1],
+                        "gameStateMessage": {
+                            "turnInfo": {"turnNumber": 8, "priorityPlayer": 1, "phase": "Phase_Main2"},
+                            "zones": [
+                                {
+                                    "zoneId": 31,
+                                    "type": "ZoneType_Hand",
+                                    "ownerSeatId": 2,
+                                    "objectInstanceIds": [1, 2, 3, 4],
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+        }
+    )
+    engine.request_advice(force=True)
+
+    report = build_debug_report(
+        engine,
+        settings={"provider": "mtgacoach", "license_key": "sk-secret-123", "ollama_model": "qwen3:8b"},
+        advice_history=["• Hold up Village Rites."],
+    )
+    assert report["settings"]["license_key"] == "***"
+    assert report["settings"]["ollama_model"] == "qwen3:8b"
+    assert report["game_state_snapshot"]["opponent"]["hand_count"] == 4
+    assert "hand: 4" in report["board_summary"]
+    assert len(report["raw_zones"]) == 1
+    assert len(report["recent_llm_calls"]) == 1
+    assert report["recent_llm_calls"][0]["advice"] == "Hold up Village Rites."
+    assert "DETAILED LOGS: ENABLED" in report["player_log_tail"]
+
+    out_path = save_debug_report(engine, output_dir=tmp_path / "reports", settings={"license_key": "secret"})
+    assert out_path.is_file()
+    parsed = json.loads(out_path.read_text(encoding="utf-8"))
+    assert parsed["settings"]["license_key"] == "***"
+
+
+def test_main_window_debug_shortcut_and_opp_hand_display(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("MTGACOACH_SKIP_ENGINE_START", "1")
+    reset_settings()
+    sm = SettingsManager(tmp_path / "settings.json")
+    monkeypatch.setattr("arenamcp.desktop.main_window.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.debug_report.DEBUG_REPORTS_DIR", tmp_path / "debug_reports")
+
+    from PySide6.QtWidgets import QApplication
+
+    from arenamcp.desktop.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    win = MainWindow()
+
+    win._on_state_ui(
+        {
+            "local_seat_id": 1,
+            "turn": {"turn_number": 8, "priority_player": 1, "phase": "Phase_Main2"},
+            "you": {"life": 23, "hand": [{"name": "Mountain"}]},
+            "opponent": {"life": 25, "hand_count": 4},
+        }
+    )
+    assert "You 23 / Opp 25 (4 cards)" in win.turn_label.text()
+
+    saved_path = win._save_debug_report()
+    assert saved_path is not None
+    assert saved_path.is_file()
+    assert saved_path.parent == tmp_path / "debug_reports"
+    assert str(saved_path) in win.advice_log.toPlainText()
+    assert saved_path.name in win.statusBar().currentMessage()
+    win.close()

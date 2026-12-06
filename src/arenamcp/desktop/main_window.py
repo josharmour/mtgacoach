@@ -12,6 +12,7 @@ from typing import Any
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from arenamcp import __version__
 from arenamcp.coach import CoachEngine
+from arenamcp.debug_report import save_debug_report
 from arenamcp.desktop.settings_dialog import SettingsDialog
 from arenamcp.desktop.tts_manager import TtsManager
 from arenamcp.llm_backend import create_backend
@@ -85,6 +87,7 @@ class MainWindow(QMainWindow):
 
         QShortcut(QKeySequence("F5"), self, activated=self._request_advice)
         QShortcut(QKeySequence("F10"), self, activated=self._engine.repeat_last_advice)
+        QShortcut(QKeySequence("F12"), self, activated=self._save_debug_report)
 
         if not os.environ.get("MTGACOACH_SKIP_ENGINE_START"):
             QTimer.singleShot(100, self._engine.start)
@@ -103,6 +106,11 @@ class MainWindow(QMainWindow):
         logs_act = QAction("Check Arena Detailed Logs…", self)
         logs_act.triggered.connect(self._check_logs)
         tools.addAction(logs_act)
+
+        debug_act = QAction("Save Local Debug Report…", self)
+        debug_act.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        debug_act.triggered.connect(self._save_debug_report)
+        tools.addAction(debug_act)
 
         tools.addSeparator()
         cfg_act = QAction("Model && Voice Settings…", self)
@@ -202,12 +210,41 @@ class MainWindow(QMainWindow):
         opp = snap.get("opponent") or {}
         is_you = turn.get("priority_player") == snap.get("local_seat_id")
         phase = str(turn.get("phase") or "").removeprefix("Phase_")
+        opp_hand = int(opp.get("hand_count") or 0)
+        hand_word = "card" if opp_hand == 1 else "cards"
         self.turn_label.setText(
-            f"Turn {tnum} · {phase} · You {you.get('life', 20)} / Opp {opp.get('life', 20)}"
+            f"Turn {tnum} · {phase} · You {you.get('life', 20)} / Opp {opp.get('life', 20)} ({opp_hand} {hand_word})"
         )
         self.turn_label.setProperty("who", "you" if is_you else "opp")
         hand_names = ", ".join(c.get("name", "") for c in you.get("hand") or []) or "(empty)"
         self.board_label.setText(f"Hand: {hand_names}")
+
+    def _save_debug_report(self) -> Path | None:
+        try:
+            history = [line for line in self.advice_log.toPlainText().splitlines() if line.strip()]
+            path = save_debug_report(
+                self._engine,
+                settings=self._settings.as_dict(),
+                advice_history=history,
+            )
+        except Exception as exc:
+            logger.warning("Failed to save debug report: %s", exc)
+            self.statusBar().showMessage(f"Debug report failed: {exc}", 8000)
+            return None
+
+        copied = False
+        try:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(str(path))
+                copied = True
+        except Exception:
+            pass
+
+        self.advice_log.appendPlainText(f"[Debug report saved: {path}]\n")
+        suffix = " (path copied)" if copied else ""
+        self.statusBar().showMessage(f"Debug report saved: {path.name}{suffix}", 10000)
+        return path
 
     def _check_logs(self) -> None:
         ok, msg = _check_detailed_logs(self._engine.watcher.log_path)

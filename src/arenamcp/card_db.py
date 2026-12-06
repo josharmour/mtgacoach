@@ -23,6 +23,29 @@ logger = logging.getLogger(__name__)
 # every affordability tag in the prompt was wrong.  Nothing may present one of
 # these as a type line.
 _NUMERIC_TYPE_CODE_RE = re.compile(r"^\s*\d+(?:\s*,\s*\d+)*\s*$")
+_MANA_SYMBOL_RE = re.compile(r"\{([^}]+)\}")
+_MANA_COLORS = frozenset({"W", "U", "B", "R", "G", "C"})
+
+
+def _mana_cost_to_cmc(mana_cost: str | None) -> int:
+    """Calculate converted mana cost from a mana cost string like ``{1}{B}{R}``."""
+    if not mana_cost:
+        return 0
+    cmc = 0
+    for sym in _MANA_SYMBOL_RE.findall(mana_cost):
+        clean = sym.strip()
+        if clean.isdigit():
+            cmc += int(clean)
+        elif "/" in clean:
+            head = clean.split("/", 1)[0]
+            cmc += int(head) if head.isdigit() else 1
+        elif clean.upper() in _MANA_COLORS:
+            cmc += 1
+        elif clean.upper() == "X":
+            cmc += 0
+        else:
+            cmc += 1
+    return cmc
 
 
 def is_bogus_type_line(type_line: str | None) -> bool:
@@ -261,8 +284,6 @@ class MTGADatabaseAdapter:
         return self._card_info(card)
 
     def _card_info(self, card: Any) -> CardInfo:
-        from arenamcp.mana import mana_cost_to_cmc
-
         related_faces = []
         ids = getattr(card, "linked_face_ids", [])
         linked_ids = [gid for gid in ids if type(gid) is int and gid > 0] if type(ids) is list else []
@@ -284,7 +305,7 @@ class MTGADatabaseAdapter:
             oracle_text=card.oracle_text or "",
             type_line=self._type_line(card),
             mana_cost=mana_cost,
-            cmc=float(mana_cost_to_cmc(mana_cost)),
+            cmc=float(_mana_cost_to_cmc(mana_cost)),
             colors=self._colors(card),
             arena_id=card.grp_id,
             source="mtgadb",
@@ -725,6 +746,8 @@ def get_card_database() -> FallbackCardDatabase:
             from arenamcp.mtgjson import get_mtgjson
 
             mtgjson_db = get_mtgjson()
+        except ImportError:
+            logger.debug("Optional MTGJSON module not present")
         except Exception as e:
             logger.warning(f"MTGJSON init failed: {e}")
 
