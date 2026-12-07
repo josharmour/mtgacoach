@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -80,6 +82,27 @@ def check_subscription(license_key: str, *, base_url: str = WEBSITE_BASE) -> Sub
         return SubscriptionStatus(status="unknown", message=f"Could not reach mtgacoach.com: {exc}")
 
 
+class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip sensitive auth headers when following cross-origin redirects (e.g. to R2)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        orig = urllib.parse.urlparse(req.full_url)
+        dest = urllib.parse.urlparse(new_req.full_url)
+        if (orig.scheme.lower(), orig.netloc.lower()) != (dest.scheme.lower(), dest.netloc.lower()):
+            for hdrs in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdrs.keys()):
+                    if key.lower() in ("authorization", "x-mtgacoach-redirect-safe"):
+                        hdrs.pop(key, None)
+        return new_req
+
+
+def _download_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_StripAuthRedirectHandler())
+
+
 def download_pro_installer(
     license_key: str,
     dest_dir: Path,
@@ -87,6 +110,8 @@ def download_pro_installer(
     lane: str = "master",
     rid: str | None = None,
     base_url: str = WEBSITE_BASE,
+    progress_cb: Callable[[int, int | None], None] | None = None,
+    opener=None,
 ) -> Path:
     """Download the authenticated Pro installer for an active Patron to ``dest_dir``."""
     key = (license_key or "").strip()
@@ -100,16 +125,36 @@ def download_pro_installer(
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     out_path = dest_dir / filename
+    tmp_path = out_path.with_name(f"{out_path.name}.part")
     req = urllib.request.Request(
         url,
         headers={
             "Authorization": f"Bearer {key}",
             "User-Agent": "mtgacoach-open/4.2",
+            "X-MTGACoach-Redirect-Safe": "1",
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        out_path.write_bytes(resp.read())
+    open_fn = opener or _download_opener().open
+    try:
+        with open_fn(req, timeout=120) as resp:
+            hdrs = getattr(resp, "headers", None)
+            raw_len = hdrs.get("Content-Length") if hdrs is not None else None
+            total_bytes = int(raw_len) if raw_len and str(raw_len).strip().isdigit() else None
+            downloaded = 0
+            with tmp_path.open("wb") as handle:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(downloaded, total_bytes)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     if target_rid == "linux-x64":
         os.chmod(out_path, 0o755)
     return out_path

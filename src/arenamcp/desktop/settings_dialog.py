@@ -5,6 +5,7 @@ from __future__ import annotations
 import webbrowser
 from pathlib import Path
 
+from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -33,6 +34,30 @@ from arenamcp.subscription import (
 )
 
 
+class _ProDownloadWorker(QThread):
+    """Download the Pro installer in a background thread so the dialog stays responsive."""
+
+    progress = Signal(int, object)
+    finished_path = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, license_key: str, dest_dir: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._key = license_key
+        self._dest = dest_dir
+
+    def run(self) -> None:
+        try:
+            installer = download_pro_installer(
+                self._key,
+                self._dest,
+                progress_cb=lambda done, total: self.progress.emit(done, total),
+            )
+            self.finished_path.emit(str(installer))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class SettingsDialog(QDialog):
     """Configure local Ollama, Kokoro voice, or the Patreon custom fine-tuned Magic model."""
 
@@ -41,6 +66,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Model & Voice Settings")
         self.setMinimumWidth(540)
         self._settings = get_settings()
+        self._download_worker: _ProDownloadWorker | None = None
         self._build_ui()
         self._load_values()
 
@@ -200,19 +226,69 @@ class SettingsDialog(QDialog):
             self.install_pro_btn.setVisible(False)
 
     def _install_pro_edition(self) -> None:
+        if self._download_worker is not None and self._download_worker.isRunning():
+            return
         key = self.license_key.text().strip()
         self._settings.set("license_key", key, save=True)
-        try:
-            dest = Path.home() / ".mtgacoach-open" / "downloads"
-            installer = download_pro_installer(key, dest)
-            launch_installer(installer)
+        dest = Path.home() / ".mtgacoach-open" / "downloads"
+        self.install_pro_btn.setEnabled(False)
+        self.patreon_status.setText("Downloading MTGA Coach Pro…")
+
+        worker = _ProDownloadWorker(key, dest, self)
+        self._download_worker = worker
+        worker.progress.connect(self._on_pro_download_progress)
+        worker.finished_path.connect(self._on_pro_download_finished)
+        worker.failed.connect(self._on_pro_download_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_pro_download_progress(self, downloaded: int, total: object) -> None:
+        done_mb = downloaded / (1024 * 1024)
+        if isinstance(total, int) and total > 0:
+            total_mb = total / (1024 * 1024)
+            self.patreon_status.setText(f"Downloading MTGA Coach Pro… {done_mb:.1f} / {total_mb:.1f} MB")
+        else:
+            self.patreon_status.setText(f"Downloading MTGA Coach Pro… {done_mb:.1f} MB")
+
+    def _on_pro_download_finished(self, installer_path: str) -> None:
+        self._download_worker = None
+        self.install_pro_btn.setEnabled(True)
+        self.patreon_status.setText("Pro installer downloaded!")
+        installer = Path(installer_path)
+        launch_installer(installer)
+        if self.isVisible():
             QMessageBox.information(
                 self,
                 "MTGA Coach Pro",
                 f"Downloaded Pro installer to:\n{installer}\n\nFollow the installer prompts to switch to MTGA Coach Pro.",
             )
-        except Exception as exc:
-            QMessageBox.warning(self, "Pro Download Failed", str(exc))
+
+    def _on_pro_download_failed(self, err: str) -> None:
+        self._download_worker = None
+        self.install_pro_btn.setEnabled(True)
+        self.patreon_status.setText("Pro download failed.")
+        if self.isVisible():
+            QMessageBox.warning(self, "Pro Download Failed", err)
+
+    def closeEvent(self, event) -> None:
+        self._detach_download_worker()
+        super().closeEvent(event)
+
+    def reject(self) -> None:
+        self._detach_download_worker()
+        super().reject()
+
+    def _detach_download_worker(self) -> None:
+        worker = self._download_worker
+        if worker is not None and worker.isRunning():
+            worker.setParent(None)
+            try:
+                worker.progress.disconnect(self._on_pro_download_progress)
+                worker.finished_path.disconnect(self._on_pro_download_finished)
+                worker.failed.disconnect(self._on_pro_download_failed)
+            except (RuntimeError, TypeError):
+                pass
+            self._download_worker = None
 
     def _save_and_close(self) -> None:
         provider = "mtgacoach" if self.rb_patreon.isChecked() else "ollama"

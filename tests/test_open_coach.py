@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.server
 import io
 import json
+import threading
 from pathlib import Path
 
 from arenamcp.coach import CoachEngine
@@ -309,9 +311,119 @@ def test_patreon_subscription_check_and_pro_download(monkeypatch, tmp_path: Path
     assert st.is_valid is True
     assert st.pro_access is True
 
-    downloaded = download_pro_installer("sk-patron-abc", tmp_path, lane="master", rid="win-x64")
+    downloaded = download_pro_installer(
+        "sk-patron-abc", tmp_path, lane="master", rid="win-x64", opener=fake_open
+    )
     assert downloaded.name.endswith("-master-win-x64-Setup.exe")
     assert downloaded.read_bytes() == b"FAKE-INSTALLER-PAYLOAD"
+
+
+def test_pro_download_strips_auth_on_cross_origin_redirect_and_keeps_same_origin(tmp_path: Path) -> None:
+    payload = b"MZ-PRO-INSTALLER-PAYLOAD" * 64
+    origin_a_requests: list[tuple[str, dict[str, str]]] = []
+    origin_b_requests: list[tuple[str, dict[str, str]]] = []
+
+    class OriginBHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            origin_b_requests.append((self.path, hdrs))
+            if "X-Amz-Signature=sig" not in self.path:
+                self.send_response(403)
+                self.end_headers()
+                return
+            if "authorization" in hdrs or "x-mtgacoach-redirect-safe" in hdrs:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"InvalidArgument: Only one auth mechanism allowed")
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OriginBHandler)
+    port_b = srv_b.server_address[1]
+
+    class OriginAHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            origin_a_requests.append((self.path, hdrs))
+            if self.path == "/v1/pro/download/master/win-x64":
+                if hdrs.get("authorization") != "Bearer sk-patron-abc":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if hdrs.get("x-mtgacoach-redirect-safe") != "1":
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port_b}/r2/Setup.exe?X-Amz-Signature=sig")
+                self.end_headers()
+                return
+            if self.path == "/v1/pro/download/stable/win-x64":
+                self.send_response(302)
+                self.send_header("Location", "/same-origin-target")
+                self.end_headers()
+                return
+            if self.path == "/same-origin-target":
+                if hdrs.get("authorization") != "Bearer sk-patron-abc":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OriginAHandler)
+    port_a = srv_a.server_address[1]
+
+    t_a = threading.Thread(target=srv_a.serve_forever, daemon=True)
+    t_b = threading.Thread(target=srv_b.serve_forever, daemon=True)
+    t_a.start()
+    t_b.start()
+    try:
+        progress_events: list[tuple[int, int | None]] = []
+        cross_path = download_pro_installer(
+            "sk-patron-abc",
+            tmp_path,
+            lane="master",
+            rid="win-x64",
+            base_url=f"http://127.0.0.1:{port_a}",
+            progress_cb=lambda done, total: progress_events.append((done, total)),
+        )
+        assert cross_path.read_bytes() == payload
+        assert not cross_path.with_name(f"{cross_path.name}.part").exists()
+        assert progress_events[-1] == (len(payload), len(payload))
+        assert len(origin_b_requests) == 1
+        assert "authorization" not in origin_b_requests[0][1]
+        assert "x-mtgacoach-redirect-safe" not in origin_b_requests[0][1]
+
+        # Control: same-origin redirect preserves Authorization
+        same_path = download_pro_installer(
+            "sk-patron-abc",
+            tmp_path,
+            lane="stable",
+            rid="win-x64",
+            base_url=f"http://127.0.0.1:{port_a}",
+        )
+        assert same_path.read_bytes() == payload
+        assert any(path == "/same-origin-target" for path, _ in origin_a_requests)
+    finally:
+        srv_a.shutdown()
+        srv_b.shutdown()
+        srv_a.server_close()
+        srv_b.server_close()
 
 
 def test_desktop_main_window_constructs_offscreen(monkeypatch, tmp_path: Path) -> None:
