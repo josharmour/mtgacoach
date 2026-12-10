@@ -7,10 +7,18 @@ the 2026-10-19 log every single object put on the stack appeared at index 0
 exactly that order (ledger #115). The log snapshot walks the zone's ids
 (``GameState.get_objects_in_zone``), so it keeps that order.
 
+Arena GRE messages serialize
+``MtgZone.VisibleCards``, which follows the order in which Arena's merged
+GameStateMessage gained its game objects. A new object is appended, so a
+bridge stack arrives roughly bottom-first: bug reports with the bridge
+connected list [515, 516, 517] with Erode (517) on top, while the log-only
+reports list the newest id first. ``MtgZone.CardIds`` copies the zone's
+``objectInstanceIds``, and the bridges send it as ``card_ids``.
+:func:`order_top_first` puts a bridge stack into the log's order once, where
+the snapshot overlay is built (``server._get_bridge_overlay``).
+
 Consumers read :func:`stack_top` for the object that resolves next. To walk
 the stack from the top, they iterate ``state["stack"]`` front to back.
-:func:`order_top_first` normalizes an ordered list of stack items into
-top-first order.
 """
 
 from __future__ import annotations

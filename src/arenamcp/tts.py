@@ -189,7 +189,7 @@ VOICES_FILE = "voices-v1.0.bin"
 # and kokoro_onnx speaks with voice[len(tokens)], so short lines got a different
 # voice: for am_fenrir, "Passing." (7 tokens) used a row with cosine 0.32 to row
 # 90 and 2.6x its norm, and was spoken faster. Every line now uses this length's
-# row. Coaching lines run a median ~100 tokens (standalone.log 2026-10-18); row
+# row. Coaching lines run a median ~100 tokens (session log 2026-10-18); row
 # 90 is central to rows 60-260 for all 28 voices (mean cosine 0.98) and keeps
 # their pace (29.5 tokens/s for am_fenrir vs 30.3 natively).
 STYLE_TOKENS = 90

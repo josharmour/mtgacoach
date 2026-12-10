@@ -1,4 +1,4 @@
-"""Draft card evaluation logic for MTGA Coach Open.
+"""Draft card evaluation logic shared between MCP server and standalone.
 
 This module contains the composite scoring logic for draft picks, combining:
 - 17lands GIH win rate data

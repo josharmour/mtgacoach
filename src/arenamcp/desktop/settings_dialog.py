@@ -1,4 +1,4 @@
-"""Model, Kokoro voice, and optional Patreon Pro upgrade settings dialog."""
+"""Model, coaching, Kokoro voice, and optional Patreon Pro upgrade settings dialog."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ class _ProDownloadWorker(QThread):
 
 
 class SettingsDialog(QDialog):
-    """Configure local Ollama, Kokoro voice, or the Patreon custom fine-tuned Magic model."""
+    """Configure local Ollama/oMLX, coaching style, Kokoro voice, or Patreon custom model."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -77,18 +77,18 @@ class SettingsDialog(QDialog):
         # Provider choice
         prov_box = QGroupBox("AI Model Provider")
         prov_layout = QVBoxLayout(prov_box)
-        self.rb_ollama = QRadioButton("Local Ollama (Free, Private — Runs on Your Machine)")
+        self.rb_ollama = QRadioButton("Local Ollama / oMLX (Free, Private — Runs on Your Machine)")
         self.rb_patreon = QRadioButton("MTGA Coach Custom Fine-Tuned Magic Model (Patreon)")
         prov_layout.addWidget(self.rb_ollama)
         prov_layout.addWidget(self.rb_patreon)
         root.addWidget(prov_box)
 
         # Ollama settings
-        ollama_box = QGroupBox("Local Ollama")
+        ollama_box = QGroupBox("Local Ollama / oMLX")
         ollama_form = QFormLayout(ollama_box)
         self.ollama_url = QLineEdit()
         self.ollama_url.setPlaceholderText("http://localhost:11434/v1")
-        ollama_form.addRow("Ollama URL:", self.ollama_url)
+        ollama_form.addRow("Server URL:", self.ollama_url)
 
         model_row = QHBoxLayout()
         self.ollama_model = QComboBox()
@@ -99,6 +99,27 @@ class SettingsDialog(QDialog):
         model_row.addWidget(detect_btn)
         ollama_form.addRow("Model:", model_row)
         root.addWidget(ollama_box)
+
+        # Coaching intelligence settings
+        coach_box = QGroupBox("Coaching Behavior")
+        coach_form = QFormLayout(coach_box)
+        self.advice_style = QComboBox()
+        self.advice_style.addItem("Quick (Concise spoken play)", "quick")
+        self.advice_style.addItem("Chatty (Detailed explanation)", "chatty")
+        coach_form.addRow("Advice Style:", self.advice_style)
+
+        self.prompt_profile = QComboBox()
+        self.prompt_profile.addItem("Auto (Compact for Ollama, Full for Patreon)", "auto")
+        self.prompt_profile.addItem("Compact (Faster local models)", "compact")
+        self.prompt_profile.addItem("Full (Maximum context)", "full")
+        coach_form.addRow("Context Profile:", self.prompt_profile)
+
+        self.auto_deck_strategy = QCheckBox("Build oracle-grounded deck playbook automatically")
+        coach_form.addRow(self.auto_deck_strategy)
+
+        self.auto_game_plan = QCheckBox("Maintain live multi-turn game plan")
+        coach_form.addRow(self.auto_game_plan)
+        root.addWidget(coach_box)
 
         # Voice settings
         voice_box = QGroupBox("Spoken Voice (Local Kokoro TTS)")
@@ -122,7 +143,7 @@ class SettingsDialog(QDialog):
         voice_form.addRow("Speed:", self.tts_speed)
         root.addWidget(voice_box)
 
-        # Subtle Patreon custom model + Pro upgrade section
+        # Optional Patreon custom model + Pro upgrade section
         patreon_box = QGroupBox("Optional Upgrade: Custom Fine-Tuned Magic Model (Patreon)")
         patreon_layout = QVBoxLayout(patreon_box)
         note = QLabel(
@@ -180,6 +201,19 @@ class SettingsDialog(QDialog):
         self.ollama_url.setText(str(self._settings.get("ollama_url", "http://localhost:11434/v1")))
         self.ollama_model.setCurrentText(str(self._settings.get("ollama_model", "qwen3:8b")))
         self.license_key.setText(str(self._settings.get("license_key", "")))
+
+        saved_style = str(self._settings.get("advice_style", "quick")).lower()
+        idx_style = self.advice_style.findData(saved_style)
+        if idx_style >= 0:
+            self.advice_style.setCurrentIndex(idx_style)
+
+        saved_prof = str(self._settings.get("prompt_profile", "auto")).lower()
+        idx_prof = self.prompt_profile.findData(saved_prof)
+        if idx_prof >= 0:
+            self.prompt_profile.setCurrentIndex(idx_prof)
+
+        self.auto_deck_strategy.setChecked(bool(self._settings.get("auto_deck_strategy", True)))
+        self.auto_game_plan.setChecked(bool(self._settings.get("auto_game_plan", True)))
 
         self.tts_enabled.setChecked(bool(self._settings.get("tts_enabled", True)))
         saved_voice = str(self._settings.get("tts_voice", "am_fenrir"))
@@ -298,6 +332,10 @@ class SettingsDialog(QDialog):
         )
         self._settings.set("ollama_model", self.ollama_model.currentText().strip() or "qwen3:8b", save=False)
         self._settings.set("license_key", self.license_key.text().strip(), save=False)
+        self._settings.set("advice_style", str(self.advice_style.currentData() or "quick"), save=False)
+        self._settings.set("prompt_profile", str(self.prompt_profile.currentData() or "auto"), save=False)
+        self._settings.set("auto_deck_strategy", self.auto_deck_strategy.isChecked(), save=False)
+        self._settings.set("auto_game_plan", self.auto_game_plan.isChecked(), save=False)
         self._settings.set("tts_enabled", self.tts_enabled.isChecked(), save=False)
         voice_id = self.tts_voice.currentData() or "am_fenrir"
         self._settings.set("tts_voice", str(voice_id), save=False)

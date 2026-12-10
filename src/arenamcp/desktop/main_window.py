@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -25,11 +26,11 @@ from PySide6.QtWidgets import (
 )
 
 from arenamcp import __version__
-from arenamcp.coach import CoachEngine
 from arenamcp.debug_report import save_debug_report
 from arenamcp.desktop.settings_dialog import SettingsDialog
 from arenamcp.desktop.tts_manager import TtsManager
 from arenamcp.llm_backend import create_backend
+from arenamcp.open_coach import OpenCoachSession
 from arenamcp.settings import get_settings
 from arenamcp.subscription import SUBSCRIBE_URL
 
@@ -63,7 +64,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"MTGA Coach Open {__version__}")
-        self.resize(520, 640)
+        self.resize(560, 700)
 
         self._settings = get_settings()
         self._tts = TtsManager(self)
@@ -74,7 +75,7 @@ class MainWindow(QMainWindow):
         self.stateUpdated.connect(self._on_state_ui)
         self.statusUpdated.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
 
-        self._engine = CoachEngine(
+        self._engine = OpenCoachSession(
             on_advice=self.adviceArrived.emit,
             on_state=self.stateUpdated.emit,
             on_status=self.statusUpdated.emit,
@@ -132,6 +133,12 @@ class MainWindow(QMainWindow):
         title.setProperty("role", "title")
         header.addWidget(title)
         header.addStretch(1)
+
+        self.outlook_chip = QLabel("")
+        self.outlook_chip.setProperty("chip", True)
+        self.outlook_chip.setVisible(False)
+        header.addWidget(self.outlook_chip)
+
         self.provider_chip = QLabel("Ollama")
         self.provider_chip.setProperty("chip", True)
         header.addWidget(self.provider_chip)
@@ -146,10 +153,30 @@ class MainWindow(QMainWindow):
         self.board_label.setWordWrap(True)
         root.addWidget(self.board_label)
 
+        self.plan_label = QLabel("")
+        self.plan_label.setProperty("role", "small")
+        self.plan_label.setWordWrap(True)
+        self.plan_label.setVisible(False)
+        root.addWidget(self.plan_label)
+
         self.advice_log = QPlainTextEdit()
         self.advice_log.setReadOnly(True)
-        self.advice_log.setPlaceholderText("Spoken coaching advice appears here during matches and drafts…")
+        self.advice_log.setPlaceholderText(
+            "Spoken coaching advice, draft picks, and match plans appear here during games and drafts…"
+        )
         root.addWidget(self.advice_log, 1)
+
+        ask_row = QHBoxLayout()
+        self.question_input = QLineEdit()
+        self.question_input.setPlaceholderText(
+            "Ask coach a question (e.g. What are my outs? Should I attack?)…"
+        )
+        self.question_input.returnPressed.connect(self._ask_question)
+        ask_row.addWidget(self.question_input, 1)
+        self.ask_btn = QPushButton("Ask")
+        self.ask_btn.clicked.connect(self._ask_question)
+        ask_row.addWidget(self.ask_btn)
+        root.addLayout(ask_row)
 
         controls = QHBoxLayout()
         self.advice_btn = QPushButton("Get Advice (F5)")
@@ -171,7 +198,7 @@ class MainWindow(QMainWindow):
         root.addLayout(controls)
 
         footer = QLabel(
-            "Free open-source log companion (Local Ollama). "
+            "Free read-only log companion (Local Ollama). "
             '<a href="https://mtgacoach.com/subscribe">Optional: Custom fine-tuned Magic model on Patreon</a>'
         )
         footer.setProperty("role", "small")
@@ -197,6 +224,20 @@ class MainWindow(QMainWindow):
             name="open-coach-advice",
         ).start()
 
+    def _ask_question(self) -> None:
+        q = self.question_input.text().strip()
+        if not q:
+            return
+        self.question_input.clear()
+        self.advice_log.appendPlainText(f"> {q}")
+        self.statusBar().showMessage("Asking coach…", 4000)
+        threading.Thread(
+            target=self._engine.ask_question,
+            args=(q,),
+            daemon=True,
+            name="open-coach-question",
+        ).start()
+
     def _on_advice_ui(self, text: str) -> None:
         self.advice_log.appendPlainText(f"• {text}\n")
         self._tts.speak(text)
@@ -218,6 +259,32 @@ class MainWindow(QMainWindow):
         self.turn_label.setProperty("who", "you" if is_you else "opp")
         hand_names = ", ".join(c.get("name", "") for c in you.get("hand") or []) or "(empty)"
         self.board_label.setText(f"Hand: {hand_names}")
+
+        # Live deterministic Outlook chip
+        outlook = snap.get("outlook") or {}
+        label = str(outlook.get("label") or "").strip()
+        pct = outlook.get("pct")
+        if label:
+            text = f"{label.title()} ({pct}%)" if isinstance(pct, int) else label.title()
+            self.outlook_chip.setText(text)
+            self.outlook_chip.setToolTip(str(outlook.get("facts") or outlook.get("headline") or ""))
+            self.outlook_chip.setVisible(True)
+        else:
+            self.outlook_chip.setVisible(False)
+
+        # Compact Playbook + Live GamePlan strip
+        plan_lines: list[str] = []
+        deck_pb = str(snap.get("deck_playbook") or "").strip()
+        game_plan = str(snap.get("game_plan") or "").strip()
+        if deck_pb:
+            plan_lines.append(f"Deck: {deck_pb}")
+        if game_plan:
+            plan_lines.append(f"Plan: {game_plan}")
+        if plan_lines:
+            self.plan_label.setText("\n".join(plan_lines))
+            self.plan_label.setVisible(True)
+        else:
+            self.plan_label.setVisible(False)
 
     def _save_debug_report(self) -> Path | None:
         try:
@@ -258,6 +325,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.Accepted:
             try:
                 self._engine.set_backend(create_backend())
+                self._engine.set_advice_style(str(self._settings.get("advice_style", "quick") or "quick"))
             except Exception as exc:
                 self.statusBar().showMessage(str(exc), 6000)
             self._refresh_provider_chip()

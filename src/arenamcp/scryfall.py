@@ -33,6 +33,28 @@ _SCRYFALL_HEADERS = {
 CACHE_MAX_AGE_HOURS = 24
 API_RATE_LIMIT_MS = 100
 
+_CRAFT_RARITY_PRIORITY = {"common": 4, "uncommon": 3, "rare": 2, "mythic": 1}
+_ARENA_LEGALITY_FORMATS = (
+    "standard",
+    "historic",
+    "timeless",
+    "brawl",
+    "standardbrawl",
+    "alchemy",
+    "pioneer",
+    "explorer",
+)
+_NON_PLAYABLE_LAYOUTS = frozenset({"token", "double_faced_token", "emblem", "art_series"})
+
+
+def _name_index_rank(card: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Rank Scryfall printings so Arena-playable English craftable prints win."""
+    has_arena = 1 if int(card.get("arena_id") or 0) > 0 else 0
+    is_en = 1 if card.get("lang") == "en" else 0
+    is_playable = 0 if card.get("layout") in _NON_PLAYABLE_LAYOUTS else 1
+    rarity_rank = _CRAFT_RARITY_PRIORITY.get(str(card.get("rarity") or "").lower(), 0)
+    return (has_arena, is_en, is_playable, rarity_rank)
+
 
 @dataclass
 class ScryfallCard:
@@ -92,6 +114,15 @@ class ScryfallCache:
             logger.error(f"Scryfall background initialization failed: {e}")
         finally:
             self._bulk_data_ready = True
+
+    def wait_for_bulk_data(self, timeout: float = 5.0) -> bool:
+        """Wait briefly for an already-cached bulk data load to finish."""
+        if self._bulk_data_ready:
+            return True
+        if not self._get_bulk_data_path().exists():
+            return False
+        self._thread.join(timeout=max(0.0, float(timeout)))
+        return self._bulk_data_ready
 
     def _get_bulk_data_path(self) -> Path:
         """Get path to the bulk data JSON file."""
@@ -161,8 +192,10 @@ class ScryfallCache:
             if arena_id is not None:
                 temp_index[arena_id] = card
             name = str(card.get("name") or "").casefold()
-            if name and (name not in name_index or card.get("lang") == "en"):
-                name_index[name] = card
+            if name:
+                prev = name_index.get(name)
+                if prev is None or _name_index_rank(card) > _name_index_rank(prev):
+                    name_index[name] = card
 
         with open(bulk_path, encoding="utf-8", errors="replace") as f:
             first_char = f.read(1)
@@ -334,6 +367,51 @@ class ScryfallCache:
         logger.debug(f"Added arena_id {arena_id} to not-found cache")
         return None
 
+    def _resolve_arena_printing_from_api(self, card_data: dict[str, Any]) -> dict[str, Any]:
+        """When /cards/named returns a paper-only print, prefer an Arena print if available."""
+        if int(card_data.get("arena_id") or 0) > 0:
+            return card_data
+        canon_name = str(card_data.get("name") or "").strip()
+        if not canon_name:
+            return card_data
+
+        idx_hit = self._name_index.get(canon_name.casefold())
+        if idx_hit is not None and int(idx_hit.get("arena_id") or 0) > 0:
+            return idx_hit
+
+        games = card_data.get("games") or ()
+        legalities = card_data.get("legalities") or {}
+        on_arena = "arena" in games or any(
+            str(legalities.get(fmt) or "").lower() in {"legal", "restricted", "banned"}
+            for fmt in _ARENA_LEGALITY_FORMATS
+        )
+        if not on_arena:
+            return card_data
+
+        self._rate_limit_api()
+        safe_name = canon_name.replace('"', '\\"')
+        try:
+            resp = requests.get(
+                "https://api.scryfall.com/cards/search",
+                params={"q": f'!"{safe_name}" game:arena', "unique": "prints"},
+                timeout=10,
+                headers=_SCRYFALL_HEADERS,
+            )
+            if resp.status_code != 200:
+                return card_data
+            prints = [
+                c
+                for c in (resp.json().get("data") or [])
+                if isinstance(c, dict)
+                and int(c.get("arena_id") or 0) > 0
+                and str(c.get("name") or "").casefold() == canon_name.casefold()
+            ]
+            if prints:
+                return max(prints, key=_name_index_rank)
+        except requests.RequestException as exc:
+            logger.debug("Arena printing search failed for '%s': %s", canon_name, exc)
+        return card_data
+
     def get_card_by_name(self, name: str) -> ScryfallCard | None:
         """Get card data by name using Scryfall API fuzzy search.
 
@@ -373,10 +451,13 @@ class ScryfallCache:
                 self._name_cache[name] = None  # Cache negative result
                 return None
             response.raise_for_status()
-            card_data = response.json()
+            card_data = self._resolve_arena_printing_from_api(response.json())
 
             # Cache the result
             self._name_cache[name] = card_data
+            aid = int(card_data.get("arena_id") or 0)
+            if aid > 0:
+                self._arena_index.setdefault(aid, card_data)
             return self._card_dict_to_scryfall_card(card_data)
         except requests.RequestException as e:
             logger.warning(f"API request failed for name '{name}': {e}")

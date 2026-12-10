@@ -12,10 +12,16 @@ from typing import TYPE_CHECKING, Any
 
 from arenamcp import __version__
 from arenamcp.card_db import initialized_card_database
+from arenamcp.open_coach import (
+    build_coach_snapshot,
+    build_ui_snapshot,
+    format_board_summary,
+    get_zones_debug_summary,
+)
 from arenamcp.settings import SETTINGS_DIR
 
 if TYPE_CHECKING:
-    from arenamcp.coach import CoachEngine
+    from arenamcp.open_coach import OpenCoachSession
 
 DEBUG_REPORTS_DIR = SETTINGS_DIR / "debug_reports"
 
@@ -67,24 +73,34 @@ def _check_detailed_logs_status(log_path: Path) -> tuple[bool, str]:
 
 def _collect_unresolved_card_ids(snapshot: dict[str, Any]) -> list[int]:
     unresolved: set[int] = set()
-    you = snapshot.get("you") or {}
-    opp = snapshot.get("opponent") or {}
-    buckets = [
-        you.get("hand") or [],
-        you.get("battlefield") or [],
-        you.get("graveyard") or [],
-        you.get("command") or [],
-        opp.get("revealed_hand") or [],
-        opp.get("battlefield") or [],
-        opp.get("graveyard") or [],
-        opp.get("command") or [],
-        snapshot.get("stack") or [],
-        snapshot.get("exile") or [],
-    ]
+    buckets: list[list[dict[str, Any]]] = []
+    if "you" in snapshot or "opponent" in snapshot:
+        you = snapshot.get("you") or {}
+        opp = snapshot.get("opponent") or {}
+        buckets.extend(
+            [
+                you.get("hand") or [],
+                you.get("battlefield") or [],
+                you.get("graveyard") or [],
+                you.get("command") or [],
+                opp.get("revealed_hand") or [],
+                opp.get("battlefield") or [],
+                opp.get("graveyard") or [],
+                opp.get("command") or [],
+                snapshot.get("stack") or [],
+                snapshot.get("exile") or [],
+            ]
+        )
+    else:
+        for zone_name in ("hand", "battlefield", "graveyard", "stack", "exile", "command"):
+            buckets.append(snapshot.get(zone_name) or [])
+
     for cards in buckets:
         for card in cards:
+            if not isinstance(card, dict):
+                continue
             name = str(card.get("name") or "")
-            if name.startswith("Card #"):
+            if name.startswith("Card #") or name.startswith("Card#") or name.startswith("Unknown ("):
                 try:
                     unresolved.add(int(card.get("grp_id") or 0))
                 except (TypeError, ValueError):
@@ -114,7 +130,7 @@ def _card_db_status(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_debug_report(
-    engine: CoachEngine,
+    session: OpenCoachSession,
     *,
     settings: dict[str, Any] | None = None,
     advice_history: list[str] | None = None,
@@ -122,12 +138,14 @@ def build_debug_report(
 ) -> dict[str, Any]:
     """Assemble a self-contained local diagnostic JSON payload for MTGA Coach Open."""
     now = datetime.now(timezone.utc)
-    log_path = Path(engine.watcher.log_path)
+    log_path = Path(session.watcher.log_path)
     detailed_ok, detailed_msg = _check_detailed_logs_status(log_path)
-    snapshot = engine.game_state.get_snapshot()
-    board_summary = engine.game_state.format_board_summary()
-    raw_zones = engine.game_state.get_zones_debug_summary()
-    draft = engine.draft_state
+
+    coach_snap = build_coach_snapshot(session.game_state)
+    ui_snap = build_ui_snapshot(coach_snap)
+    board_summary = format_board_summary(coach_snap)
+    raw_zones = get_zones_debug_summary(session.game_state)
+    draft = session.draft_state
 
     return {
         "created_at_utc": now.isoformat(),
@@ -139,13 +157,23 @@ def build_debug_report(
             "log_path": str(log_path),
             "exists": log_path.is_file(),
             "file_size": log_path.stat().st_size if log_path.is_file() else 0,
-            "file_position": engine.watcher.file_position,
-            "last_relevant_match_id": engine.watcher.last_relevant_match_id,
+            "file_position": session.watcher.file_position,
+            "last_relevant_match_id": session.watcher.last_relevant_match_id,
             "detailed_logs_ok": detailed_ok,
             "detailed_logs_message": detailed_msg,
         },
-        "card_database": _card_db_status(snapshot),
-        "game_state_snapshot": snapshot,
+        "card_database": _card_db_status(coach_snap),
+        "game_state_snapshot": ui_snap,
+        "core_game_state": {
+            "match_id": coach_snap.get("match_id"),
+            "format_name": coach_snap.get("format_name"),
+            "deck_name": coach_snap.get("deck_name"),
+            "deck_cards_count": len(coach_snap.get("deck_cards") or []),
+            "sideboard_cards_count": len(coach_snap.get("sideboard_cards") or []),
+            "turn": coach_snap.get("turn"),
+            "pending_decision": coach_snap.get("pending_decision"),
+            "legal_actions_count": len(coach_snap.get("legal_actions") or []),
+        },
         "board_summary": board_summary,
         "raw_zones": raw_zones,
         "draft_state": {
@@ -153,17 +181,17 @@ def build_debug_report(
             "set_code": str(getattr(draft, "set_code", "") or ""),
             "pack_number": int(getattr(draft, "pack_number", 0) or 0),
             "pick_number": int(getattr(draft, "pick_number", 0) or 0),
-            "current_pack": list(getattr(draft, "current_pack", []) or []),
+            "current_pack": list(getattr(draft, "cards_in_pack", []) or []),
             "picked_cards_count": len(getattr(draft, "picked_cards", []) or []),
         },
-        "recent_llm_calls": engine.get_recent_llm_calls(),
+        "recent_llm_calls": session.get_recent_llm_calls(),
         "advice_history": list(advice_history or []),
         "player_log_tail": _read_log_tail(log_path, max_bytes=max_log_bytes),
     }
 
 
 def save_debug_report(
-    engine: CoachEngine,
+    session: OpenCoachSession,
     *,
     output_dir: Path | None = None,
     settings: dict[str, Any] | None = None,
@@ -178,7 +206,7 @@ def save_debug_report(
     tmp_path = target_dir / f".{out_path.name}.{os.getpid()}.tmp"
 
     payload = build_debug_report(
-        engine,
+        session,
         settings=settings,
         advice_history=advice_history,
         max_log_bytes=max_log_bytes,

@@ -1,6 +1,6 @@
 # MTGA Coach Open
 
-**MTGA Coach Open** is a free, open-source, read-only spoken desktop companion for **Magic: The Gathering Arena**. It passively tails Arena's local `Player.log` file, tracks your live board and draft state, and gives concise spoken advice through local **Kokoro TTS** powered by **Ollama** running locally on your machine.
+**MTGA Coach Open** is a free, source-available, read-only spoken desktop companion for **Magic: The Gathering Arena**. It passively tails Arena's local `Player.log` file, tracks your live board, deck playbook, and draft state with deterministic combat and line-search analysis, and gives concise spoken advice through local **Kokoro TTS** powered by **Ollama / oMLX** running locally on your machine.
 
 [Download Open Edition](https://github.com/josharmour/mtgacoach/releases/tag/coach-open-feed) · [Installation Guide](INSTALL.md) · [Custom Magic Model (Patreon)](https://mtgacoach.com/subscribe)
 
@@ -60,11 +60,13 @@ Keep MTGA Coach Open open beside MTG Arena while you play Constructed or Limited
 
 ![Using MTGA Coach Open during a live match](docs/images/03-live-coaching.png)
 
-- **Automatic tracking:** Reads Arena's `Player.log` continuously to display current turn, phase, life totals, and hand cards.
-- **Spoken advice:** Delivers short tactical recommendations and draft pack evaluations through local **Kokoro TTS**.
+- **Automatic tracking & board outlook:** Reads Arena's `Player.log` continuously to display current turn, phase, life totals, hand cards, live deterministic outlook, and active deck playbook / multi-turn game plan.
+- **Deep gameplay & Limited coaching:** Oracle-grounded deck playbooks, combat & line-search math, smart triggers, interactive **Ask Coach** Q&A, 17Lands + card-rules draft & sealed advice, and Best-of-Three sideboard recommendations spoken through local **Kokoro TTS**.
 - **Controls:**
   - `F5` (**Get Advice**) — Ask for advice right now based on the current board state.
+  - **Ask Coach box** — Type any question (e.g. *"What are my outs?"* or *"Should I attack?"*) for an instant spoken answer.
   - `F10` (**Repeat**) — Replay the most recent spoken recommendation.
+  - `F12` — Save a local JSON debug report (with keys automatically redacted).
   - **Stop Speech** — Silence the current voice playback immediately.
   - **Tools → Check Arena Detailed Logs…** — Verify `Player.log` detection anytime.
 
@@ -86,4 +88,4 @@ Local Ollama models work completely free on your own hardware. If you want even 
 
 ## License
 
-[MIT](LICENSE)
+[PolyForm Noncommercial 1.0.0](LICENSE) — free for personal, noncommercial play and fully source-available to inspect and audit. Commercial use or redistribution in competing products requires a separate license from [mtgacoach.com](https://mtgacoach.com).

@@ -5,10 +5,11 @@ Provides a common protocol for card lookups across multiple data sources
 each source in order until a result is found.
 """
 
+import copy
 import logging
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass, replace
 from typing import Any, Protocol, runtime_checkable
 
 from arenamcp.card_facts.source_identity import single_face_source
@@ -23,29 +24,6 @@ logger = logging.getLogger(__name__)
 # every affordability tag in the prompt was wrong.  Nothing may present one of
 # these as a type line.
 _NUMERIC_TYPE_CODE_RE = re.compile(r"^\s*\d+(?:\s*,\s*\d+)*\s*$")
-_MANA_SYMBOL_RE = re.compile(r"\{([^}]+)\}")
-_MANA_COLORS = frozenset({"W", "U", "B", "R", "G", "C"})
-
-
-def _mana_cost_to_cmc(mana_cost: str | None) -> int:
-    """Calculate converted mana cost from a mana cost string like ``{1}{B}{R}``."""
-    if not mana_cost:
-        return 0
-    cmc = 0
-    for sym in _MANA_SYMBOL_RE.findall(mana_cost):
-        clean = sym.strip()
-        if clean.isdigit():
-            cmc += int(clean)
-        elif "/" in clean:
-            head = clean.split("/", 1)[0]
-            cmc += int(head) if head.isdigit() else 1
-        elif clean.upper() in _MANA_COLORS:
-            cmc += 1
-        elif clean.upper() == "X":
-            cmc += 0
-        else:
-            cmc += 1
-    return cmc
 
 
 def is_bogus_type_line(type_line: str | None) -> bool:
@@ -284,6 +262,8 @@ class MTGADatabaseAdapter:
         return self._card_info(card)
 
     def _card_info(self, card: Any) -> CardInfo:
+        from arenamcp.mana import mana_cost_to_cmc
+
         related_faces = []
         ids = getattr(card, "linked_face_ids", [])
         linked_ids = [gid for gid in ids if type(gid) is int and gid > 0] if type(ids) is list else []
@@ -305,7 +285,7 @@ class MTGADatabaseAdapter:
             oracle_text=card.oracle_text or "",
             type_line=self._type_line(card),
             mana_cost=mana_cost,
-            cmc=float(_mana_cost_to_cmc(mana_cost)),
+            cmc=float(mana_cost_to_cmc(mana_cost)),
             colors=self._colors(card),
             arena_id=card.grp_id,
             source="mtgadb",
@@ -547,8 +527,54 @@ class FallbackCardDatabase:
 
         return best
 
+    @staticmethod
+    def _clone_card_result(card: Any) -> Any:
+        """Return a shallow clone so merging never mutates source-owned objects."""
+        if is_dataclass(card) and not isinstance(card, type):
+            return replace(card)
+        return copy.copy(card)
+
+    @staticmethod
+    def _str_field(card: Any, attr: str) -> str:
+        val = getattr(card, attr, "")
+        return val if isinstance(val, str) else ""
+
+    @staticmethod
+    def _int_field(card: Any, attr: str) -> int:
+        val = getattr(card, attr, 0)
+        if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+            return 0
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return 0
+
+    def _is_name_result_complete(self, card: Any) -> bool:
+        """True when a name lookup already has rules, type/cost, Arena ID, rarity, and legalities."""
+        if not self._str_field(card, "oracle_text"):
+            return False
+        type_line = self._str_field(card, "type_line")
+        if not type_line or is_bogus_type_line(type_line):
+            return False
+        try:
+            if self._needs_enrichment(card):
+                return False
+        except (AttributeError, TypeError):
+            return False
+        if self._int_field(card, "arena_id") <= 0:
+            return False
+        if not self._str_field(card, "rarity"):
+            return False
+        legalities = getattr(card, "legalities", None)
+        if not isinstance(legalities, dict) or not legalities:
+            return False
+        return True
+
     def get_card_by_name(self, name: str) -> CardInfo | None:
-        """Look up a card by name, trying each source in order."""
+        """Look up a card by name, merging missing fields across identity-matched sources."""
+        best: CardInfo | None = None
+        cloned = False
+
         for source in self._sources:
             try:
                 result = source.get_card_by_name(name)
@@ -561,10 +587,131 @@ class FallbackCardDatabase:
                 )
                 continue
 
-            if result is not None and self._same_identity(name, result.name):
-                return result
+            if result is None or not self._same_identity(name, result.name):
+                continue
 
-        return None
+            if best is None:
+                best = result
+                if self._is_name_result_complete(best):
+                    return best
+                continue
+
+            if not cloned:
+                best = self._clone_card_result(best)
+                cloned = True
+
+            if not single_face_source(result):
+                best.single_face_source = False
+
+            res_aid = self._int_field(result, "arena_id")
+            if res_aid > 0 and self._int_field(best, "arena_id") <= 0:
+                best.arena_id = res_aid
+
+            res_rarity = self._str_field(result, "rarity")
+            if res_rarity and not self._str_field(best, "rarity"):
+                best.rarity = res_rarity
+
+            res_legalities = getattr(result, "legalities", None)
+            best_legalities = getattr(best, "legalities", None)
+            if (
+                isinstance(res_legalities, dict)
+                and res_legalities
+                and not (isinstance(best_legalities, dict) and best_legalities)
+            ):
+                best.legalities = dict(res_legalities)
+
+            res_ci = getattr(result, "color_identity", None)
+            best_ci = getattr(best, "color_identity", None)
+            if (
+                isinstance(res_ci, (list, tuple, set))
+                and res_ci
+                and not (isinstance(best_ci, (list, tuple, set)) and best_ci)
+            ):
+                best.color_identity = list(res_ci)
+
+            res_oracle = self._str_field(result, "oracle_text")
+            if res_oracle and not self._str_field(best, "oracle_text"):
+                best.oracle_text = res_oracle
+
+            res_type = self._str_field(result, "type_line")
+            best_type = self._str_field(best, "type_line")
+            if (
+                res_type
+                and not is_bogus_type_line(res_type)
+                and (not best_type or is_bogus_type_line(best_type))
+            ):
+                best.type_line = res_type
+
+            res_cost = self._str_field(result, "mana_cost")
+            if res_cost and not self._str_field(best, "mana_cost"):
+                best.mana_cost = res_cost
+
+            res_cmc = getattr(result, "cmc", 0.0)
+            best_cmc = getattr(best, "cmc", 0.0)
+            if (
+                isinstance(res_cmc, (int, float))
+                and not isinstance(res_cmc, bool)
+                and res_cmc
+                and not (isinstance(best_cmc, (int, float)) and not isinstance(best_cmc, bool) and best_cmc)
+            ):
+                best.cmc = res_cmc
+
+            res_colors = getattr(result, "colors", None)
+            best_colors = getattr(best, "colors", None)
+            if (
+                isinstance(res_colors, (list, tuple, set))
+                and res_colors
+                and not (isinstance(best_colors, (list, tuple, set)) and best_colors)
+            ):
+                best.colors = list(res_colors)
+
+            res_uri = self._str_field(result, "scryfall_uri")
+            if res_uri and not self._str_field(best, "scryfall_uri"):
+                best.scryfall_uri = res_uri
+
+            res_power = self._str_field(result, "power")
+            if res_power and not self._str_field(best, "power"):
+                best.power = res_power
+
+            res_toughness = self._str_field(result, "toughness")
+            if res_toughness and not self._str_field(best, "toughness"):
+                best.toughness = res_toughness
+
+            res_kw = getattr(result, "keywords", None)
+            best_kw = getattr(best, "keywords", None)
+            if (
+                isinstance(res_kw, (list, tuple, set))
+                and res_kw
+                and not (isinstance(best_kw, (list, tuple, set)) and best_kw)
+            ):
+                best.keywords = list(res_kw)
+
+            res_prod = getattr(result, "produced_mana", None)
+            best_prod = getattr(best, "produced_mana", None)
+            if (
+                isinstance(res_prod, (list, tuple, set))
+                and res_prod
+                and not (isinstance(best_prod, (list, tuple, set)) and best_prod)
+            ):
+                best.produced_mana = list(res_prod)
+
+            res_faces = getattr(result, "card_faces", None)
+            best_faces = getattr(best, "card_faces", None)
+            if (
+                isinstance(res_faces, (list, tuple))
+                and res_faces
+                and not (isinstance(best_faces, (list, tuple)) and best_faces)
+            ):
+                best.card_faces = list(res_faces)
+
+            res_layout = self._str_field(result, "layout")
+            if res_layout and not self._str_field(best, "layout"):
+                best.layout = res_layout
+
+            if self._is_name_result_complete(best):
+                return best
+
+        return best
 
     def get_ability_text(self, ability_id: int) -> str | None:
         """Look up ability text (delegates to MTGA adapter if available)."""
@@ -746,8 +893,6 @@ def get_card_database() -> FallbackCardDatabase:
             from arenamcp.mtgjson import get_mtgjson
 
             mtgjson_db = get_mtgjson()
-        except ImportError:
-            logger.debug("Optional MTGJSON module not present")
         except Exception as e:
             logger.warning(f"MTGJSON init failed: {e}")
 

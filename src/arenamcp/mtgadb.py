@@ -182,6 +182,7 @@ class MTGADatabase:
         self._card_cache: dict[int, MTGACard] = {}
         self._rarity_cache: dict[str, str | None] = {}
         self._prompt_cache: dict[int, str | None] = {}
+        self._linked_conjurations_cache: dict[int, list[tuple[int, int]]] = {}
         # Lowercased English title -> [(grp_id, expansion)], built on first use.
         self._name_index: dict[str, list[tuple[int, str]]] | None = None
         self._available = False
@@ -207,6 +208,7 @@ class MTGADatabase:
             self._error_count = 0
             self._card_cache.clear()
             self._rarity_cache.clear()
+            self._linked_conjurations_cache.clear()
 
             if not self._db_path or not self._db_path.exists():
                 logger.warning("MTGA database not available")
@@ -692,6 +694,7 @@ class MTGADatabase:
         with self._conn_lock:
             self._card_cache.clear()
             self._rarity_cache.clear()
+            self._linked_conjurations_cache.clear()
             self._prompt_cache.clear()
             self._name_index = None
 
@@ -850,6 +853,49 @@ class MTGADatabase:
                     names[int(row["Value"])] = text
             self._subtype_names = names
             return dict(names)
+
+    def get_linked_conjurations(self, grp_id: int) -> list[tuple[int, int]]:
+        """Return deduplicated ``(kind, linked_grp_id)`` pairs from Cards.AbilityIdToLinkedConjurations.
+
+        In MTGA's Cards table, ``kind == 1`` marks spellbook entries and ``kind == 2``
+        marks direct conjured cards. Returns ``[]`` when unavailable or unlinked.
+        """
+        try:
+            gid = int(grp_id)
+        except (TypeError, ValueError):
+            return []
+        if gid <= 0:
+            return []
+        with self._conn_lock:
+            cached = self._linked_conjurations_cache.get(gid)
+            if cached is not None:
+                return list(cached)
+            if (
+                not self._available
+                or not self._conn
+                or "AbilityIdToLinkedConjurations" not in self._card_columns
+            ):
+                return []
+            try:
+                row = self._conn.execute(
+                    "SELECT AbilityIdToLinkedConjurations FROM Cards WHERE GrpId = ?",
+                    (gid,),
+                ).fetchone()
+            except Exception as e:
+                logger.debug("Linked conjurations lookup failed for grp_id %s: %s", gid, e)
+                return []
+            raw = str(row["AbilityIdToLinkedConjurations"] or "") if row else ""
+            pairs: list[tuple[int, int]] = []
+            seen: set[tuple[int, int]] = set()
+            for entry in raw.split(","):
+                parts = entry.strip().split(":")
+                if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                    pair = (int(parts[1]), int(parts[2]))
+                    if pair not in seen:
+                        seen.add(pair)
+                        pairs.append(pair)
+            self._linked_conjurations_cache[gid] = pairs
+            return list(pairs)
 
     def close(self):
         """Close the database connection."""

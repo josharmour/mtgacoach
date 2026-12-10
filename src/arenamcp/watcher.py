@@ -250,7 +250,7 @@ def _default_log_path() -> str:
     import sys
 
     if sys.platform == "darwin":
-        # Native Mac client (Steam/Epic) — verified location.
+        # Native Mac client (native macOS client) — verified location.
         mac_log = Path.home() / "Library" / "Logs" / "Wizards Of The Coast" / "MTGA" / "Player.log"
         if mac_log.exists():
             return str(mac_log)

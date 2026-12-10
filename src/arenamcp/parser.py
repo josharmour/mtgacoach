@@ -192,7 +192,10 @@ class LogParser:
         coach's state showed no pending decision while Arena's clock ran.
         Known requests are re-emitted as a GreToClientEvent with an empty
         payload marked ``_summarized``. Every other summary still emits one
-        ``GREMessageType_Summarized`` marker.
+        ``GREMessageType_Summarized`` marker: the tactical coach log catch-up gate
+        only learns from it that the log will never reach the bridge's state
+        id (ledger #207: an OptionalActionMessage summary on 2026-10-20 left
+        it yielding for 29 s until the decision watchdog answered).
         """
         text = line.strip()
         if text.startswith("[Message summarized"):
