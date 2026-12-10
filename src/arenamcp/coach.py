@@ -384,9 +384,123 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         # "trigger"}), for the coaching UI to consume; None when the reply was
         # free text or structured advice is off.
         self.last_structured_choice: dict[str, Any] | None = None
+        self.last_overlay_actions: list[dict[str, Any]] = []
+        self._advice_hooks: list[Any] = []
         # Persistent, adaptive strategic plan. Lazily constructed (game_plan.py
         # imports CoachEngine, so a module-level import here would cycle).
         self._game_plan_mgr = None
+
+    def register_advice_hook(self, hook: Any) -> None:
+        """Register a callback invoked whenever ``get_advice`` produces advice or a Q&A answer."""
+        if callable(hook) and hook not in self._advice_hooks:
+            self._advice_hooks.append(hook)
+
+    def unregister_advice_hook(self, hook: Any) -> None:
+        """Remove a previously registered advice callback."""
+        if hook in self._advice_hooks:
+            self._advice_hooks.remove(hook)
+
+    def build_advice_structured_actions(
+        self,
+        game_state: dict[str, Any],
+        advice_text: str = "",
+    ) -> list[dict[str, Any]]:
+        """Convert ``last_structured_choice`` into structured cues when self-contained."""
+        choice = self.last_structured_choice
+        if not isinstance(choice, dict) or not choice.get("verified"):
+            return []
+        raw_action = str(choice.get("action") or "").strip()
+        if not raw_action:
+            return []
+        clean_action = re.sub(r"\s*\[[^\]]+\]", "", raw_action).strip()
+        low_action = clean_action.lower()
+        low_advice = str(advice_text or "").lower()
+
+        def _has_target_context(card_name: str) -> bool:
+            if not card_name or card_name.lower() not in low_advice:
+                return False
+            return bool(
+                re.search(
+                    r"\b(?:target(?:ing)?|kill|destroy|exile|remove|bounce|bolt|burn|shoot|point|counter|on|at)\b",
+                    low_advice,
+                )
+            )
+
+        if low_action.startswith("play "):
+            card = clean_action[5:].strip()
+            if card:
+                return [{"action_type": "play", "card_name": card, "reasoning": advice_text}]
+        elif low_action.startswith("cast "):
+            card = clean_action[5:].strip()
+            if card and not _has_target_context(card):
+                return [{"action_type": "cast_spell", "card_name": card, "reasoning": advice_text}]
+        elif low_action.startswith("activate "):
+            card = clean_action[9:].split(":", 1)[0].strip()
+            if card and not _has_target_context(card):
+                return [{"action_type": "activate_ability", "card_name": card, "reasoning": advice_text}]
+        elif low_action.startswith("equip "):
+            card = clean_action[6:].split(":", 1)[0].strip()
+            if card and not _has_target_context(card):
+                return [{"action_type": "equip", "card_name": card, "reasoning": advice_text}]
+        elif low_action.startswith("cycle "):
+            card = clean_action[6:].split(":", 1)[0].strip()
+            if card:
+                return [{"action_type": "cycle", "card_name": card, "reasoning": advice_text}]
+        return []
+
+    def build_overlay_frame(
+        self,
+        game_state: dict[str, Any],
+        advice_text: str = "",
+        *,
+        structured_actions: Any = None,
+        card_positions: Any = None,
+        expires_at: float | None = None,
+        banner_title: str = "",
+        banner_subtitle: str = "",
+    ):
+        """Build a Shared Core match overlay frame (``source="coach"``) for this advice."""
+        from arenamcp.overlay_cues import build_match_overlay_frame
+
+        actions = (
+            structured_actions
+            if structured_actions is not None
+            else self.build_advice_structured_actions(game_state, advice_text)
+        )
+        return build_match_overlay_frame(
+            game_state,
+            advice_text=advice_text,
+            structured_actions=actions or None,
+            source="coach",
+            card_positions=card_positions,
+            expires_at=expires_at,
+            banner_title=banner_title,
+            banner_subtitle=banner_subtitle,
+        )
+
+    def _notify_advice_hooks(
+        self,
+        game_state: dict[str, Any],
+        advice_text: str,
+        *,
+        trigger: str | None = None,
+        question: str | None = None,
+    ) -> None:
+        actions = self.build_advice_structured_actions(game_state, advice_text)
+        self.last_overlay_actions = actions
+        if not advice_text or not advice_text.strip() or is_backend_error_text(advice_text):
+            return
+        for hook in list(self._advice_hooks):
+            try:
+                hook(
+                    game_state=game_state,
+                    advice_text=advice_text,
+                    structured_actions=actions or None,
+                    trigger=trigger,
+                    question=question,
+                )
+            except Exception as exc:
+                logger.debug("Advice hook failed (non-fatal): %s", exc)
 
     def _ensure_game_plan_mgr(self):
         """Lazily construct and return the GamePlanManager (or None on failure)."""
@@ -5703,10 +5817,13 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         lang = get_coach_language()
         non_english = is_non_english(lang)
         voice_mode = narration_mode or getattr(self, "narration_mode", "advisor")
+        self.last_structured_choice = None
         # Model server down (circuit breaker open): no prompt, no call, no
         # 17 s wait — deterministic advice, and "offline" said once.
         if not llm_available(self._backend):
-            return self._offline_advice(game_state, trigger=trigger, threat=threat, question=question)
+            offline = self._offline_advice(game_state, trigger=trigger, threat=threat, question=question)
+            self._notify_advice_hooks(game_state, offline, trigger=trigger, question=question)
+            return offline
         self._note_model_available()
         # A question ("what are my outs?") gets the library inventory; advice
         # gets it when a search/scry/surveil/mill effect is in play.
@@ -6116,7 +6233,9 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
 
         if is_unavailable_text(response):
             # The breaker opened while this call was being prepared.
-            return self._offline_advice(game_state, trigger=trigger, threat=threat, question=question)
+            offline = self._offline_advice(game_state, trigger=trigger, threat=threat, question=question)
+            self._notify_advice_hooks(game_state, offline, trigger=trigger, question=question)
+            return offline
 
         if trigger == "threat_detected" and threat and (not response or is_backend_error_text(response)):
             response = self._build_threat_fallback(game_state, threat)
@@ -6184,4 +6303,5 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             f"[TIMING] API call: {api_time:.0f}ms, total: {total_time:.0f}ms, response: {len(response)} chars"
         )
 
+        self._notify_advice_hooks(game_state, response, trigger=trigger, question=question)
         return response

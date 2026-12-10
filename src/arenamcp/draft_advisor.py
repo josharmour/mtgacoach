@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import html
 import json
 import logging
 import re
+import threading
+import time
 from collections import Counter
 from typing import Any
 
@@ -34,6 +37,7 @@ DRAFT_BUILD_CALL_CLASS = "draft.build"
 
 # Bounded native thinking policy for draft.pick calls (Gemma-4 + MTP enforces
 # thinking_token_budget cleanly within the pick timeout).
+DRAFT_PICK_DEFAULT_TIMEOUT_S = 12.0
 DRAFT_PICK_BASE_MAX_TOKENS = 1200
 DRAFT_PICK_THINKING_MIN_TIMEOUT_S = 5.0
 DRAFT_PICK_THINKING_MIN_CLOCK_S = 10.0
@@ -42,6 +46,43 @@ DRAFT_PICK_OPENING_BUDGET = 256
 DRAFT_PICK_PIVOTAL_BUDGET = 192
 DRAFT_BUILD_THINKING_MIN_TIMEOUT_S = 10.0
 DRAFT_BUILD_THINKING_BUDGET = 768
+
+_ACTIVE_PICK_LOCK = threading.Lock()
+_ACTIVE_PICK_COND = threading.Condition(_ACTIVE_PICK_LOCK)
+_ACTIVE_PICK_COUNT = 0
+
+
+def active_draft_pick_count() -> int:
+    """Return the number of currently in-flight ``draft.pick`` model calls."""
+    with _ACTIVE_PICK_LOCK:
+        return _ACTIVE_PICK_COUNT
+
+
+def wait_until_draft_pick_idle(timeout: float = 15.0) -> bool:
+    """Block until no ``draft.pick`` call is active so background tasks yield cleanly."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _ACTIVE_PICK_COND:
+        while _ACTIVE_PICK_COUNT > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            _ACTIVE_PICK_COND.wait(timeout=remaining)
+        return True
+
+
+@contextlib.contextmanager
+def _track_active_draft_pick():
+    global _ACTIVE_PICK_COUNT
+    with _ACTIVE_PICK_COND:
+        _ACTIVE_PICK_COUNT += 1
+    try:
+        yield
+    finally:
+        with _ACTIVE_PICK_COND:
+            _ACTIVE_PICK_COUNT = max(0, _ACTIVE_PICK_COUNT - 1)
+            if _ACTIVE_PICK_COUNT == 0:
+                _ACTIVE_PICK_COND.notify_all()
+
 
 _BAND_RANK = {
     "rarely played": 0,
@@ -854,7 +895,7 @@ def _deck_colors_hint(fallback: dict[str, Any], pool: list[dict[str, Any]], lane
 class DraftAdvisor:
     """One bounded model call per pick, with a validated deterministic fallback."""
 
-    def __init__(self, backend: Any, timeout: float = 8.0) -> None:
+    def __init__(self, backend: Any, timeout: float = DRAFT_PICK_DEFAULT_TIMEOUT_S) -> None:
         self._backend = backend
         self._timeout = timeout
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -1121,20 +1162,21 @@ class DraftAdvisor:
             timeout_s=self._timeout,
             required=required,
         )
-        self._pending = self._executor.submit(
-            self._complete,
-            message,
-            DRAFT_SYSTEM_PROMPT,
-            max_tokens,
-            {"type": "json_object"},
-            DRAFT_PICK_CALL_CLASS,
-            enable_thinking=enable_thinking,
-            reasoning_effort=reasoning_effort,
-            thinking_token_budget=thinking_budget,
-        )
         response, payload = "", None
         try:
-            response = self._pending.result(timeout=self._timeout)
+            with _track_active_draft_pick():
+                self._pending = self._executor.submit(
+                    self._complete,
+                    message,
+                    DRAFT_SYSTEM_PROMPT,
+                    max_tokens,
+                    {"type": "json_object"},
+                    DRAFT_PICK_CALL_CLASS,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                    thinking_token_budget=thinking_budget,
+                )
+                response = self._pending.result(timeout=self._timeout)
             start = response.find("{")
             if start < 0:
                 raise ValueError("Draft response has no JSON object")
