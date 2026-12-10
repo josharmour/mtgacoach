@@ -1161,3 +1161,433 @@ def test_open_coach_draft_advisor_fallback_speaks_pick(monkeypatch) -> None:
     )
     assert "Pack 1 Pick 1: Take" in spoken
     assert advice == [spoken]
+
+
+def test_online_tactical_default_bounded_thinking_budget_and_controls() -> None:
+    patreon = LLMBackend(
+        base_url=MTGACOACH_ONLINE_URL,
+        model=MTGACOACH_ONLINE_MODEL,
+        api_key="sk-patron-test",
+        provider_name="MTGA Coach Custom Model",
+        prompt_profile="hosted_full",
+    )
+
+    # Default tactical calls (coach.advice / coach.question / None) with tiny max_tokens
+    # must always attach bounded thinking_token_budget=192 and bump max_tokens >= 1024.
+    for call_class in ("coach.advice", "coach.question", None):
+        payload, headers = patreon._build_payload(
+            "sys",
+            "usr",
+            max_tokens=128,
+            temperature=0.25,
+            call_class=call_class,
+            priority=None,
+            enable_thinking=None,
+            reasoning_effort=None,
+            thinking_token_budget=None,
+            response_format=None,
+        )
+        assert headers["User-Agent"] == "mtgacoach-open/5.0"
+        assert payload["thinking_token_budget"] == 192
+        assert payload["max_tokens"] >= 1024
+        assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+
+    # Sideboard and draft.pick default to 256 token thinking budget.
+    for call_class in ("coach.sideboard", "draft.pick"):
+        payload, _ = patreon._build_payload(
+            "sys",
+            "usr",
+            max_tokens=128,
+            temperature=0.25,
+            call_class=call_class,
+            priority=None,
+            enable_thinking=None,
+            reasoning_effort=None,
+            thinking_token_budget=None,
+            response_format=None,
+        )
+        assert payload["thinking_token_budget"] == 256
+        assert payload["max_tokens"] >= 1024
+        assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+
+    # Explicit budget clamps to [64, 512] and ensures max_tokens >= max(effective_max, 1024, clamped + 768).
+    low_payload, _ = patreon._build_payload(
+        "sys",
+        "usr",
+        max_tokens=128,
+        temperature=0.25,
+        call_class="coach.advice",
+        priority=None,
+        enable_thinking=None,
+        reasoning_effort=None,
+        thinking_token_budget=20,
+        response_format=None,
+    )
+    assert low_payload["thinking_token_budget"] == 64
+    assert low_payload["max_tokens"] == 1024
+
+    high_payload, _ = patreon._build_payload(
+        "sys",
+        "usr",
+        max_tokens=200,
+        temperature=0.25,
+        call_class="coach.advice",
+        priority=None,
+        enable_thinking=None,
+        reasoning_effort=None,
+        thinking_token_budget=900,
+        response_format=None,
+    )
+    assert high_payload["thinking_token_budget"] == 512
+    assert high_payload["max_tokens"] == 1280
+
+    # Control: explicit enable_thinking=False disables thinking without injecting a budget.
+    off_payload, _ = patreon._build_payload(
+        "sys",
+        "usr",
+        max_tokens=128,
+        temperature=0.25,
+        call_class="draft.pick",
+        priority=None,
+        enable_thinking=False,
+        reasoning_effort=None,
+        thinking_token_budget=None,
+        response_format=None,
+    )
+    assert off_payload["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "thinking_token_budget" not in off_payload
+    assert off_payload["max_tokens"] == 128
+
+    # Control: local Ollama backend never injects hosted thinking_token_budget.
+    local = LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b")
+    local_payload, _ = local._build_payload(
+        "sys",
+        "usr",
+        max_tokens=128,
+        temperature=0.25,
+        call_class="coach.advice",
+        priority=None,
+        enable_thinking=None,
+        reasoning_effort=None,
+        thinking_token_budget=None,
+        response_format=None,
+    )
+    assert "thinking_token_budget" not in local_payload
+    assert "chat_template_kwargs" not in local_payload
+    assert local_payload["max_tokens"] == 128
+
+
+def test_open_coach_queues_turn4_trigger_when_busy_and_handles_main1_transition(monkeypatch) -> None:
+    class _FakeCardDB:
+        def get_card_by_arena_id(self, grp_id: int) -> CardInfo | None:
+            cards = {
+                1001: CardInfo(
+                    name="Mountain",
+                    type_line="Basic Land — Mountain",
+                    mana_cost="",
+                    oracle_text="{T}: Add {R}.",
+                ),
+                1002: CardInfo(
+                    name="Lightning Strike",
+                    type_line="Instant",
+                    mana_cost="{1}{R}",
+                    oracle_text="Lightning Strike deals 3 damage to any target.",
+                ),
+                1003: CardInfo(
+                    name="Sheoldred, the Apocalypse",
+                    type_line="Legendary Creature — Phyrexian Praetor",
+                    mana_cost="{2}{B}{B}",
+                    oracle_text="Deathtouch",
+                ),
+            }
+            return cards.get(grp_id)
+
+        def get_ability_text(self, grp_id: int) -> str:
+            return ""
+
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _FakeCardDB())
+
+    def _chunk(
+        turn_number: int, active: int, priority: int, phase: str, *, include_threat: bool = False
+    ) -> str:
+        bf_ids = [201] if include_threat else []
+        objs = [
+            {"instanceId": 101, "grpId": 1001, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+            {"instanceId": 102, "grpId": 1002, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        ]
+        if include_threat:
+            objs.append(
+                {
+                    "instanceId": 201,
+                    "grpId": 1003,
+                    "ownerSeatId": 2,
+                    "controllerSeatId": 2,
+                    "zoneId": 20,
+                    "power": {"value": 4},
+                    "toughness": {"value": 5},
+                }
+            )
+        return (
+            "[UnityCrossThreadLogger]GreToClientEvent\n"
+            + json.dumps(
+                {
+                    "greToClientEvent": {
+                        "greToClientMessages": [
+                            {
+                                "type": "GREMessageType_GameStateMessage",
+                                "systemSeatIds": [1],
+                                "gameStateMessage": {
+                                    "gameStateId": turn_number * 100 + (10 if "Main" in phase else 1),
+                                    "players": [
+                                        {"systemSeatNumber": 1, "lifeTotal": 18},
+                                        {"systemSeatNumber": 2, "lifeTotal": 16},
+                                    ],
+                                    "turnInfo": {
+                                        "turnNumber": turn_number,
+                                        "activePlayer": active,
+                                        "priorityPlayer": priority,
+                                        "phase": phase,
+                                    },
+                                    "zones": [
+                                        {
+                                            "zoneId": 10,
+                                            "type": "ZoneType_Hand",
+                                            "ownerSeatId": 1,
+                                            "objectInstanceIds": [101, 102],
+                                        },
+                                        {
+                                            "zoneId": 20,
+                                            "type": "ZoneType_Battlefield",
+                                            "objectInstanceIds": bf_ids,
+                                        },
+                                    ],
+                                    "gameObjects": objs,
+                                },
+                            }
+                        ]
+                    }
+                }
+            )
+            + "\n"
+        )
+
+    turn3_entered = threading.Event()
+    release_turn3 = threading.Event()
+    turn4_finished = threading.Event()
+    calls_seen: list[tuple[int, str, str | None]] = []
+    advice_seen: list[str] = []
+    frames_seen: list[dict] = []
+
+    session = OpenCoachSession(
+        on_advice=advice_seen.append,
+        on_overlay=frames_seen.append,
+        backend=LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b"),
+    )
+
+    def _fake_get_advice(state: dict, *, trigger: str | None = None, **_kw) -> str:
+        tnum = int((state.get("turn") or {}).get("turn_number") or 0)
+        phase = str((state.get("turn") or {}).get("phase") or "")
+        calls_seen.append((tnum, phase, trigger))
+        if tnum == 3:
+            turn3_entered.set()
+            assert release_turn3.wait(timeout=5.0)
+            return "Watch out for Sheoldred, the Apocalypse."
+        turn4_finished.set()
+        return "Cast Lightning Strike targeting Sheoldred, the Apocalypse."
+
+    monkeypatch.setattr(session.coach, "get_advice", _fake_get_advice)
+
+    # Opponent Turn 3 Beginning should NOT trigger premature "new_turn"
+    session._on_log_chunk(_chunk(3, active=2, priority=2, phase="Phase_Beginning", include_threat=False))
+    assert calls_seen == []
+
+    # Opponent Turn 3 plays Sheoldred -> triggers threat_detected and holds _advice_lock
+    session._on_log_chunk(_chunk(3, active=2, priority=2, phase="Phase_Main1", include_threat=True))
+    assert turn3_entered.wait(timeout=5.0)
+
+    # While Turn 3 advice is STILL in flight: Turn 4 starts in Beginning (priority=1) then enters Main 1 (priority=1)
+    session._on_log_chunk(_chunk(4, active=1, priority=1, phase="Phase_Beginning", include_threat=True))
+    session._on_log_chunk(_chunk(4, active=1, priority=1, phase="Phase_Main1", include_threat=True))
+
+    # Wait briefly for the Turn 4 trigger thread to queue into _pending_trigger
+    deadline = threading.Event()
+    for _ in range(50):
+        with session._lock:
+            if session._pending_trigger is not None:
+                break
+        deadline.wait(0.01)
+    with session._lock:
+        assert session._pending_trigger is not None
+        assert session._pending_trigger["trigger"] == "new_turn"
+
+    # Release Turn 3 -> Turn 4 MUST drain automatically on fresh Turn 4 Main 1 snapshot and emit Match overlay!
+    release_turn3.set()
+    assert turn4_finished.wait(timeout=5.0)
+
+    assert len(calls_seen) == 2
+    assert calls_seen[0] == (3, "Phase_Main1", "threat_detected")
+    assert calls_seen[1] == (4, "Phase_Main1", "new_turn")
+    assert any("Lightning Strike" in msg for msg in advice_seen)
+    match_frames = [f for f in frames_seen if f["mode"] == "match"]
+    assert match_frames
+    assert any(c["card"] == "Lightning Strike" for c in match_frames[-1]["match_callouts"])
+
+
+def test_open_coach_blank_patreon_key_surfaces_clear_message(monkeypatch, tmp_path: Path) -> None:
+    reset_settings()
+    sm = SettingsManager(tmp_path / "settings.json")
+    sm.set("provider", "mtgacoach", save=False)
+    sm.set("license_key", "", save=True)
+    monkeypatch.setattr("arenamcp.open_coach.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.llm_backend.get_settings", lambda: sm)
+
+    statuses: list[str] = []
+    backend_called: list[bool] = []
+    session = OpenCoachSession(on_status=statuses.append)
+    monkeypatch.setattr(
+        session.coach,
+        "get_advice",
+        lambda *_a, **_kw: backend_called.append(True) or "Should not run",
+    )
+
+    msg_manual = session.request_advice(force=True)
+    assert "Enter your Patreon license key" in msg_manual
+    assert "Model & Voice Settings" in msg_manual
+    assert "cannot reach" not in msg_manual.lower()
+
+    msg_q = session.ask_question("What should I play?")
+    assert "Enter your Patreon license key" in msg_q
+    assert backend_called == []
+    assert any("Enter your Patreon license key" in s for s in statuses)
+
+    # Control: once a key is saved and backend updated, advice calls reach the coach normally.
+    sm.set("license_key", "sk-patron-valid", save=True)
+    session.set_backend(create_backend())
+    session.apply_gre_event(
+        {
+            "greToClientEvent": {
+                "greToClientMessages": [
+                    {
+                        "type": "GREMessageType_GameStateMessage",
+                        "systemSeatIds": [1],
+                        "gameStateMessage": {
+                            "players": [
+                                {"systemSeatNumber": 1, "lifeTotal": 20},
+                                {"systemSeatNumber": 2, "lifeTotal": 20},
+                            ],
+                            "turnInfo": {
+                                "turnNumber": 1,
+                                "activePlayer": 1,
+                                "priorityPlayer": 1,
+                                "phase": "Phase_Main1",
+                            },
+                            "zones": [],
+                            "gameObjects": [],
+                        },
+                    }
+                ]
+            }
+        }
+    )
+    ok = session.request_advice(force=True)
+    assert ok == "Should not run"
+    assert backend_called == [True]
+
+
+def test_local_api_key_persistence_backend_discovery_redaction_and_dialog(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from arenamcp.debug_report import _redact_settings
+
+    reset_settings()
+    settings_path = tmp_path / "settings.json"
+    sm = SettingsManager(settings_path)
+    assert sm.get("local_api_key") == ""
+    monkeypatch.setattr("arenamcp.llm_backend.get_settings", lambda: sm)
+
+    # Control: blank local_api_key falls back to "ollama"
+    b_default = create_backend()
+    assert b_default.api_key == "ollama"
+
+    # Non-empty local_api_key persists and wires into create_backend()
+    sm.set("local_api_key", "sk-local-llama-secret", save=True)
+    reloaded = SettingsManager(settings_path)
+    assert reloaded.get("local_api_key") == "sk-local-llama-secret"
+    b_auth = create_backend()
+    assert b_auth.api_key == "sk-local-llama-secret"
+    assert _redact_settings(reloaded.as_dict())["local_api_key"] == "***"
+
+    # Real local HTTP server requiring Bearer auth on /v1/models (like key-protected llama-server)
+    seen_auth_headers: list[str | None] = []
+
+    class _AuthModelsHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization")
+            seen_auth_headers.append(auth)
+            if self.path == "/api/tags":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.path == "/v1/models":
+                if auth != "Bearer sk-local-llama-secret":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                body = json.dumps({"data": [{"id": "gemma-4-local-gguf"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthModelsHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{port}/v1"
+        # Control: without API key -> 401 -> no models, no Authorization header sent
+        assert list_ollama_models(url) == []
+        assert all(h is None for h in seen_auth_headers)
+
+        seen_auth_headers.clear()
+        # With API key -> sends Bearer header -> discovers models cleanly
+        assert list_ollama_models(url, api_key="sk-local-llama-secret") == ["gemma-4-local-gguf"]
+        assert "Bearer sk-local-llama-secret" in seen_auth_headers
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # SettingsDialog UI field: loads saved key, forwards to Detect Models, persists on Save
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from arenamcp.desktop.settings_dialog import SettingsDialog
+
+    monkeypatch.setattr("arenamcp.desktop.settings_dialog.get_settings", lambda: sm)
+    detected_calls: list[tuple[str, str]] = []
+
+    def _fake_detect(url: str, timeout: float = 3.0, api_key: str = "") -> list[str]:
+        detected_calls.append((url, api_key))
+        return ["gemma-4-local-gguf"]
+
+    monkeypatch.setattr("arenamcp.desktop.settings_dialog.list_ollama_models", _fake_detect)
+    QApplication.instance() or QApplication([])
+    dlg = SettingsDialog()
+    assert dlg.local_api_key.text() == "sk-local-llama-secret"
+    dlg.local_api_key.setText("sk-new-key")
+    dlg._detect_ollama()
+    assert detected_calls == [("http://localhost:11434/v1", "sk-new-key")]
+    dlg.reject()
+    assert sm.get("local_api_key") == "sk-local-llama-secret"
+
+    dlg2 = SettingsDialog()
+    dlg2.local_api_key.setText("sk-saved-key")
+    dlg2._save_and_close()
+    assert sm.get("local_api_key") == "sk-saved-key"

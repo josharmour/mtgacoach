@@ -79,8 +79,14 @@ _TRIGGER_PRIORITY: tuple[str, ...] = (
     "low_life",
     "opponent_low_life",
     "new_turn",
+    "priority_gained",
     "opponent_turn",
     "mulligan",
+)
+
+_MISSING_PATREON_KEY_MSG = (
+    "Enter your Patreon license key in Model & Voice Settings "
+    "(or switch to Local Ollama) to enable AI coaching."
 )
 
 
@@ -417,6 +423,8 @@ class OpenCoachSession:
         self._recent_llm_calls: deque[dict[str, Any]] = deque(maxlen=25)
         self._last_advice: str = ""
         self._last_trigger_key: tuple[Any, ...] | None = None
+        self._last_own_main1_key: tuple[Any, ...] | None = None
+        self._pending_trigger: dict[str, Any] | None = None
         self._prev_coach_snap: dict[str, Any] = {}
         self._analyzed_deck_identity: str = ""
         self._last_draft_pack_key: tuple[Any, ...] | None = None
@@ -441,6 +449,7 @@ class OpenCoachSession:
         self.trigger_detector = GameStateTrigger()
         self.parser = LogParser()
 
+        self._explicit_backend: bool = backend is not None
         self._backend: LLMBackend | None = backend
         if self._backend is None:
             try:
@@ -512,6 +521,7 @@ class OpenCoachSession:
             self._running = False
             self._was_draft_active = False
             self._last_draft_pack_key = None
+            self._pending_trigger = None
         self._clear_limited_build_state()
         self._clear_overlay()
         try:
@@ -527,6 +537,8 @@ class OpenCoachSession:
             if self.coach._game_plan_mgr is not None:
                 self.coach._game_plan_mgr._backend = backend
             self._last_trigger_key = None
+            self._last_own_main1_key = None
+            self._pending_trigger = None
         self._apply_settings_to_coach()
         self._emit_status(f"Model updated: {backend.provider_name} ({backend.model})")
 
@@ -738,6 +750,8 @@ class OpenCoachSession:
         with self._lock:
             self.trigger_detector = GameStateTrigger()
             self._last_trigger_key = None
+            self._last_own_main1_key = None
+            self._pending_trigger = None
             self._prev_coach_snap = {}
             self._analyzed_deck_identity = ""
             self._last_sideboard_key = None
@@ -805,12 +819,46 @@ class OpenCoachSession:
             return
 
         # Smart triggers
-        triggers = self.trigger_detector.check_triggers(self._prev_coach_snap, coach_snap)
+        prev_snap = self._prev_coach_snap
+        triggers = list(self.trigger_detector.check_triggers(prev_snap, coach_snap))
         self._prev_coach_snap = coach_snap
+
+        turn = coach_snap.get("turn") or {}
+        prev_turn = prev_snap.get("turn") or {}
+        local_seat = coach_snap.get("local_seat_id")
+        is_your_turn = bool(local_seat and turn.get("active_player") == local_seat)
+        has_priority = bool(
+            local_seat
+            and (turn.get("priority_player") == local_seat or turn.get("decision_player") == local_seat)
+        )
+        curr_phase = str(turn.get("phase") or "")
+        prev_phase = str(prev_turn.get("phase") or "")
+        prev_turn_num = int(prev_turn.get("turn_number") or 0)
+        has_stack = bool(coach_snap.get("stack"))
+
+        # Filter noisy/premature `new_turn` triggers:
+        # - Opponent's turn start should not prompt "Your turn just started (Main 1)".
+        # - Own-turn Beginning phase (Untap/Upkeep/Draw) without a pending decision or stack waits for Main 1.
+        if "new_turn" in triggers and local_seat is not None:
+            if not is_your_turn:
+                triggers = [t for t in triggers if t != "new_turn"]
+            elif "Beginning" in curr_phase and not pending and not has_stack:
+                triggers = [t for t in triggers if t != "new_turn"]
+
+        # Guarantee own-turn Main 1 fires once you have priority/decision when entering Main 1
+        # from an earlier phase (e.g. Beginning/Upkeep/Draw) or gaining Main 1 priority.
+        in_own_main1 = is_your_turn and "Main1" in curr_phase and (has_priority or bool(pending))
+        if in_own_main1:
+            main1_key = (coach_snap.get("match_id"), coach_snap.get("game_number"), turn_num)
+            with self._lock:
+                seen_main1 = main1_key == self._last_own_main1_key
+            if not seen_main1 and "new_turn" not in triggers:
+                entered_from_other_phase = prev_turn_num > 0 and "Main1" not in prev_phase
+                if entered_from_other_phase or "priority_gained" in triggers:
+                    triggers.append("new_turn")
 
         if triggers:
             primary = self._pick_primary_trigger(triggers)
-            turn = coach_snap.get("turn") or {}
             tkey = (
                 coach_snap.get("match_id"),
                 turn.get("turn_number"),
@@ -824,8 +872,16 @@ class OpenCoachSession:
                 if tkey == self._last_trigger_key:
                     return
                 self._last_trigger_key = tkey
+                if in_own_main1:
+                    self._last_own_main1_key = (
+                        coach_snap.get("match_id"),
+                        coach_snap.get("game_number"),
+                        turn_num,
+                    )
 
-            threat = self.trigger_detector._last_threat if primary == "threat_detected" else None
+            threat = (
+                copy.deepcopy(self.trigger_detector._last_threat) if primary == "threat_detected" else None
+            )
             threading.Thread(
                 target=self.request_advice,
                 kwargs={"force": False, "trigger": primary, "threat": threat},
@@ -902,6 +958,8 @@ class OpenCoachSession:
         self._emit_ui_state(snap, assessment=self._safe_assess(snap))
 
     def _maybe_start_deck_analysis(self, coach_snap: dict[str, Any]) -> None:
+        if self._missing_patreon_key_message() is not None:
+            return
         try:
             settings = get_settings()
             if not settings.get("auto_deck_strategy", True):
@@ -949,6 +1007,8 @@ class OpenCoachSession:
         threading.Thread(target=_run_playbook, daemon=True, name="open-coach-playbook").start()
 
     def _maybe_refresh_game_plan(self, coach_snap: dict[str, Any]) -> None:
+        if self._missing_patreon_key_message() is not None:
+            return
         try:
             if not get_settings().get("auto_game_plan", True):
                 return
@@ -966,6 +1026,44 @@ class OpenCoachSession:
 
     # ── Gameplay advice & interactive Q&A ──
 
+    def _missing_patreon_key_message(self) -> str | None:
+        if (
+            self._backend is not None
+            and self._backend._is_online
+            and not str(self._backend.api_key or "").strip()
+        ):
+            return _MISSING_PATREON_KEY_MSG
+        if not self._explicit_backend:
+            try:
+                s = get_settings()
+                if (
+                    str(s.get("provider") or "").strip().lower() == "mtgacoach"
+                    and not str(s.get("license_key") or "").strip()
+                ):
+                    return _MISSING_PATREON_KEY_MSG
+            except Exception:
+                pass
+        return None
+
+    def _spawn_pending_drain(self) -> None:
+        threading.Thread(
+            target=self._drain_pending_trigger,
+            daemon=True,
+            name="open-coach-trigger-drain",
+        ).start()
+
+    def _drain_pending_trigger(self) -> None:
+        with self._lock:
+            queued = self._pending_trigger
+            self._pending_trigger = None
+        if queued is None:
+            return
+        self.request_advice(
+            force=False,
+            trigger=queued.get("trigger"),
+            threat=queued.get("threat"),
+        )
+
     def _pick_primary_trigger(self, triggers: list[str]) -> str:
         for name in _TRIGGER_PRIORITY:
             if name in triggers:
@@ -980,6 +1078,11 @@ class OpenCoachSession:
         threat: dict[str, Any] | None = None,
     ) -> str:
         """Generate spoken tactical advice for the current game state."""
+        missing_key_msg = self._missing_patreon_key_message()
+        if missing_key_msg is not None:
+            self._emit_status(missing_key_msg)
+            return missing_key_msg
+
         coach_snap = build_coach_snapshot(self.game_state)
         turn_num = int((coach_snap.get("turn") or {}).get("turn_number") or 0)
         if not force and turn_num <= 0 and not coach_snap.get("pending_decision"):
@@ -990,81 +1093,147 @@ class OpenCoachSession:
             return msg
 
         if not self._advice_lock.acquire(blocking=force):
-            return ""
-        started = time.perf_counter()
+            # Another advice call is in flight — queue the latest trigger so it runs
+            # immediately on the fresh GameState once the current call finishes.
+            if trigger is not None:
+                with self._lock:
+                    self._pending_trigger = {"trigger": trigger, "threat": copy.deepcopy(threat)}
+                if not self._advice_lock.acquire(blocking=False):
+                    return ""
+                with self._lock:
+                    queued = self._pending_trigger
+                    self._pending_trigger = None
+                if queued is None:
+                    self._advice_lock.release()
+                    return ""
+                trigger = queued.get("trigger")
+                threat = queued.get("threat")
+            else:
+                return ""
+
+        if force:
+            with self._lock:
+                self._pending_trigger = None
+
+        current_trigger = trigger
+        current_threat = threat
+        is_first_pass = True
+        last_clean = ""
         try:
-            self._apply_settings_to_coach()
-            style = getattr(self.coach, "advice_style", "quick")
-            advice = self.coach.get_advice(
-                coach_snap,
-                trigger=trigger,
-                style=style,
-                threat=threat,
-                narration_mode="advisor",
-            )
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            clean = str(advice or "").strip().removeprefix(LOCAL_FALLBACK_PREFIX).strip()
-            self._record_llm_call(
-                kind=trigger or ("manual" if force else "advice"),
-                advice=clean,
-                elapsed_ms=elapsed_ms,
-                error=clean if is_backend_error_text(clean) else "",
-            )
-            if clean and not is_backend_error_text(clean):
-                self._emit_advice(clean)
-                self._emit_match_overlay(coach_snap, clean)
-            elif clean:
-                self._emit_status(clean)
-            return clean
-        except Exception as exc:
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            err = f"Advice error: {exc}"
-            self._record_llm_call(kind=trigger or "advice", advice="", elapsed_ms=elapsed_ms, error=str(exc))
-            self._emit_status(err)
-            logger.warning("Advice request failed: %s", exc)
-            return ""
+            while True:
+                if not is_first_pass:
+                    missing_key_msg = self._missing_patreon_key_message()
+                    if missing_key_msg is not None:
+                        self._emit_status(missing_key_msg)
+                        return missing_key_msg
+                    coach_snap = build_coach_snapshot(self.game_state)
+                    turn_num = int((coach_snap.get("turn") or {}).get("turn_number") or 0)
+                    if turn_num <= 0 and not coach_snap.get("pending_decision"):
+                        break
+                is_first_pass = False
+
+                started = time.perf_counter()
+                try:
+                    self._apply_settings_to_coach()
+                    style = getattr(self.coach, "advice_style", "quick")
+                    advice = self.coach.get_advice(
+                        coach_snap,
+                        trigger=current_trigger,
+                        style=style,
+                        threat=current_threat,
+                        narration_mode="advisor",
+                    )
+                    elapsed_ms = int((time.perf_counter() - started) * 1000)
+                    clean = str(advice or "").strip().removeprefix(LOCAL_FALLBACK_PREFIX).strip()
+                    self._record_llm_call(
+                        kind=current_trigger or ("manual" if force else "advice"),
+                        advice=clean,
+                        elapsed_ms=elapsed_ms,
+                        error=clean if is_backend_error_text(clean) else "",
+                    )
+                    if clean and not is_backend_error_text(clean):
+                        self._emit_advice(clean)
+                        self._emit_match_overlay(coach_snap, clean)
+                    elif clean:
+                        self._emit_status(clean)
+                    last_clean = clean
+                except Exception as exc:
+                    elapsed_ms = int((time.perf_counter() - started) * 1000)
+                    err = f"Advice error: {exc}"
+                    self._record_llm_call(
+                        kind=current_trigger or "advice",
+                        advice="",
+                        elapsed_ms=elapsed_ms,
+                        error=str(exc),
+                    )
+                    self._emit_status(err)
+                    logger.warning("Advice request failed: %s", exc)
+                    last_clean = ""
+
+                with self._lock:
+                    queued = self._pending_trigger
+                    self._pending_trigger = None
+                if queued is None:
+                    break
+                current_trigger = queued.get("trigger")
+                current_threat = queued.get("threat")
+            return last_clean
         finally:
             self._advice_lock.release()
+            with self._lock:
+                still_pending = self._pending_trigger is not None
+            if still_pending:
+                self._spawn_pending_drain()
 
     def ask_question(self, question: str) -> str:
         """Answer a free-form player question about the current board, deck, or outs."""
         q = str(question or "").strip()
         if not q:
             return ""
+        missing_key_msg = self._missing_patreon_key_message()
+        if missing_key_msg is not None:
+            self._emit_status(missing_key_msg)
+            return missing_key_msg
         coach_snap = build_coach_snapshot(self.game_state)
-        with self._advice_lock:
-            started = time.perf_counter()
-            try:
-                self._apply_settings_to_coach()
-                style = getattr(self.coach, "advice_style", "quick")
-                answer = self.coach.get_advice(
-                    coach_snap,
-                    question=q,
-                    style=style,
-                    narration_mode="advisor",
-                )
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                clean = str(answer or "").strip()
-                self._record_llm_call(
-                    kind="question",
-                    question=q,
-                    advice=clean,
-                    elapsed_ms=elapsed_ms,
-                    error=clean if is_backend_error_text(clean) else "",
-                )
-                if clean and not is_backend_error_text(clean):
-                    self._emit_advice(clean)
-                    self._emit_match_overlay(coach_snap, clean)
-                elif clean:
-                    self._emit_status(clean)
-                return clean
-            except Exception as exc:
-                elapsed_ms = int((time.perf_counter() - started) * 1000)
-                self._record_llm_call(
-                    kind="question", question=q, advice="", elapsed_ms=elapsed_ms, error=str(exc)
-                )
-                self._emit_status(f"Question failed: {exc}")
-                return ""
+        try:
+            with self._advice_lock:
+                started = time.perf_counter()
+                try:
+                    self._apply_settings_to_coach()
+                    style = getattr(self.coach, "advice_style", "quick")
+                    answer = self.coach.get_advice(
+                        coach_snap,
+                        question=q,
+                        style=style,
+                        narration_mode="advisor",
+                    )
+                    elapsed_ms = int((time.perf_counter() - started) * 1000)
+                    clean = str(answer or "").strip()
+                    self._record_llm_call(
+                        kind="question",
+                        question=q,
+                        advice=clean,
+                        elapsed_ms=elapsed_ms,
+                        error=clean if is_backend_error_text(clean) else "",
+                    )
+                    if clean and not is_backend_error_text(clean):
+                        self._emit_advice(clean)
+                        self._emit_match_overlay(coach_snap, clean)
+                    elif clean:
+                        self._emit_status(clean)
+                    return clean
+                except Exception as exc:
+                    elapsed_ms = int((time.perf_counter() - started) * 1000)
+                    self._record_llm_call(
+                        kind="question", question=q, advice="", elapsed_ms=elapsed_ms, error=str(exc)
+                    )
+                    self._emit_status(f"Question failed: {exc}")
+                    return ""
+        finally:
+            with self._lock:
+                still_pending = self._pending_trigger is not None
+            if still_pending:
+                self._spawn_pending_drain()
 
     def repeat_last_advice(self) -> str:
         if self._last_advice:
@@ -2033,18 +2202,65 @@ class OpenCoachSession:
             return "deck_right", None
 
     @staticmethod
+    def _normalize_match_decision(pending: Any) -> str:
+        raw = str(pending or "").strip()
+        # Generic priority prompts ("Action Required") appear/disappear on benign GRE
+        # chunks without representing a turn, phase, or modal decision boundary.
+        if raw.lower() == "action required":
+            return ""
+        return raw
+
+    @staticmethod
     def _match_context_key(coach_snap: dict[str, Any]) -> tuple[Any, ...]:
         turn = coach_snap.get("turn") or {}
+        hand_ids = tuple(
+            sorted(
+                int(c.get("instance_id") or 0)
+                for c in (coach_snap.get("hand") or [])
+                if isinstance(c, dict) and int(c.get("instance_id") or 0) > 0
+            )
+        )
+        bf_ids = tuple(
+            sorted(
+                int(c.get("instance_id") or 0)
+                for c in (coach_snap.get("battlefield") or [])
+                if isinstance(c, dict) and int(c.get("instance_id") or 0) > 0
+            )
+        )
+        stack_ids = tuple(
+            sorted(
+                int(c.get("instance_id") or 0)
+                for c in (coach_snap.get("stack") or [])
+                if isinstance(c, dict) and int(c.get("instance_id") or 0) > 0
+            )
+        )
         return (
             coach_snap.get("match_id"),
             coach_snap.get("game_number"),
             int(turn.get("turn_number") or 0),
             str(turn.get("phase") or ""),
             str(turn.get("step") or ""),
-            str(coach_snap.get("pending_decision") or ""),
+            OpenCoachSession._normalize_match_decision(coach_snap.get("pending_decision")),
+            hand_ids,
+            bf_ids,
+            stack_ids,
         )
 
     def _emit_match_overlay(self, coach_snap: dict[str, Any], advice_text: str) -> dict[str, Any] | None:
+        live_snap = build_coach_snapshot(self.game_state)
+        snap_turn = coach_snap.get("turn") or {}
+        live_turn = live_snap.get("turn") or {}
+        live_tnum = int(live_turn.get("turn_number") or 0)
+        snap_tnum = int(snap_turn.get("turn_number") or 0)
+        live_phase = str(live_turn.get("phase") or "")
+        snap_phase = str(snap_turn.get("phase") or "")
+        if live_tnum > 0 and snap_tnum > 0:
+            if (
+                live_snap.get("match_id") != coach_snap.get("match_id")
+                or live_tnum != snap_tnum
+                or (snap_phase and live_phase and live_phase != snap_phase)
+            ):
+                return None
         try:
             frame = build_match_overlay_frame(
                 coach_snap,
@@ -2053,6 +2269,26 @@ class OpenCoachSession:
                 seq=self._next_overlay_seq(),
                 expires_at=time.time() + 20.0,
             )
+            if frame.mode != "match" and str(advice_text or "").strip():
+                clean_line = " ".join(str(advice_text).split())
+                title = clean_line.split(". ")[0].strip()
+                if len(title) > 108:
+                    title = title[:105].rstrip() + "…"
+                turn = coach_snap.get("turn") or {}
+                tnum = int(turn.get("turn_number") or 0)
+                phase = str(turn.get("phase") or "").removeprefix("Phase_")
+                subtitle = (
+                    f"Turn {tnum} · {phase}" if tnum > 0 and phase else (f"Turn {tnum}" if tnum > 0 else "")
+                )
+                frame = build_match_overlay_frame(
+                    coach_snap,
+                    advice_text=advice_text,
+                    source="coach",
+                    seq=self._next_overlay_seq(),
+                    expires_at=time.time() + 20.0,
+                    banner_title=title,
+                    banner_subtitle=subtitle,
+                )
         except Exception as exc:
             logger.debug("Match overlay cue extraction failed: %s", exc)
             return None

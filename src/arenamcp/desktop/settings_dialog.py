@@ -89,18 +89,25 @@ class SettingsDialog(QDialog):
         # Provider choice
         prov_box = QGroupBox("AI Model Provider")
         prov_layout = QVBoxLayout(prov_box)
-        self.rb_ollama = QRadioButton("Local Ollama / oMLX (Free, Private — Runs on Your Machine)")
+        self.rb_ollama = QRadioButton(
+            "Local Ollama / oMLX / llama.cpp (Free, Private — Runs on Your Machine)"
+        )
         self.rb_patreon = QRadioButton("MTGA Coach Custom Fine-Tuned Magic Model (Patreon)")
         prov_layout.addWidget(self.rb_ollama)
         prov_layout.addWidget(self.rb_patreon)
         root.addWidget(prov_box)
 
-        # Ollama settings
-        ollama_box = QGroupBox("Local Ollama / oMLX")
+        # Ollama / local OpenAI-compatible server settings
+        ollama_box = QGroupBox("Local Ollama / oMLX / llama.cpp")
         ollama_form = QFormLayout(ollama_box)
         self.ollama_url = QLineEdit()
         self.ollama_url.setPlaceholderText("http://localhost:11434/v1")
         ollama_form.addRow("Server URL:", self.ollama_url)
+
+        self.local_api_key = QLineEdit()
+        self.local_api_key.setEchoMode(QLineEdit.Password)
+        self.local_api_key.setPlaceholderText("Optional (for llama.cpp / LM Studio / oMLX)")
+        ollama_form.addRow("API Key (optional):", self.local_api_key)
 
         model_row = QHBoxLayout()
         self.ollama_model = QComboBox()
@@ -223,6 +230,7 @@ class SettingsDialog(QDialog):
         self.rb_ollama.setChecked(prov != "mtgacoach")
 
         self.ollama_url.setText(str(self._settings.get("ollama_url", "http://localhost:11434/v1")))
+        self.local_api_key.setText(str(self._settings.get("local_api_key", "")))
         self.ollama_model.setCurrentText(str(self._settings.get("ollama_model", "qwen3:8b")))
         self.license_key.setText(str(self._settings.get("license_key", "")))
 
@@ -249,12 +257,16 @@ class SettingsDialog(QDialog):
         self.overlay_settings.sync_from_settings()
 
     def _detect_ollama(self) -> None:
-        models = list_ollama_models(self.ollama_url.text().strip())
+        models = list_ollama_models(
+            self.ollama_url.text().strip(),
+            api_key=self.local_api_key.text().strip(),
+        )
         if not models:
             QMessageBox.information(
                 self,
-                "Ollama",
-                "Could not reach Ollama or no models are installed yet. Start Ollama and pull a model (e.g. ollama pull qwen3:8b).",
+                "Local Model Server",
+                "Could not reach your local model server or no models were returned. "
+                "Start Ollama / oMLX / llama.cpp (and enter an API key if required).",
             )
             return
         cur = self.ollama_model.currentText().strip()
@@ -355,6 +367,7 @@ class SettingsDialog(QDialog):
         self._settings.set(
             "ollama_url", self.ollama_url.text().strip() or "http://localhost:11434/v1", save=False
         )
+        self._settings.set("local_api_key", self.local_api_key.text().strip(), save=False)
         self._settings.set("ollama_model", self.ollama_model.currentText().strip() or "qwen3:8b", save=False)
         self._settings.set("license_key", self.license_key.text().strip(), save=False)
         self._settings.set("advice_style", str(self.advice_style.currentData() or "quick"), save=False)

@@ -121,6 +121,24 @@ def _normalize_screen_size(
 
 
 _configured_user32_ids: set[int] = set()
+_WNDENUMPROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+)
+
+
+class _Win32Rect(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _Win32Point(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
 def _set_cfunc_sig(func: Any, argtypes: list[Any], restype: Any) -> None:
@@ -141,6 +159,10 @@ def _configure_win32_user32(user32: Any) -> Any:
     if uid in _configured_user32_ids:
         return user32
     _configured_user32_ids.add(uid)
+    _set_cfunc_sig(getattr(user32, "EnumWindows", None), [_WNDENUMPROC, ctypes.c_void_p], ctypes.c_int)
+    _set_cfunc_sig(getattr(user32, "IsWindowVisible", None), [ctypes.c_void_p], ctypes.c_int)
+    _set_cfunc_sig(getattr(user32, "IsIconic", None), [ctypes.c_void_p], ctypes.c_int)
+    _set_cfunc_sig(getattr(user32, "GetWindowTextLengthW", None), [ctypes.c_void_p], ctypes.c_int)
     _set_cfunc_sig(getattr(user32, "GetForegroundWindow", None), [], ctypes.c_void_p)
     _set_cfunc_sig(
         getattr(user32, "GetWindowThreadProcessId", None),
@@ -150,6 +172,11 @@ def _configure_win32_user32(user32: Any) -> Any:
     _set_cfunc_sig(
         getattr(user32, "GetWindowTextW", None),
         [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int],
+        ctypes.c_int,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "GetWindowRect", None),
+        [ctypes.c_void_p, ctypes.c_void_p],
         ctypes.c_int,
     )
     _set_cfunc_sig(
@@ -244,15 +271,88 @@ def _win32_find_window(title: str) -> Any:
     return best_win
 
 
-def _win32_rect(title: str) -> Rect | None:
-    """pygetwindow lookup: exact-title first, then ``"<title> - "`` prefix."""
-    mtga = _win32_find_window(title)
-    if mtga is None:
+def _win32_enum_find_window(title: str) -> tuple[int, Rect] | None:
+    """Native Win32 ``EnumWindows`` locator (zero external dependencies)."""
+    user32 = _win32_user32()
+    if user32 is None or not hasattr(user32, "EnumWindows"):
         return None
+
+    own_pid = os.getpid()
+    best_match: tuple[int, Rect] | None = None
+    best_prio = 0
+
+    def _on_window(raw_hwnd: int, _lparam: int) -> int:
+        nonlocal best_match, best_prio
+        try:
+            hwnd = int(raw_hwnd or 0)
+            if not hwnd:
+                return 1
+            hwnd_arg = ctypes.c_void_p(hwnd)
+            if hasattr(user32, "IsWindowVisible") and not user32.IsWindowVisible(hwnd_arg):
+                return 1
+            if hasattr(user32, "IsIconic") and user32.IsIconic(hwnd_arg):
+                return 1
+            pid = _win32_window_pid(hwnd)
+            if pid == own_pid:
+                return 1
+            buf_len = 512
+            if hasattr(user32, "GetWindowTextLengthW"):
+                text_len = int(user32.GetWindowTextLengthW(hwnd_arg) or 0)
+                if text_len <= 0:
+                    return 1
+                buf_len = min(2048, text_len + 1)
+            buf = ctypes.create_unicode_buffer(buf_len)
+            if not user32.GetWindowTextW(hwnd_arg, buf, buf_len):
+                return 1
+            win_title = buf.value or ""
+            prio = _match_window_priority(win_title, title)
+            if prio == 0:
+                return 1
+            rc = _Win32Rect()
+            if not user32.GetWindowRect(hwnd_arg, ctypes.byref(rc)):
+                return 1
+            w = int(rc.right - rc.left)
+            h = int(rc.bottom - rc.top)
+            if w <= 0 or h <= 0:
+                return 1
+            if prio > best_prio:
+                best_match = (hwnd, (int(rc.left), int(rc.top), w, h))
+                best_prio = prio
+                if prio == 2:
+                    return 0
+        except Exception:
+            return 1
+        return 1
+
     try:
-        return (int(mtga.left), int(mtga.top), int(mtga.width), int(mtga.height))
+        callback = _WNDENUMPROC(_on_window)
+        user32.EnumWindows(callback, 0)
     except Exception:
         return None
+    return best_match
+
+
+def _win32_find_window_rect(title: str) -> tuple[int | None, Rect] | None:
+    """Locate ``(hwnd, outer_rect)`` via optional pygetwindow or native Win32 EnumWindows."""
+    mtga = _win32_find_window(title)
+    if mtga is not None:
+        try:
+            raw_hwnd = getattr(mtga, "_hWnd", None)
+            hwnd = int(raw_hwnd) if raw_hwnd else None
+            outer = (int(mtga.left), int(mtga.top), int(mtga.width), int(mtga.height))
+            return (hwnd, outer)
+        except Exception:
+            pass
+    enum_hit = _win32_enum_find_window(title)
+    if enum_hit is not None:
+        return enum_hit
+    return None
+
+
+def _win32_rect(title: str) -> Rect | None:
+    """Win32 outer-rect lookup: exact-title first, then ``"<title> - "`` prefix."""
+    found = _win32_find_window_rect(title)
+    return found[1] if found is not None else None
 
 
 def _win32_client_rect_for_hwnd(hwnd: int) -> Rect | None:
@@ -261,20 +361,9 @@ def _win32_client_rect_for_hwnd(hwnd: int) -> Rect | None:
     if user32 is None or not hwnd:
         return None
 
-    class _RECT(ctypes.Structure):
-        _fields_ = [
-            ("left", ctypes.c_long),
-            ("top", ctypes.c_long),
-            ("right", ctypes.c_long),
-            ("bottom", ctypes.c_long),
-        ]
-
-    class _POINT(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
     try:
-        rc = _RECT()
-        pt = _POINT(0, 0)
+        rc = _Win32Rect()
+        pt = _Win32Point(0, 0)
         if not user32.GetClientRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(rc)):
             return None
         if not user32.ClientToScreen(ctypes.c_void_p(int(hwnd)), ctypes.byref(pt)):
@@ -293,18 +382,14 @@ def _win32_client_rect(
     *,
     screen_size: tuple[int, int] | None = None,
 ) -> Rect | None:
-    mtga = _win32_find_window(title)
-    if mtga is None:
+    found = _win32_find_window_rect(title)
+    if found is None:
         return None
-    hwnd = getattr(mtga, "_hWnd", None)
+    hwnd, outer = found
     if hwnd:
         client = _win32_client_rect_for_hwnd(int(hwnd))
         if client is not None:
             return client
-    try:
-        outer = (int(mtga.left), int(mtga.top), int(mtga.width), int(mtga.height))
-    except Exception:
-        return None
     x, y, w, h = outer
     if screen_size is not None:
         bw, bh = screen_size

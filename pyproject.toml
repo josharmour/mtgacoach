@@ -32,6 +32,8 @@ dependencies = [
     "sounddevice>=0.4.6",
     "soundfile>=0.12.0",
     "numpy>=1.24.0",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
 ]
 
 [project.urls]

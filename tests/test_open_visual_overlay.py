@@ -1430,3 +1430,274 @@ def test_open_5_0_0_alpha_versioning_and_wheel_pep440_equivalence(tmp_path: Path
         packager.verify_wheel_version(whl_pep440, "5.0.0-alpha.2")
     with pytest.raises(RuntimeError, match="differ"):
         packager.verify_wheel_version(whl_pep440, "4.2.0")
+
+
+def test_match_overlay_survives_benign_chunks_clears_on_play_and_supports_banner_fallback(
+    monkeypatch,
+) -> None:
+    cards = {
+        1001: CardInfo(
+            name="Mountain", type_line="Basic Land — Mountain", mana_cost="", oracle_text="{T}: Add {R}."
+        ),
+        1002: CardInfo(
+            name="Lightning Strike",
+            type_line="Instant",
+            mana_cost="{1}{R}",
+            oracle_text="Lightning Strike deals 3 damage to any target.",
+        ),
+        1003: CardInfo(
+            name="Sheoldred, the Apocalypse",
+            type_line="Legendary Creature — Phyrexian Praetor",
+            mana_cost="{2}{B}{B}",
+            oracle_text="Deathtouch",
+        ),
+    }
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(
+        on_overlay=frames.append,
+        backend=_StaticLLM("Cast Lightning Strike targeting Sheoldred, the Apocalypse."),
+    )
+    monkeypatch.setattr(session.trigger_detector, "check_triggers", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        session.coach,
+        "get_advice",
+        lambda *args, **kwargs: "Cast Lightning Strike targeting Sheoldred, the Apocalypse.",
+    )
+
+    session._on_log_chunk(_gre_turn_chunk(4, "Phase_Main1"))
+    session.request_advice(force=True)
+    assert frames[-1]["mode"] == "match"
+    count_after_emit = len(frames)
+
+    # 1. Benign non-state log chunk (hover / UI / timer) must NOT clear the active Match overlay.
+    session._on_log_chunk('[UnityCrossThreadLogger]ClientUIHoverEvent {"cardId": 1002}\n')
+    assert len(frames) == count_after_emit
+    assert frames[-1]["mode"] == "match"
+
+    # 2. Generic "Action Required" PromptReq toggling on during same Main 1 must NOT clear Match overlay.
+    prompt_chunk = (
+        "[UnityCrossThreadLogger]GreToClientEvent\n"
+        + json.dumps(
+            {
+                "greToClientEvent": {
+                    "greToClientMessages": [
+                        {
+                            "type": "GREMessageType_PromptReq",
+                            "systemSeatIds": [1],
+                            "promptReq": {"prompt": {"text": "Action Required"}},
+                        }
+                    ]
+                }
+            }
+        )
+        + "\n"
+    )
+    session._on_log_chunk(prompt_chunk)
+    assert frames[-1]["mode"] == "match"
+
+    # 3. Control: playing a land (hand/battlefield changes) DOES clear the stale Match overlay.
+    played_land_chunk = (
+        "[UnityCrossThreadLogger]GreToClientEvent\n"
+        + json.dumps(
+            {
+                "greToClientEvent": {
+                    "greToClientMessages": [
+                        {
+                            "type": "GREMessageType_GameStateMessage",
+                            "systemSeatIds": [1],
+                            "gameStateMessage": {
+                                "gameStateId": 45,
+                                "players": [
+                                    {"systemSeatNumber": 1, "lifeTotal": 18},
+                                    {"systemSeatNumber": 2, "lifeTotal": 14},
+                                ],
+                                "turnInfo": {
+                                    "turnNumber": 4,
+                                    "activePlayer": 1,
+                                    "priorityPlayer": 1,
+                                    "phase": "Phase_Main1",
+                                },
+                                "zones": [
+                                    {
+                                        "zoneId": 10,
+                                        "type": "ZoneType_Hand",
+                                        "ownerSeatId": 1,
+                                        "objectInstanceIds": [102],
+                                    },
+                                    {
+                                        "zoneId": 20,
+                                        "type": "ZoneType_Battlefield",
+                                        "objectInstanceIds": [101, 201],
+                                    },
+                                ],
+                                "gameObjects": [
+                                    {
+                                        "instanceId": 101,
+                                        "grpId": 1001,
+                                        "ownerSeatId": 1,
+                                        "controllerSeatId": 1,
+                                        "zoneId": 20,
+                                    },
+                                    {
+                                        "instanceId": 102,
+                                        "grpId": 1002,
+                                        "ownerSeatId": 1,
+                                        "controllerSeatId": 1,
+                                        "zoneId": 10,
+                                    },
+                                    {
+                                        "instanceId": 201,
+                                        "grpId": 1003,
+                                        "ownerSeatId": 2,
+                                        "controllerSeatId": 2,
+                                        "zoneId": 20,
+                                    },
+                                ],
+                            },
+                        }
+                    ]
+                }
+            }
+        )
+        + "\n"
+    )
+    session._on_log_chunk(played_land_chunk)
+    assert frames[-1]["mode"] == "none"
+
+    # 4. Non-card advice ("Pass the turn...") still emits a Match banner overlay instead of nothing.
+    monkeypatch.setattr(
+        session.coach,
+        "get_advice",
+        lambda *args, **kwargs: "Pass the turn and hold up mana for instant-speed interaction.",
+    )
+    session.request_advice(force=True)
+    assert frames[-1]["mode"] == "match"
+    assert frames[-1]["banner"] is not None
+    assert "Pass the turn" in frames[-1]["banner"]["title"]
+
+
+def test_packaging_pyobjc_deps_tls_init_and_native_win32_enum_tracking(monkeypatch) -> None:
+    import tomllib
+
+    import arenamcp
+    from arenamcp import http_tls
+
+    # 1. Verify pyproject.toml declares macOS pyobjc Cocoa & Quartz dependencies
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    deps = data["project"]["dependencies"]
+    assert any("pyobjc-framework-Cocoa" in d and "sys_platform == 'darwin'" in d for d in deps)
+    assert any("pyobjc-framework-Quartz" in d and "sys_platform == 'darwin'" in d for d in deps)
+
+    # 2. Verify package import initializes urllib TLS context cleanly
+    assert arenamcp.__version__
+    assert http_tls._INSTALLED_CONTEXT is not None
+
+    # 3. Verify native Win32 EnumWindows fallback works with zero pygetwindow installed
+    wt.clear_cache()
+    own_pid = os.getpid()
+
+    fake_hwnds = {
+        100: {"visible": True, "iconic": False, "pid": own_pid, "title": "MTGA", "outer": (0, 0, 1280, 720)},
+        101: {
+            "visible": True,
+            "iconic": False,
+            "pid": own_pid + 5,
+            "title": "MTGA Coach Open",
+            "outer": (0, 0, 640, 700),
+        },
+        102: {
+            "visible": True,
+            "iconic": False,
+            "pid": own_pid + 6,
+            "title": "MTGA_Draft_Tool",
+            "outer": (10, 10, 800, 600),
+        },
+        103: {
+            "visible": True,
+            "iconic": True,
+            "pid": own_pid + 7,
+            "title": "MTGA",
+            "outer": (-32000, -32000, 160, 28),
+        },
+        104: {
+            "visible": True,
+            "iconic": False,
+            "pid": own_pid + 8,
+            "title": "MTGA - Account 2",
+            "outer": (50, 40, 1616, 939),
+            "client": (1600, 900),
+            "origin": (58, 71),
+        },
+    }
+
+    def _hwnd_key(raw: Any) -> int:
+        return int(raw.value if hasattr(raw, "value") else raw)
+
+    class _FakeUser32:
+        def EnumWindows(self, callback: Any, lparam: int) -> int:
+            for hwnd in fake_hwnds:
+                if not callback(hwnd, lparam):
+                    break
+            return 1
+
+        def IsWindowVisible(self, hwnd: Any) -> int:
+            return 1 if fake_hwnds[_hwnd_key(hwnd)]["visible"] else 0
+
+        def IsIconic(self, hwnd: Any) -> int:
+            return 1 if fake_hwnds[_hwnd_key(hwnd)]["iconic"] else 0
+
+        def GetWindowThreadProcessId(self, hwnd: Any, pid_ptr: Any) -> int:
+            pid_ptr._obj.value = fake_hwnds[_hwnd_key(hwnd)]["pid"]
+            return 1
+
+        def GetWindowTextLengthW(self, hwnd: Any) -> int:
+            return len(fake_hwnds[_hwnd_key(hwnd)]["title"])
+
+        def GetWindowTextW(self, hwnd: Any, buf: Any, max_len: int) -> int:
+            text = fake_hwnds[_hwnd_key(hwnd)]["title"][: max_len - 1]
+            buf.value = text
+            return len(text)
+
+        def GetWindowRect(self, hwnd: Any, rc_ptr: Any) -> int:
+            x, y, w, h = fake_hwnds[_hwnd_key(hwnd)]["outer"]
+            rc = rc_ptr._obj
+            rc.left, rc.top, rc.right, rc.bottom = x, y, x + w, y + h
+            return 1
+
+        def GetClientRect(self, hwnd: Any, rc_ptr: Any) -> int:
+            cw, ch = fake_hwnds[_hwnd_key(hwnd)]["client"]
+            rc = rc_ptr._obj
+            rc.left, rc.top, rc.right, rc.bottom = 0, 0, cw, ch
+            return 1
+
+        def ClientToScreen(self, hwnd: Any, pt_ptr: Any) -> int:
+            ox, oy = fake_hwnds[_hwnd_key(hwnd)]["origin"]
+            pt = pt_ptr._obj
+            pt.x, pt.y = ox, oy
+            return 1
+
+    monkeypatch.setattr(wt, "_platform", lambda: "win32")
+    monkeypatch.setattr(wt, "gw", None)
+    monkeypatch.setattr(wt, "_win32_user32", lambda: _FakeUser32())
+
+    # Prefix match ("MTGA - Account 2") found via native EnumWindows while rejecting self/coach/minimized/third-party
+    assert wt.get_mtga_window_rect() == (50, 40, 1616, 939)
+    assert wt.get_mtga_client_rect() == (58, 71, 1600, 900)
+
+    # Exact match ("MTGA") beats prefix match ("MTGA - Account 2")
+    wt.clear_cache()
+    fake_hwnds[105] = {
+        "visible": True,
+        "iconic": False,
+        "pid": own_pid + 9,
+        "title": "MTGA",
+        "outer": (0, 0, 1920, 1080),
+        "client": (1920, 1080),
+        "origin": (0, 0),
+    }
+    assert wt.get_mtga_window_rect() == (0, 0, 1920, 1080)
+    assert wt.get_mtga_client_rect() == (0, 0, 1920, 1080)
+    wt.clear_cache()

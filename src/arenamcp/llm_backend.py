@@ -172,7 +172,7 @@ class LLMBackend:
 
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": "mtgacoach-open/4.2",
+            "User-Agent": "mtgacoach-open/5.0",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -221,14 +221,14 @@ class LLMBackend:
                     payload["max_tokens"] = max(effective_max, 3500)
                 payload["chat_template_kwargs"] = {"enable_thinking": True}
             else:
-                if budget is not None:
+                if enable_thinking is False:
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                else:
+                    if budget is None:
+                        budget = 256 if call_class in ("coach.sideboard", "draft.pick") else 192
                     clamped = max(64, min(512, budget))
                     payload["thinking_token_budget"] = clamped
                     payload["max_tokens"] = max(effective_max, 1024, clamped + 768)
-                    payload["chat_template_kwargs"] = {"enable_thinking": True}
-                elif enable_thinking is False:
-                    payload["chat_template_kwargs"] = {"enable_thinking": False}
-                elif enable_thinking is True:
                     payload["chat_template_kwargs"] = {"enable_thinking": True}
 
             if priority is not None and not isinstance(priority, bool):
@@ -394,10 +394,19 @@ def _ollama_root(base_url: str) -> str:
     return clean
 
 
-def list_ollama_models(base_url: str = "http://localhost:11434/v1", timeout: float = 3.0) -> list[str]:
-    """Query local Ollama (``/api/tags``) or OpenAI-compatible (``/v1/models``, e.g. oMLX) endpoints."""
+def list_ollama_models(
+    base_url: str = "http://localhost:11434/v1",
+    timeout: float = 3.0,
+    api_key: str = "",
+) -> list[str]:
+    """Query local Ollama (``/api/tags``) or OpenAI-compatible (``/v1/models``, e.g. oMLX / llama.cpp)."""
     root = _ollama_root(base_url)
-    req = urllib.request.Request(f"{root}/api/tags", headers={"User-Agent": "mtgacoach-open/4.2"})
+    headers = {"User-Agent": "mtgacoach-open/5.0"}
+    clean_key = str(api_key or "").strip()
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
+
+    req = urllib.request.Request(f"{root}/api/tags", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -407,8 +416,8 @@ def list_ollama_models(base_url: str = "http://localhost:11434/v1", timeout: flo
     except Exception as exc:
         logger.debug("Ollama /api/tags discovery failed (%s): %s", root, exc)
 
-    # Fallback for local OpenAI-compatible servers such as oMLX / llama.cpp
-    models_req = urllib.request.Request(f"{root}/v1/models", headers={"User-Agent": "mtgacoach-open/4.2"})
+    # Fallback for local OpenAI-compatible servers such as oMLX / llama.cpp / LM Studio
+    models_req = urllib.request.Request(f"{root}/v1/models", headers=headers)
     try:
         with urllib.request.urlopen(models_req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -419,7 +428,7 @@ def list_ollama_models(base_url: str = "http://localhost:11434/v1", timeout: flo
 
 
 def create_backend(settings_override: dict[str, Any] | None = None) -> LLMBackend:
-    """Create the configured LLMBackend from settings (local Ollama/oMLX or Patreon custom model)."""
+    """Create the configured LLMBackend from settings (local Ollama/oMLX/llama.cpp or Patreon custom model)."""
     s = get_settings()
     cfg = {**s.as_dict(), **(settings_override or {})}
     provider = str(cfg.get("provider") or "ollama").strip().lower()
@@ -437,15 +446,16 @@ def create_backend(settings_override: dict[str, Any] | None = None) -> LLMBacken
             prompt_profile=profile,
         )
 
-    # Default: local Ollama / oMLX
+    # Default: local Ollama / oMLX / llama.cpp
     base = str(cfg.get("ollama_url") or "http://localhost:11434/v1").strip()
     if not base.rstrip("/").endswith("/v1"):
         base = base.rstrip("/") + "/v1"
     model = str(cfg.get("ollama_model") or "qwen3:8b").strip()
+    local_key = str(cfg.get("local_api_key") or "").strip()
     return LLMBackend(
         base_url=base,
         model=model,
-        api_key="ollama",
+        api_key=local_key or "ollama",
         provider_name="Ollama",
         prompt_profile=profile,
     )

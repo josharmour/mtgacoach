@@ -18,6 +18,7 @@ DEFAULTS: dict[str, Any] = {
     "provider": "ollama",
     "ollama_url": "http://localhost:11434/v1",
     "ollama_model": "qwen3:8b",
+    "local_api_key": "",
     "license_key": "",
     "advice_style": "quick",
     "prompt_profile": "auto",
