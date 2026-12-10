@@ -141,12 +141,7 @@ def combat_choice(state: dict, *, budget: int = 20000, deadline_s: float = 0.7) 
         )
     }
     key = ("combat_recipients", json.dumps(relevant, sort_keys=True, default=str), budget, deadline_s)
-    return _memoized(key, lambda: _hold_weighed(state, raw, budget, deadline_s))
-
-
-def _hold_weighed(state: dict, raw: list[dict], budget: int, deadline_s: float) -> CombatChoice | None:
-    """``_search`` with the line search weighing a hold-all on a big board (ledger #212)."""
-    best = _search(state, raw, budget, deadline_s)
+    best = _memoized(key, lambda: _search(state, raw, budget, deadline_s))
     if best is None or best.assignments or len(raw) < BIG_ATTACK_MENU:
         return best
     override = _line_search_hold_attack(state, raw, best)

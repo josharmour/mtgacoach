@@ -2516,7 +2516,11 @@ def card_facts_removal_reason(card: dict, state: dict, metadata: dict) -> str:
         ):
             return ""
         verb = "Destroy" if isinstance(effect, Destroy) else "Exile"
-        pseudo = {**card, "oracle_text": f"{verb} target {target.removeprefix('target ')}."}
+        pseudo = {
+            **card,
+            "type_line": "Sorcery",
+            "oracle_text": f"{verb} target {target.removeprefix('target ')}.",
+        }
         return (
             "record-backed mandatory removal has no opposing target"
             if removal_lacks_opponent_target(pseudo, state)
