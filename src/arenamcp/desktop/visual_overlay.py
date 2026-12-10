@@ -294,11 +294,13 @@ class VisualOverlayWindow(QWidget):
         *,
         settings: Any = None,
         mtga_title: str = "MTGA",
+        allow_guessed_hand_slots: bool | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings if settings is not None else get_settings()
         self._mtga_title = mtga_title
+        self._allow_guessed_hand_slots_override: bool | None = allow_guessed_hand_slots
         self._frame: dict[str, Any] = {"mode": "none", "seq": 0}
         self._tracked_rect: tuple[int, int, int, int] | None = None
         self._moving_until: float = 0.0
@@ -316,6 +318,7 @@ class VisualOverlayWindow(QWidget):
         self._draft_detail: str = "compact"
         self._grid_layout: str = "deck_right"
         self._grid_custom_rect: list[float] | None = None
+        self._guessed_hand_slots: bool = False
 
         self.setObjectName("visualCoachingOverlay")
         self.setWindowTitle("MTGA Coach Visual Overlay")
@@ -368,6 +371,11 @@ class VisualOverlayWindow(QWidget):
         self._draft_detail = normalize_overlay_draft_detail(s.get("overlay_draft_detail", "compact"))
         self._grid_layout = normalize_overlay_grid_layout(s.get("overlay_grid_layout", "deck_right"))
         self._grid_custom_rect = normalize_overlay_grid_custom_rect(s.get("overlay_grid_custom_rect"))
+        self._guessed_hand_slots = (
+            bool(self._allow_guessed_hand_slots_override)
+            if self._allow_guessed_hand_slots_override is not None
+            else bool(s.get("overlay_guessed_hand_slots", False))
+        )
 
         self.setWindowOpacity(self._opacity)
         if not self._enabled:
@@ -985,9 +993,17 @@ class VisualOverlayWindow(QWidget):
             else:
                 hand_idx = hl.get("hand_index")
                 hand_total = hl.get("hand_total")
-                if hand_idx is not None and hand_total:
+                try:
+                    total_int = int(hand_total) if hand_total is not None else 0
+                except (TypeError, ValueError):
+                    total_int = 0
+                # Log-only hand order is objectInstanceIds draw order, not Arena's
+                # visual left-to-right hand order. Only place an estimated bottom
+                # hand-slot bar when the hand has 1 card (unambiguous) or the user
+                # explicitly opted in; otherwise rely on the top Board Callout Strip.
+                if hand_idx is not None and total_int > 0 and (total_int == 1 or self._guessed_hand_slots):
                     slot_rect = _norm_rect_to_qrectf(
-                        _compute_hand_slot_rect(int(hand_idx), int(hand_total), aspect_ratio=aspect),
+                        _compute_hand_slot_rect(int(hand_idx), total_int, aspect_ratio=aspect),
                         width,
                         height,
                     )

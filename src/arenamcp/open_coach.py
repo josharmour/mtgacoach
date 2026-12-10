@@ -30,7 +30,7 @@ from arenamcp.draftstate import DraftState, create_draft_handler
 from arenamcp.gamestate import GameState, create_game_state_handler
 from arenamcp.llm_backend import LLMBackend, create_backend
 from arenamcp.outlook import outlook as compute_outlook
-from arenamcp.overlay_cues import build_match_overlay_frame
+from arenamcp.overlay_cues import advance_match_overlay_frame, build_match_overlay_frame
 from arenamcp.overlay_deck_diff import build_deckbuild_overlay_frame, normalize_basic_land_name
 from arenamcp.overlay_models import OverlayFrame, build_draft_overlay_frame, empty_overlay_frame
 from arenamcp.parser import LogParser
@@ -435,6 +435,8 @@ class OpenCoachSession:
         self._last_overlay_mode: str = "none"
         self._last_overlay_frame: dict[str, Any] = empty_overlay_frame().to_dict()
         self._match_overlay_context: tuple[Any, ...] | None = None
+        self._match_overlay_state: dict[str, Any] | None = None
+        self._match_overlay_frame: OverlayFrame | None = None
         self._was_draft_active: bool = False
         self._was_deckbuilding: bool = False
         self._limited_build_generation: int = 0
@@ -756,6 +758,8 @@ class OpenCoachSession:
             self._analyzed_deck_identity = ""
             self._last_sideboard_key = None
             self._match_overlay_context = None
+            self._match_overlay_state = None
+            self._match_overlay_frame = None
             if self.coach._game_plan_mgr is not None:
                 self.coach._game_plan_mgr.reset()
         self._clear_overlay(only_modes=("match",))
@@ -798,10 +802,30 @@ class OpenCoachSession:
             cur_ctx = self._match_context_key(coach_snap)
             with self._lock:
                 prev_ctx = self._match_overlay_context
-            if prev_ctx is not None and cur_ctx != prev_ctx:
+                prev_state = self._match_overlay_state
+                prev_frame = self._match_overlay_frame
+            if coach_snap.get("last_game_result") and not pending:
                 self._clear_overlay(only_modes=("match",))
-            elif coach_snap.get("last_game_result") and not pending:
-                self._clear_overlay(only_modes=("match",))
+            elif prev_ctx is not None and cur_ctx != prev_ctx:
+                advanced = (
+                    advance_match_overlay_frame(
+                        prev_frame,
+                        prev_state,
+                        coach_snap,
+                        seq=self._next_overlay_seq(),
+                        expires_at=prev_frame.expires_at,
+                    )
+                    if prev_frame is not None and prev_state is not None
+                    else None
+                )
+                if advanced is not None:
+                    with self._lock:
+                        self._match_overlay_context = cur_ctx
+                        self._match_overlay_state = copy.deepcopy(coach_snap)
+                        self._match_overlay_frame = advanced
+                    self._emit_overlay_frame(advanced)
+                else:
+                    self._clear_overlay(only_modes=("match",))
 
         assessment = self._safe_assess(coach_snap)
         self._emit_ui_state(coach_snap, assessment=assessment)
@@ -2234,6 +2258,13 @@ class OpenCoachSession:
                 if isinstance(c, dict) and int(c.get("instance_id") or 0) > 0
             )
         )
+        command_ids = tuple(
+            sorted(
+                int(c.get("instance_id") or 0)
+                for c in (coach_snap.get("command") or [])
+                if isinstance(c, dict) and int(c.get("instance_id") or 0) > 0
+            )
+        )
         return (
             coach_snap.get("match_id"),
             coach_snap.get("game_number"),
@@ -2244,6 +2275,7 @@ class OpenCoachSession:
             hand_ids,
             bf_ids,
             stack_ids,
+            command_ids,
         )
 
     def _emit_match_overlay(self, coach_snap: dict[str, Any], advice_text: str) -> dict[str, Any] | None:
@@ -2296,6 +2328,8 @@ class OpenCoachSession:
             return None
         with self._lock:
             self._match_overlay_context = self._match_context_key(coach_snap)
+            self._match_overlay_state = copy.deepcopy(coach_snap)
+            self._match_overlay_frame = frame
         return self._emit_overlay_frame(frame)
 
     def _emit_overlay_frame(self, frame: OverlayFrame | dict[str, Any]) -> dict[str, Any]:
@@ -2319,6 +2353,8 @@ class OpenCoachSession:
                 return
             if only_modes is None or "match" in only_modes:
                 self._match_overlay_context = None
+                self._match_overlay_state = None
+                self._match_overlay_frame = None
         self._emit_overlay_frame(empty_overlay_frame(seq=self._next_overlay_seq()))
 
     def _emit_advice(self, text: str) -> None:

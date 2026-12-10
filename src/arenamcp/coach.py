@@ -859,6 +859,72 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             return ""
         return line[:1].upper() + line[1:] + "."
 
+    _DRAW_FIRST_OVERRIDE_RE = re.compile(
+        r"\b(?:"
+        r"choose(?:\s+to)?\s+draw"
+        r"|prefer(?:\s+to)?\s+draw"
+        r"|prefer\s+(?:going\s+second|being\s+on\s+the\s+draw)"
+        r"|always\s+(?:choose\s+)?draw"
+        r"|draw[- ]first"
+        r"|want(?:s)?\s+to\s+(?:be\s+on\s+the\s+draw|draw\s+first|go\s+second)"
+        r"|choose\s+to\s+go\s+second"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _text_requests_draw_first(cls, text: str) -> bool:
+        for match in cls._DRAW_FIRST_OVERRIDE_RE.finditer(text):
+            prefix = text[max(0, match.start() - 24) : match.start()]
+            if re.search(r"\b(?:never|not|don['’]t|do\s+not|avoid)\s+(?:to\s+)?$", prefix, re.IGNORECASE):
+                continue
+            return True
+        return False
+
+    @staticmethod
+    def _is_choose_starting_player(game_state: dict[str, Any]) -> bool:
+        dec_ctx = game_state.get("decision_context")
+        if (
+            isinstance(dec_ctx, dict)
+            and str(dec_ctx.get("type") or "").strip().lower() == "choose_starting_player"
+        ):
+            return True
+        pending = str(game_state.get("pending_decision") or "").strip().lower()
+        if pending in ("choose play/draw", "play or draw", "choose starting player"):
+            return True
+        raw_legal = game_state.get("legal_actions") or []
+        if isinstance(raw_legal, (list, tuple)) and len(raw_legal) == 2:
+            norm = {str(a).strip().lower() for a in raw_legal}
+            if norm == {"choose: play", "choose: draw"}:
+                return True
+        return False
+
+    def _has_draw_first_override(self, game_state: dict[str, Any]) -> bool:
+        if game_state.get("prefer_draw") is True:
+            return True
+        dec_ctx = game_state.get("decision_context")
+        if isinstance(dec_ctx, dict) and dec_ctx.get("prefer_draw") is True:
+            return True
+        texts: list[str] = []
+        if self._deck_strategy:
+            texts.append(str(self._deck_strategy))
+        deck_ref = game_state.get("deck_reference")
+        if deck_ref:
+            texts.append(str(deck_ref))
+        if self._deck_playbook is not None:
+            try:
+                pb_ctx = self._deck_playbook.decision_context(game_state)
+                if pb_ctx:
+                    texts.append(str(pb_ctx))
+            except Exception:
+                pass
+            pb_data = getattr(self._deck_playbook, "data", None)
+            if isinstance(pb_data, dict):
+                directives = pb_data.get("user_directives")
+                if directives:
+                    texts.append(str(directives))
+        return any(self._text_requests_draw_first(t) for t in texts)
+
     def deterministic_advice(
         self,
         game_state: dict[str, Any],
@@ -872,6 +938,8 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         LOCAL_FALLBACK_PREFIX. Used while the model server is offline and when
         the tactical coach hands a window back to the player.
         """
+        if self._is_choose_starting_player(game_state):
+            return "Choose: Draw." if self._has_draw_first_override(game_state) else "Choose: Play."
         if threat:
             text = self._build_threat_fallback(game_state, threat)
             return text[len(LOCAL_FALLBACK_PREFIX) :].strip() if is_local_fallback_text(text) else text
@@ -2371,7 +2439,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 ],
                 "choose_starting_player": lambda ctx: [
                     "!!! DECISION: PLAY OR DRAW !!!",
-                    "Aggro decks: PLAY (tempo). Control/limited: DRAW (card advantage)",
+                    "Default: CHOOSE PLAY (going first wins significantly more across Constructed, Brawl, and Limited). Only choose Draw if the deck strategy explicitly calls for drawing first.",
                 ],
                 "explore": lambda ctx: [
                     "!!! DECISION: EXPLORE !!!",
@@ -5825,6 +5893,52 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             self._notify_advice_hooks(game_state, offline, trigger=trigger, question=question)
             return offline
         self._note_model_available()
+        # Priority: explicit arg > object property > default.
+        # Accept both new names (quick/chatty) and legacy (concise/verbose).
+        selected_style = style if style else getattr(self, "advice_style", "quick")
+        raw_key = selected_style.lower()
+        if raw_key in ("chatty", "verbose"):
+            style_key = "chatty"
+        elif raw_key in ("quick", "concise"):
+            style_key = "quick"
+        else:
+            style_key = raw_key
+        is_verbose = style_key == "chatty"  # retained name for legacy code below
+
+        # Deterministic Play-first default when winning the die roll (unless an
+        # explicit draw-first override / deck note, question, or non-English mode).
+        if (
+            not question
+            and not non_english
+            and style_key != "pirate"
+            and self._is_choose_starting_player(game_state)
+            and not self._has_draw_first_override(game_state)
+        ):
+            response = (
+                "Choose: Play. Going first gives you tempo, mana initiative, and the first threat on board."
+                if style_key in ("chatty", "explain")
+                else "Choose: Play."
+            )
+            if structured_advice_enabled():
+                choices = build_choices(game_state)
+                for idx, act in enumerate(choices, 1):
+                    if act.strip().lower() == "choose: play":
+                        self.last_structured_choice = {
+                            "index": idx,
+                            "action": act,
+                            "verified": True,
+                            "trigger": trigger,
+                        }
+                        break
+            narrator = get_voice_narrator()
+            if narrator is not None:
+                narrated = narrator(voice_mode, response)
+                if narrated is not None:
+                    response = narrated
+            logger.info("[DECISION] choose_starting_player -> deterministic Play-first advice")
+            self._notify_advice_hooks(game_state, response, trigger=trigger, question=question)
+            return response
+
         # A question ("what are my outs?") gets the library inventory; advice
         # gets it when a search/scry/surveil/mill effect is in play.
         game_state = prepare_match_context(game_state, library=True if question else None)
@@ -5862,18 +5976,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 system_prompt += f"\n\n{decision_guidance}"
                 logger.debug(f"Injected decision prompt for type: {dec_type}")
 
-        # Build user message
-        # Priority: explicit arg > object property > default.
-        # Accept both new names (quick/chatty) and legacy (concise/verbose).
-        selected_style = style if style else getattr(self, "advice_style", "quick")
-        raw_key = selected_style.lower()
-        if raw_key in ("chatty", "verbose"):
-            style_key = "chatty"
-        elif raw_key in ("quick", "concise"):
-            style_key = "quick"
-        else:
-            style_key = raw_key
-        is_verbose = style_key == "chatty"  # retained name for legacy code below
+        # Build user message (style_key / is_verbose resolved above)
 
         if question:
             if is_verbose:

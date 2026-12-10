@@ -1701,3 +1701,373 @@ def test_packaging_pyobjc_deps_tls_init_and_native_win32_enum_tracking(monkeypat
     assert wt.get_mtga_window_rect() == (0, 0, 1920, 1080)
     assert wt.get_mtga_client_rect() == (0, 0, 1920, 1080)
     wt.clear_cache()
+
+
+# ---------------------------------------------------------------------------
+# 9. Log-Only Hand-Slot Suppression, Land Cues, Play-First, Footer & Feed Order
+# ---------------------------------------------------------------------------
+
+
+def _count_non_bg_pixels_in_band(image, bg: QColor, y_start: int, y_end: int) -> int:
+    bg_rgb = bg.rgb()
+    changed = 0
+    for y in range(max(0, y_start), min(image.height(), y_end), 4):
+        for x in range(0, image.width(), 4):
+            if image.pixel(x, y) != bg_rgb:
+                changed += 1
+    return changed
+
+
+def test_open_callout_suppresses_guessed_multi_card_hand_slot_and_keeps_single_and_rect(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    _qapp()
+    sm = SettingsManager(tmp_path / "settings.json")
+    win = VisualOverlayWindow(settings=sm)
+    bg = QColor.fromRgb(18, 22, 28, 255)
+    try:
+        hand_slot_calls: list[str] = []
+        orig_slot = win._paint_hand_slot_indicator
+
+        def _spy_slot(painter, hl, slot_rect, *, viewport_w):
+            hand_slot_calls.append(str(hl.get("name") or ""))
+            return orig_slot(painter, hl, slot_rect, viewport_w=viewport_w)
+
+        monkeypatch.setattr(win, "_paint_hand_slot_indicator", _spy_slot)
+
+        # Multi-card log-only frame: top callout renders, bottom hand-arc band stays untouched
+        multi_frame = {
+            "mode": "match",
+            "seq": 10,
+            "geometry_source": "callout",
+            "match_callouts": [{"kind": "play_land", "card": "Swamp", "target": "", "detail": ""}],
+            "match_highlights": [
+                {
+                    "instance_id": 101,
+                    "grp_id": 1001,
+                    "name": "Swamp",
+                    "zone": "Hand",
+                    "role": "play",
+                    "label": "PLAY LAND",
+                    "source": "coach",
+                    "hand_index": 4,
+                    "hand_total": 5,
+                    "rect": None,
+                }
+            ],
+            "match_arrows": [],
+        }
+        win.set_frame(multi_frame)
+        img_multi = win.render_to_image(1280, 720, background_color=bg)
+        assert hand_slot_calls == []
+        assert _count_non_bg_pixels_in_band(img_multi, bg, 0, 120) > 100
+        assert _count_non_bg_pixels_in_band(img_multi, bg, int(0.80 * 720), 720) == 0
+
+        # Single-card log-only hand (hand_total=1): bottom hand-slot indicator DOES paint
+        single_frame = {
+            **multi_frame,
+            "seq": 11,
+            "match_highlights": [{**multi_frame["match_highlights"][0], "hand_index": 0, "hand_total": 1}],
+        }
+        win.set_frame(single_frame)
+        img_single = win.render_to_image(1280, 720, background_color=bg)
+        assert hand_slot_calls == ["Swamp"]
+        assert _count_non_bg_pixels_in_band(img_single, bg, int(0.80 * 720), 720) > 50
+
+        # Explicit rect highlight DOES paint on the exact card rect even when hand_total > 1
+        hand_slot_calls.clear()
+        rect_frame = {
+            **multi_frame,
+            "seq": 12,
+            "geometry_source": "bridge",
+            "match_highlights": [
+                {
+                    **multi_frame["match_highlights"][0],
+                    "rect": {"nx": 0.22, "ny": 0.80, "nw": 0.08, "nh": 0.16},
+                }
+            ],
+        }
+        win.set_frame(rect_frame)
+        img_rect = win.render_to_image(1280, 720, background_color=bg)
+        assert hand_slot_calls == []
+        assert _count_non_bg_pixels_in_band(img_rect, bg, int(0.75 * 720), 720) > 80
+
+        # Explicit opt-in enables guessed multi-card hand slots
+        sm.set("overlay_guessed_hand_slots", True, save=False)
+        win.reload_settings()
+        win.set_frame(multi_frame)
+        img_opt_in = win.render_to_image(1280, 720, background_color=bg)
+        assert hand_slot_calls == ["Swamp"]
+        assert _count_non_bg_pixels_in_band(img_opt_in, bg, int(0.80 * 720), 720) > 50
+    finally:
+        win.close()
+
+
+def test_open_main_window_dynamic_footer_and_newest_first_advice_log(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("MTGACOACH_SKIP_ENGINE_START", "1")
+    reset_settings()
+    sm = SettingsManager(tmp_path / "settings.json")
+    sm.set("provider", "ollama", save=False)
+    sm.set("ollama_model", "qwen3:14b", save=False)
+    sm.set("license_key", "", save=False)
+    monkeypatch.setattr("arenamcp.desktop.main_window.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.desktop.settings_dialog.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.open_coach.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.llm_backend.get_settings", lambda: sm)
+
+    _qapp()
+    win = MainWindow()
+    monkeypatch.setattr(win._tts, "speak", lambda *_a, **_kw: None)
+    try:
+        # 1. Dynamic footer on startup (Local Ollama)
+        local_footer = win.footer_label.text()
+        assert "Free read-only log companion (Local · qwen3:14b)." in local_footer
+        assert "https://mtgacoach.com/subscribe" in local_footer
+        assert "Optional: Custom fine-tuned Magic model on Patreon" in local_footer
+
+        # Switching to Patreon with a license key removes the upsell link
+        sm.set("provider", "mtgacoach", save=False)
+        sm.set("license_key", "pat-live-key", save=False)
+        win._refresh_provider_chip()
+        patreon_footer = win.footer_label.text()
+        assert patreon_footer == "Read-only log companion · Custom fine-tuned Magic model (Patreon)"
+        assert "https://mtgacoach.com/subscribe" not in patreon_footer
+        assert "Optional:" not in patreon_footer
+
+        # Switching back to local restores the model + Patreon link
+        sm.set("provider", "ollama", save=False)
+        sm.set("ollama_model", "llama3.2:latest", save=False)
+        win._refresh_provider_chip()
+        restored_footer = win.footer_label.text()
+        assert "Free read-only log companion (Local · llama3.2:latest)." in restored_footer
+        assert "https://mtgacoach.com/subscribe" in restored_footer
+
+        # 2. Newest-first advice feed ordering + scrollbar behavior
+        win.resize(520, 420)
+        win.show()
+        QApplication.processEvents()
+
+        win._on_advice_ui("Turn 1: Play Swamp.")
+        win._on_advice_ui("Turn 2: Cast Crucias, Titan of the Waves.")
+        win._on_advice_ui("Turn 3: Attack with all creatures.")
+
+        feed = win.advice_log.toPlainText()
+        assert feed.index("Turn 3: Attack with all creatures.") < feed.index(
+            "Turn 2: Cast Crucias, Titan of the Waves."
+        )
+        assert feed.index("Turn 2: Cast Crucias, Titan of the Waves.") < feed.index("Turn 1: Play Swamp.")
+        assert win.advice_log.verticalScrollBar().value() == 0
+
+        # Fill enough lines to make scrollbar scrollable, scroll down to read history,
+        # then verify prepending a new advice line preserves reading position instead of jumping to 0.
+        for i in range(40):
+            win._on_advice_ui(f"Historical advice line {i}.")
+        QApplication.processEvents()
+        sb = win.advice_log.verticalScrollBar()
+        assert sb.maximum() > 0
+        sb.setValue(0)
+        win._on_advice_ui("Pinned-top newest line.")
+        QApplication.processEvents()
+        assert sb.value() == 0
+        assert win.advice_log.toPlainText().startswith("• Pinned-top newest line.")
+
+        sb.setValue(10)
+        assert sb.value() == 10
+        win._on_advice_ui("Background update while user reads older entries.")
+        QApplication.processEvents()
+        assert sb.value() > 10
+    finally:
+        win.close()
+
+
+def test_open_multipart_step_advancement_short_names_and_target_spells(monkeypatch) -> None:
+    cards = {
+        1001: CardInfo(
+            name="Mountain", type_line="Basic Land — Mountain", mana_cost="", oracle_text="{T}: Add {R}."
+        ),
+        1002: CardInfo(
+            name="Shock",
+            type_line="Instant",
+            mana_cost="{R}",
+            oracle_text="Shock deals 2 damage to any target.",
+        ),
+        1003: CardInfo(
+            name="Crucias, Titan of the Waves",
+            type_line="Legendary Creature — Dragon",
+            mana_cost="{1}{B}{R}",
+            oracle_text="At the beginning of your end step, discard a card.",
+        ),
+        1004: CardInfo(
+            name="Najeela, the Blade-Blossom",
+            type_line="Legendary Creature — Human Warrior",
+            mana_cost="{2}{R}",
+            oracle_text="Whenever a Warrior attacks...",
+        ),
+        1005: CardInfo(
+            name="Burst Lightning",
+            type_line="Instant",
+            mana_cost="{R}",
+            oracle_text="Burst Lightning deals 2 damage to any target.",
+        ),
+        1006: CardInfo(
+            name="Optimistic Scavenger",
+            type_line="Creature — Human Scout",
+            mana_cost="{W}",
+            oracle_text="Eerie",
+        ),
+        1007: CardInfo(
+            name="Boltwave",
+            type_line="Sorcery",
+            mana_cost="{R}",
+            oracle_text="Boltwave deals 3 damage to each opponent.",
+        ),
+    }
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    def _chunk(
+        gsid: int,
+        *,
+        hand_ids: list[int],
+        bf_ids: list[int],
+        cmd_ids: list[int],
+        stack_ids: list[int],
+        objs: list[dict[str, Any]],
+    ) -> str:
+        msg = {
+            "type": "GREMessageType_GameStateMessage",
+            "systemSeatIds": [1],
+            "gameStateMessage": {
+                "gameStateId": gsid,
+                "players": [
+                    {"systemSeatNumber": 1, "lifeTotal": 25},
+                    {"systemSeatNumber": 2, "lifeTotal": 20},
+                ],
+                "turnInfo": {
+                    "turnNumber": 3,
+                    "activePlayer": 1,
+                    "priorityPlayer": 1,
+                    "phase": "Phase_Main1",
+                },
+                "zones": [
+                    {"zoneId": 10, "type": "ZoneType_Hand", "ownerSeatId": 1, "objectInstanceIds": hand_ids},
+                    {"zoneId": 20, "type": "ZoneType_Battlefield", "objectInstanceIds": bf_ids},
+                    {
+                        "zoneId": 30,
+                        "type": "ZoneType_Command",
+                        "ownerSeatId": 1,
+                        "objectInstanceIds": cmd_ids,
+                    },
+                    {"zoneId": 40, "type": "ZoneType_Stack", "objectInstanceIds": stack_ids},
+                ],
+                "gameObjects": objs,
+            },
+        }
+        return (
+            "[UnityCrossThreadLogger]GreToClientEvent\n"
+            + json.dumps({"greToClientEvent": {"greToClientMessages": [msg]}})
+            + "\n"
+        )
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(
+        on_overlay=frames.append, backend=_StaticLLM("Play Mountain then cast Crucias.")
+    )
+    monkeypatch.setattr(session.trigger_detector, "check_triggers", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        session.coach, "get_advice", lambda *args, **kwargs: "Play Mountain then cast Crucias."
+    )
+
+    objs_initial = [
+        {"instanceId": 101, "grpId": 1001, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {"instanceId": 102, "grpId": 1002, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {"instanceId": 105, "grpId": 1005, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {"instanceId": 107, "grpId": 1007, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {"instanceId": 301, "grpId": 1004, "ownerSeatId": 2, "controllerSeatId": 2, "zoneId": 20},
+        {"instanceId": 302, "grpId": 1006, "ownerSeatId": 2, "controllerSeatId": 2, "zoneId": 20},
+        {"instanceId": 501, "grpId": 1003, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 30},
+    ]
+    session._on_log_chunk(
+        _chunk(
+            10,
+            hand_ids=[101, 102, 105, 107],
+            bf_ids=[301, 302],
+            cmd_ids=[501],
+            stack_ids=[],
+            objs=objs_initial,
+        )
+    )
+    session.request_advice(force=True)
+    first = frames[-1]
+    assert first["mode"] == "match"
+    assert {h["name"] for h in first["match_highlights"]} == {"Mountain", "Crucias, Titan of the Waves"}
+
+    # Step 1 completes (Mountain moves Hand -> Battlefield in same Main 1):
+    # overlay MUST advance to CAST Crucias instead of wiping!
+    objs_after_land = [
+        {"instanceId": 101, "grpId": 1001, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 20},
+        {"instanceId": 102, "grpId": 1002, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {"instanceId": 105, "grpId": 1005, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {"instanceId": 107, "grpId": 1007, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {"instanceId": 301, "grpId": 1004, "ownerSeatId": 2, "controllerSeatId": 2, "zoneId": 20},
+        {"instanceId": 302, "grpId": 1006, "ownerSeatId": 2, "controllerSeatId": 2, "zoneId": 20},
+        {"instanceId": 501, "grpId": 1003, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 30},
+    ]
+    session._on_log_chunk(
+        _chunk(
+            11,
+            hand_ids=[102, 105, 107],
+            bf_ids=[101, 301, 302],
+            cmd_ids=[501],
+            stack_ids=[],
+            objs=objs_after_land,
+        )
+    )
+    advanced = frames[-1]
+    assert advanced["mode"] == "match"
+    assert [h["name"] for h in advanced["match_highlights"]] == ["Crucias, Titan of the Waves"]
+    assert advanced["match_highlights"][0]["label"] == "CAST"
+    assert [c["card"] for c in advanced["match_callouts"]] == ["Crucias, Titan of the Waves"]
+
+    # Step 2 completes (Crucias leaves Command Zone -> Stack): overlay clears cleanly
+    objs_after_crucias = [
+        *objs_after_land[:-1],
+        {"instanceId": 501, "grpId": 1003, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 40},
+    ]
+    session._on_log_chunk(
+        _chunk(
+            12,
+            hand_ids=[102, 105, 107],
+            bf_ids=[101, 301, 302],
+            cmd_ids=[],
+            stack_ids=[501],
+            objs=objs_after_crucias,
+        )
+    )
+    assert frames[-1]["mode"] == "none"
+
+    # Bare target spell & face burn callouts + arrows in Open
+    monkeypatch.setattr(
+        session.coach, "get_advice", lambda *args, **kwargs: "Burst Lightning their Optimistic Scavenger."
+    )
+    session.request_advice(force=True)
+    bare_f = frames[-1]
+    assert bare_f["mode"] == "match"
+    assert any(h["name"] == "Burst Lightning" and h["label"] == "CAST" for h in bare_f["match_highlights"])
+    assert any(
+        h["name"] == "Optimistic Scavenger" and h["label"] == "TARGET" for h in bare_f["match_highlights"]
+    )
+    assert len(bare_f["match_arrows"]) == 1
+    assert bare_f["match_arrows"][0]["from_instance_id"] == 105
+    assert bare_f["match_arrows"][0]["to_instance_id"] == 302
+
+    monkeypatch.setattr(session.coach, "get_advice", lambda *args, **kwargs: "Cast Boltwave at opponent.")
+    session.request_advice(force=True)
+    face_f = frames[-1]
+    assert face_f["mode"] == "match"
+    assert face_f["match_arrows"][0]["to_anchor"] == "opponent_face"
+    assert any(
+        c["kind"] == "cast" and c["card"] == "Boltwave" and c["target"] == "Opponent"
+        for c in face_f["match_callouts"]
+    )

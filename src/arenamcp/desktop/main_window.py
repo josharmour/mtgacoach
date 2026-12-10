@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import html
 import logging
 import os
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -248,24 +249,53 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.settings_btn)
         root.addLayout(controls)
 
-        footer = QLabel(
-            "Free read-only log companion (Local Ollama). "
-            '<a href="https://mtgacoach.com/subscribe">Optional: Custom fine-tuned Magic model on Patreon</a>'
-        )
-        footer.setProperty("role", "small")
-        footer.setOpenExternalLinks(True)
-        footer.setAlignment(Qt.AlignCenter)
-        root.addWidget(footer)
+        self.footer_label = QLabel()
+        self.footer_label.setProperty("role", "small")
+        self.footer_label.setOpenExternalLinks(True)
+        self.footer_label.setAlignment(Qt.AlignCenter)
+        root.addWidget(self.footer_label)
 
         self.setCentralWidget(central)
         self.statusBar().showMessage("Ready")
 
     def _refresh_provider_chip(self) -> None:
-        prov = str(self._settings.get("provider", "ollama")).lower()
+        prov = str(self._settings.get("provider", "ollama") or "ollama").strip().lower()
+        license_key = str(self._settings.get("license_key", "") or "").strip()
+        model = str(self._settings.get("ollama_model", "qwen3:8b") or "qwen3:8b").strip()
         if prov == "mtgacoach":
             self.provider_chip.setText("Patreon Custom Model")
         else:
-            self.provider_chip.setText(f"Ollama: {self._settings.get('ollama_model', 'qwen3:8b')}")
+            self.provider_chip.setText(f"Ollama: {model}")
+        if prov == "mtgacoach" and license_key:
+            self.footer_label.setText("Read-only log companion · Custom fine-tuned Magic model (Patreon)")
+        else:
+            safe_model = html.escape(model)
+            self.footer_label.setText(
+                f"Free read-only log companion (Local · {safe_model}). "
+                '<a href="https://mtgacoach.com/subscribe">'
+                "Optional: Custom fine-tuned Magic model on Patreon</a>"
+            )
+
+    def _prepend_advice_entry(self, entry: str) -> None:
+        """Prepend an entry at the top of the newest-first advice log."""
+        clean = str(entry or "").rstrip("\n")
+        if not clean:
+            return
+        sb = self.advice_log.verticalScrollBar()
+        old_val = sb.value()
+        old_max = sb.maximum()
+        was_at_top = old_val <= 0
+
+        existing = self.advice_log.toPlainText()
+        cursor = QTextCursor(self.advice_log.document())
+        cursor.movePosition(QTextCursor.MoveOperation.Start)
+        cursor.insertText(f"{clean}\n\n" if existing else clean)
+
+        if was_at_top:
+            sb.setValue(0)
+        else:
+            delta = max(0, sb.maximum() - old_max)
+            sb.setValue(min(sb.maximum(), old_val + delta))
 
     def _request_advice(self) -> None:
         threading.Thread(
@@ -280,7 +310,7 @@ class MainWindow(QMainWindow):
         if not q:
             return
         self.question_input.clear()
-        self.advice_log.appendPlainText(f"> {q}")
+        self._prepend_advice_entry(f"> {q}")
         self.statusBar().showMessage("Asking coach…", 4000)
         threading.Thread(
             target=self._engine.ask_question,
@@ -290,7 +320,7 @@ class MainWindow(QMainWindow):
         ).start()
 
     def _on_advice_ui(self, text: str) -> None:
-        self.advice_log.appendPlainText(f"• {text}\n")
+        self._prepend_advice_entry(f"• {text}")
         self._tts.speak(text)
 
     def _on_state_ui(self, snap: dict[str, Any]) -> None:
@@ -359,7 +389,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        self.advice_log.appendPlainText(f"[Debug report saved: {path}]\n")
+        self._prepend_advice_entry(f"[Debug report saved: {path}]")
         suffix = " (path copied)" if copied else ""
         self.statusBar().showMessage(f"Debug report saved: {path.name}{suffix}", 10000)
         return path

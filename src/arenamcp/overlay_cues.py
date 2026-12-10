@@ -43,7 +43,212 @@ _OPPONENT_FACE_WORDS = frozenset({"opponent", "opponent_face", "opp", "face", "t
 _LOCAL_FACE_WORDS = frozenset({"self", "local_face", "you", "yourself", "your face"})
 
 _DAMAGE_NUM_RE = re.compile(r"\b(\d+)\s*(?:dmg|damage)\b", re.IGNORECASE)
-_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<=[.!?;\n])\s+|\bthen\b)", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:(?<=[.!?;\n])\s+|(?:,\s*|\s+)(?:and\s+)?then\b[\s,:;-]*)",
+    re.IGNORECASE,
+)
+
+_TARGET_VERB_RE = re.compile(
+    r"\b(?:"
+    r"target(?:s|ing)?|kill(?:s|ing)?|destroy(?:s|ing)?|exile(?:s|ing)?|remove(?:s|ing)?|"
+    r"bounce(?:s|ing)?|bolt(?:s|ing)?|burn(?:s|ing)?|shoot(?:s|ing)?|point(?:s|ing)?|"
+    r"clear(?:s|ing)?|answer(?:s|ing)?|deal(?:s|ing)?|ping(?:s|ing)?|hit(?:s|ting)?|"
+    r"shock(?:s|ing)?|finish(?:es|ing)?|snipe(?:s|ing)?|handle(?:s|ing)?|pressure(?:s|ing)?|"
+    r"pick\s+off|take\s+out"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_OBJECT_FIRST_TARGET_VERB_RE = re.compile(
+    r"\b(?:"
+    r"target(?:s|ing)?|kill(?:s|ing)?|destroy(?:s|ing)?|exile(?:s|ing)?|remove(?:s|ing)?|"
+    r"bounce(?:s|ing)?|bolt(?:s|ing)?|burn(?:s|ing)?|shoot(?:s|ing)?|"
+    r"clear(?:s|ing)?|answer(?:s|ing)?|ping(?:s|ing)?|hit(?:s|ting)?|"
+    r"shock(?:s|ing)?|finish(?:es|ing)?|snipe(?:s|ing)?|handle(?:s|ing)?|pressure(?:s|ing)?|"
+    r"pick\s+off|take\s+out"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FACE_TARGET_RE = re.compile(r"\b(?:opponent(?:'s)?|opp(?:'s)?|face|their\s+face|them)\b", re.IGNORECASE)
+
+_SHORT_NAME_STOPWORDS = frozenset(
+    {
+        "about",
+        "above",
+        "after",
+        "again",
+        "also",
+        "always",
+        "another",
+        "attack",
+        "away",
+        "back",
+        "been",
+        "before",
+        "below",
+        "best",
+        "block",
+        "bolt",
+        "both",
+        "bounce",
+        "burn",
+        "card",
+        "cast",
+        "clear",
+        "counter",
+        "dark",
+        "dead",
+        "deal",
+        "deck",
+        "done",
+        "down",
+        "draw",
+        "each",
+        "early",
+        "even",
+        "every",
+        "evil",
+        "exile",
+        "face",
+        "fast",
+        "fire",
+        "first",
+        "five",
+        "four",
+        "free",
+        "from",
+        "full",
+        "gain",
+        "good",
+        "great",
+        "half",
+        "hand",
+        "have",
+        "here",
+        "high",
+        "hold",
+        "into",
+        "just",
+        "keep",
+        "kill",
+        "land",
+        "large",
+        "last",
+        "late",
+        "less",
+        "life",
+        "little",
+        "long",
+        "lose",
+        "main",
+        "mana",
+        "many",
+        "mill",
+        "more",
+        "most",
+        "much",
+        "never",
+        "next",
+        "nine",
+        "none",
+        "once",
+        "only",
+        "open",
+        "other",
+        "over",
+        "pass",
+        "play",
+        "pure",
+        "real",
+        "scry",
+        "second",
+        "seven",
+        "shock",
+        "short",
+        "slow",
+        "small",
+        "some",
+        "still",
+        "stop",
+        "such",
+        "take",
+        "target",
+        "than",
+        "that",
+        "them",
+        "then",
+        "there",
+        "they",
+        "third",
+        "this",
+        "time",
+        "true",
+        "turn",
+        "under",
+        "very",
+        "wait",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "wild",
+        "will",
+        "with",
+        "your",
+        "zero",
+    }
+)
+
+
+def _extract_short_legendary_name(name: str) -> str:
+    """Return pre-comma short name (e.g. ``Crucias`` from ``Crucias, Titan of the Waves``)."""
+    if "," not in name:
+        return ""
+    prefix = name.split(",", 1)[0].strip()
+    if len(prefix) < 4:
+        return ""
+    if prefix.lower() in _SHORT_NAME_STOPWORDS:
+        return ""
+    return prefix
+
+
+_BASIC_LAND_NAMES = frozenset(
+    {
+        "plains",
+        "island",
+        "swamp",
+        "mountain",
+        "forest",
+        "wastes",
+        "snow-covered plains",
+        "snow-covered island",
+        "snow-covered swamp",
+        "snow-covered mountain",
+        "snow-covered forest",
+    }
+)
+
+_NON_LAND_SPELL_TYPES = (
+    "instant",
+    "sorcery",
+    "creature",
+    "artifact",
+    "enchantment",
+    "planeswalker",
+    "battle",
+    "kindred",
+    "tribal",
+)
+
+
+def _is_land_card(ref: _CardRef | None, fallback_name: str = "") -> bool:
+    """Return True when ``ref`` (or an unresolved basic land name) is a land."""
+    if ref is not None:
+        return ref.is_land
+    return str(fallback_name or "").strip().lower() in _BASIC_LAND_NAMES
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -106,9 +311,18 @@ class _CardRef:
 
     @property
     def is_land(self) -> bool:
-        if "land" in self.type_line.lower():
+        front_tl = self.type_line.split("//", 1)[0].lower()
+        if "land" in front_tl:
             return True
-        return any("land" in ct.lower() for ct in self.card_types)
+        if any("land" in ct.lower() for ct in self.card_types):
+            return True
+        if self.name.strip().lower() in _BASIC_LAND_NAMES:
+            has_non_land_type = any(tok in front_tl for tok in _NON_LAND_SPELL_TYPES) or any(
+                any(tok in ct.lower() for tok in _NON_LAND_SPELL_TYPES) for ct in self.card_types
+            )
+            if not has_non_land_type:
+                return True
+        return False
 
     @property
     def is_planeswalker_or_battle(self) -> bool:
@@ -145,12 +359,26 @@ class _BoardIndex:
         self.opponent_seat_id: int | None = None
         self.opponent_life: int | None = None
         self.pending_decision: str = ""
+        self.decision_source_id: int = 0
+        self.decision_source_name: str = ""
         self.stack_nonempty: bool = False
 
         if not isinstance(game_state, Mapping):
             return
 
         self.pending_decision = str(game_state.get("pending_decision") or "").strip()
+        dec_ctx = game_state.get("decision_context")
+        if isinstance(dec_ctx, Mapping):
+            for key in ("source_instance_id", "source_id", "instance_id"):
+                val = _safe_int(dec_ctx.get(key), 0)
+                if val > 0:
+                    self.decision_source_id = val
+                    break
+            if self.decision_source_id <= 0 and isinstance(dec_ctx.get("raw"), Mapping):
+                self.decision_source_id = _safe_int(dec_ctx["raw"].get("sourceId"), 0)
+            src_nm = str(dec_ctx.get("source_card") or "").strip()
+            if src_nm and not src_nm.lower().startswith("ability #") and src_nm.lower() != "spell":
+                self.decision_source_name = src_nm
 
         # Resolve local/opponent seat IDs and opponent life.
         self.local_seat_id = _opt_int(game_state.get("local_seat_id"))
@@ -199,15 +427,33 @@ class _BoardIndex:
         for key, zone_label in (
             ("battlefield", "Battlefield"),
             ("stack", "Stack"),
-            ("command", "Command"),
             ("graveyard", "Graveyard"),
             ("exile", "Exile"),
         ):
             raw_list = zones_map.get(key) or []
-            if isinstance(raw_list, Sequence):
+            if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
                 for obj in raw_list:
                     if isinstance(obj, Mapping):
                         self._add_obj(obj, zone_label)
+
+        # Index Command Zone cards cleanly across standard snapshot layouts
+        # ("command", "command_zone", "commanders") in zones_map or top-level state.
+        seen_cmd: set[tuple[int, str]] = set()
+        cmd_sources = (zones_map, game_state) if zones_map is not game_state else (zones_map,)
+        for src_map in cmd_sources:
+            for cmd_key in ("command", "command_zone", "commanders"):
+                raw_cmd = src_map.get(cmd_key)
+                if isinstance(raw_cmd, Sequence) and not isinstance(raw_cmd, (str, bytes)):
+                    for obj in raw_cmd:
+                        if not isinstance(obj, Mapping):
+                            continue
+                        iid = max(0, _safe_int(obj.get("instance_id"), 0))
+                        nm = str(obj.get("name") or obj.get("modified_name") or "").strip().lower()
+                        dedup_key = (iid, "" if iid > 0 else nm)
+                        if dedup_key in seen_cmd:
+                            continue
+                        seen_cmd.add(dedup_key)
+                        self._add_obj(obj, "Command")
 
         pending_sel = game_state.get("pending_selection_objects") or []
         if isinstance(pending_sel, Sequence):
@@ -256,12 +502,19 @@ class _BoardIndex:
             if isinstance(raw_kws, Sequence) and not isinstance(raw_kws, str)
             else ()
         )
-        raw_types = obj.get("card_types") or ()
-        card_types = (
-            tuple(str(t).strip() for t in raw_types if str(t).strip())
-            if isinstance(raw_types, Sequence) and not isinstance(raw_types, str)
-            else ()
-        )
+        merged_types: list[str] = []
+        for field_name in ("card_types", "types", "modified_types"):
+            raw_types = obj.get(field_name)
+            if isinstance(raw_types, Sequence) and not isinstance(raw_types, (str, bytes)):
+                for t in raw_types:
+                    ts = str(t).strip()
+                    if ts and ts not in merged_types:
+                        merged_types.append(ts)
+            elif isinstance(raw_types, str) and raw_types.strip():
+                ts = raw_types.strip()
+                if ts not in merged_types:
+                    merged_types.append(ts)
+        card_types = tuple(merged_types)
         type_line = str(obj.get("type_line") or "").strip()
 
         ref = _CardRef(
@@ -299,6 +552,31 @@ class _BoardIndex:
         bucket = self.by_name.setdefault(key, [])
         if ref not in bucket:
             bucket.append(ref)
+        short = _extract_short_legendary_name(name)
+        if short:
+            s_key = short.lower()
+            s_bucket = self.by_name.setdefault(s_key, [])
+            if ref not in s_bucket:
+                s_bucket.append(ref)
+
+    def find_decision_source(self) -> _CardRef | None:
+        """Resolve the spell/ability source for an active Select Targets decision."""
+        if self.decision_source_id > 0 or self.decision_source_name:
+            found = self.find(
+                instance_id=self.decision_source_id,
+                name=self.decision_source_name,
+                prefer_zones=("Stack", "Battlefield", "Hand", "Command", "Exile", "Graveyard"),
+                prefer_local=True,
+            )
+            if found is not None:
+                return found
+        stack_refs = [r for r in self.refs if r.zone == "Stack"]
+        if stack_refs:
+            for sr in stack_refs:
+                if sr.is_local:
+                    return sr
+            return stack_refs[0]
+        return None
 
     def find(
         self,
@@ -337,17 +615,25 @@ class _BoardIndex:
     def visible_match_names(self) -> list[str]:
         """Return unique visible card names sorted longest-first for safe regex matching."""
         seen: dict[str, str] = {}
+
+        def _record(label: str) -> None:
+            low = label.lower()
+            if len(low) >= 2 and low not in seen:
+                seen[low] = label
+            short = _extract_short_legendary_name(label)
+            if short:
+                s_low = short.lower()
+                if s_low not in seen:
+                    seen[s_low] = short
+
         for ref in self.refs:
             if ref.zone in ("Hand", "Battlefield", "Stack", "Selection", "Command", "Graveyard", "Exile"):
-                low = ref.name.lower()
-                if len(low) >= 2 and low not in seen:
-                    seen[low] = ref.name
+                _record(ref.name)
                 if " // " in ref.name:
                     for face in ref.name.split(" // "):
                         f_clean = face.strip()
-                        f_low = f_clean.lower()
-                        if len(f_low) >= 2 and f_low not in seen:
-                            seen[f_low] = f_clean
+                        if f_clean:
+                            _record(f_clean)
         return sorted(seen.values(), key=len, reverse=True)
 
 
@@ -660,10 +946,10 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
         ref = index.find(
             instance_id=instance_id,
             name=card_name,
-            prefer_zones=("Hand", "Command", "Exile", "Graveyard"),
+            prefer_zones=("Hand", "Command", "Exile", "Graveyard", "Battlefield"),
             prefer_local=True,
         )
-        is_land = (raw_type == "play_land") or (ref is not None and ref.is_land)
+        is_land = (raw_type == "play_land") or _is_land_card(ref, card_name)
         label = "PLAY LAND" if is_land else "CAST"
         acc.add_highlight(
             ref,
@@ -746,6 +1032,10 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
             label = "ACTIVATE"
             role = "activate"
             callout_kind = "activate"
+        elif _is_land_card(ref, card_name):
+            label = "PLAY LAND"
+            role = "play"
+            callout_kind = "play_land"
         elif targeting_stack or "counter " in low_reason:
             label = "COUNTER"
             role = "play"
@@ -986,11 +1276,26 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
             _get_field(action, "target_instance_ids", "target_ids", "select_instance_ids", default=None) or ()
         )
         t_names = _get_field(action, "target_names", "targets", "select_card_names", default=None) or ()
-        src_id = _safe_int(_get_field(action, "source_instance_id", default=0), 0)
+        src_id = _safe_int(_get_field(action, "source_instance_id", "source_id", default=0), 0)
+        src_name = (
+            str(_get_field(action, "source_card", "source_name", default="") or "").strip() or card_name
+        )
         src_ref = (
-            index.find(instance_id=src_id, name=card_name, prefer_zones=("Stack", "Battlefield", "Hand"))
-            if (src_id or card_name)
+            index.find(
+                instance_id=src_id,
+                name=src_name,
+                prefer_zones=("Stack", "Battlefield", "Hand", "Command"),
+                prefer_local=True,
+            )
+            if (src_id or src_name)
             else None
+        )
+        if src_ref is None:
+            src_ref = index.find_decision_source()
+        effective_src_id = (
+            src_ref.instance_id
+            if src_ref is not None and src_ref.instance_id > 0
+            else (src_id or index.decision_source_id)
         )
 
         entries: list[tuple[int, str]] = []
@@ -1009,13 +1314,25 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
 
         for tid, tname in entries:
             if _is_opponent_face_target(tid or tname, index):
-                if src_ref is not None:
-                    acc.add_arrow(kind="target", from_ref=src_ref, to_anchor="opponent_face", label=dmg_tag)
+                if src_ref is not None or effective_src_id > 0:
+                    acc.add_arrow(
+                        kind="target",
+                        from_ref=src_ref,
+                        from_instance_id=effective_src_id,
+                        to_anchor="opponent_face",
+                        label=dmg_tag,
+                    )
                 acc.add_callout("target", "Opponent", detail=dmg_tag or short_detail)
                 continue
             if _is_local_face_target(tid or tname, index):
-                if src_ref is not None:
-                    acc.add_arrow(kind="target", from_ref=src_ref, to_anchor="local_face", label=dmg_tag)
+                if src_ref is not None or effective_src_id > 0:
+                    acc.add_arrow(
+                        kind="target",
+                        from_ref=src_ref,
+                        from_instance_id=effective_src_id,
+                        to_anchor="local_face",
+                        label=dmg_tag,
+                    )
                 acc.add_callout("target", "You", detail=dmg_tag or short_detail)
                 continue
             t_ref = index.find(
@@ -1026,8 +1343,17 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
             acc.add_highlight(
                 t_ref, role="target", label="TARGET", fallback_name=tname, fallback_instance_id=tid
             )
-            if src_ref is not None and t_ref is not None and src_ref.instance_id != t_ref.instance_id:
-                acc.add_arrow(kind="target", from_ref=src_ref, to_ref=t_ref, label=dmg_tag)
+            t_iid = t_ref.instance_id if t_ref is not None else max(0, tid)
+            if (src_ref is not None or effective_src_id > 0) and (t_ref is not None or t_iid > 0):
+                if effective_src_id <= 0 or effective_src_id != t_iid:
+                    acc.add_arrow(
+                        kind="target",
+                        from_ref=src_ref,
+                        from_instance_id=effective_src_id,
+                        to_ref=t_ref,
+                        to_instance_id=t_iid,
+                        label=dmg_tag,
+                    )
             acc.add_callout("target", t_ref.name if t_ref else tname, detail=dmg_tag or short_detail)
         return
 
@@ -1363,24 +1689,113 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
             continue
 
         # 6. Targeted spell / removal / ability:
-        #    "target/burn/kill Y with X" vs "cast X targeting/to kill Y"
-        if re.search(
-            r"\b(?:target(?:ing)?|kill|destroy|exile|remove|bounce|bolt|burn|shoot|point)\b", low
-        ) or (
+        #    "target/burn/kill/clear/answer/snipe Y with X", "cast X on Y",
+        #    bare "<SpellInHand> <TargetPermanent>", or single-card "<Spell> opponent/face".
+        mask_chars = list(low)
+        for m in mentions:
+            for idx_c in range(m.start, m.end):
+                mask_chars[idx_c] = " "
+        verbs_low = "".join(mask_chars)
+
+        has_non_target_selection_verb = bool(
+            re.search(r"\b(?:discard|bottom|surveil|scry|keep|mulligan|hold|save)\b", verbs_low)
+        )
+        has_target_verb = bool(_TARGET_VERB_RE.search(verbs_low))
+        has_prep_and_play = (
             len(mentions) >= 2
-            and re.search(r"\b(?:on|at|with|using)\b", low)
-            and re.search(r"\b(?:cast|play|activate|use)\b", low)
-        ):
+            and bool(re.search(r"\b(?:on|at|with|using|into|against)\b", verbs_low))
+            and bool(re.search(r"\b(?:cast|play|activate|use|drop|slam)\b", verbs_low))
+        )
+
+        # Bare "<SpellInHand/Command> <TargetPermanent/Stack>" (e.g. "Burst Lightning their Optimistic Scavenger", "Shock Najeela")
+        bare_pair_targeted = False
+        if len(mentions) >= 2 and not has_non_target_selection_verb:
+            pair_start = 0
+            if len(mentions) >= 3 and re.search(r"\b(?:play|drop)\b", verbs_low[: mentions[0].start]):
+                lead_check = index.find(
+                    name=mentions[0].name,
+                    prefer_zones=("Hand", "Graveyard", "Exile"),
+                    prefer_local=True,
+                )
+                if lead_check is not None and lead_check.is_land and lead_check.is_local:
+                    pair_start = 1
+            if pair_start + 1 < len(mentions):
+                cand_src = index.find(
+                    name=mentions[pair_start].name,
+                    prefer_zones=("Hand", "Command", "Exile", "Graveyard"),
+                    prefer_local=True,
+                )
+                cand_tgt = index.find(
+                    name=mentions[pair_start + 1].name,
+                    prefer_zones=("Battlefield", "Stack"),
+                    prefer_local=False,
+                )
+                between_pair = verbs_low[mentions[pair_start].end : mentions[pair_start + 1].start]
+                if (
+                    cand_src is not None
+                    and cand_src.is_local
+                    and not cand_src.is_land
+                    and cand_src.zone in ("Hand", "Command", "Exile", "Graveyard")
+                    and cand_tgt is not None
+                    and not cand_tgt.is_local
+                    and cand_tgt.zone in ("Battlefield", "Stack")
+                    and not re.search(r"\b(?:and\s+cast|and\s+play|or\s+cast|or\s+play)\b", between_pair)
+                ):
+                    bare_pair_targeted = True
+
+        # Single-card spell aimed at opponent face ("Cast Boltwave at opponent", "Shock face", "Burst Lightning them", "Boltwave opponent")
+        single_face_targeted = False
+        if len(mentions) == 1 and not has_non_target_selection_verb and _FACE_TARGET_RE.search(verbs_low):
+            face_ref = index.find(
+                name=mentions[0].name,
+                prefer_zones=("Hand", "Command", "Exile", "Graveyard", "Battlefield"),
+                prefer_local=True,
+            )
+            if (
+                face_ref is not None
+                and face_ref.is_local
+                and not face_ref.is_land
+                and face_ref.zone in ("Hand", "Command", "Exile", "Graveyard")
+            ):
+                single_face_targeted = True
+
+        if has_target_verb or has_prep_and_play or bare_pair_targeted or single_face_targeted:
+            if len(mentions) >= 3:
+                before_lead = verbs_low[: mentions[0].start]
+                if not _OBJECT_FIRST_TARGET_VERB_RE.search(before_lead) and re.search(
+                    r"\b(?:play|drop)\b", before_lead
+                ):
+                    lead_ref = index.find(
+                        name=mentions[0].name,
+                        prefer_zones=("Hand", "Graveyard", "Exile", "Battlefield"),
+                        prefer_local=True,
+                    )
+                    if (
+                        lead_ref is not None
+                        and lead_ref.is_land
+                        and lead_ref.is_local
+                        and lead_ref.zone in ("Hand", "Graveyard", "Exile")
+                    ):
+                        acc.add_highlight(
+                            lead_ref,
+                            role="play",
+                            label="PLAY LAND",
+                            fallback_name=mentions[0].name,
+                            fallback_zone="Hand",
+                        )
+                        acc.add_callout("play_land", lead_ref.name)
+                        mentions = mentions[1:]
+
             if len(mentions) >= 2:
-                before_first = low[: mentions[0].start]
-                between = low[mentions[0].end : mentions[1].start]
-                if re.search(
-                    r"\b(?:target|kill|destroy|exile|remove|bounce|bolt|burn|shoot)\b", before_first
-                ) and re.search(r"\b(?:with|using)\b", between):
+                before_first = verbs_low[: mentions[0].start]
+                between = verbs_low[mentions[0].end : mentions[1].start]
+                if _OBJECT_FIRST_TARGET_VERB_RE.search(before_first) and re.search(
+                    r"\b(?:with|using)\b", between
+                ):
                     t_name, s_name = mentions[0].name, mentions[1].name
                 else:
                     s_name, t_name = mentions[0].name, mentions[1].name
-                is_act = bool(re.search(r"\bactivate\b", low))
+                is_act = bool(re.search(r"\bactivate\b", verbs_low))
                 s_ref = index.find(
                     name=s_name,
                     prefer_zones=("Battlefield", "Hand")
@@ -1393,12 +1808,20 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                     prefer_zones=("Battlefield", "Stack", "Graveyard"),
                     prefer_local=False,
                 )
+                s_is_land = (not is_act) and _is_land_card(s_ref, s_name)
                 s_role = "activate" if is_act else "play"
-                s_label = (
-                    "ACTIVATE"
-                    if is_act
-                    else ("RESPOND" if index.stack_nonempty and "respond" in low else "CAST")
-                )
+                if is_act:
+                    s_label = "ACTIVATE"
+                    s_kind = "activate"
+                elif s_is_land:
+                    s_label = "PLAY LAND"
+                    s_kind = "play_land"
+                elif index.stack_nonempty and "respond" in verbs_low:
+                    s_label = "RESPOND"
+                    s_kind = "respond"
+                else:
+                    s_label = "CAST"
+                    s_kind = "cast"
                 acc.add_highlight(
                     s_ref, role=s_role, label=s_label, fallback_name=s_name, fallback_zone="Hand"
                 )
@@ -1408,26 +1831,56 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                 if s_ref is not None and t_ref is not None:
                     acc.add_arrow(kind="target", from_ref=s_ref, to_ref=t_ref, label=dmg_tag)
                 acc.add_callout(
-                    "activate" if is_act else "cast",
+                    s_kind,
                     s_ref.name if s_ref else s_name,
                     target=t_ref.name if t_ref else t_name,
                     detail=dmg_tag,
                 )
                 continue
 
-            # Single card + face target ("cast Lightning Strike at opponent's face")
-            s_ref = index.find(name=mentions[0].name, prefer_zones=("Hand", "Battlefield", "Stack"))
-            if (
-                re.search(r"\b(?:opponent|face|their face|them)\b", low)
-                and s_ref is not None
-                and s_ref.is_local
-            ):
-                acc.add_highlight(s_ref, role="play", label="CAST")
-                acc.add_arrow(kind="target", from_ref=s_ref, to_anchor="opponent_face", label=dmg_tag)
-                acc.add_callout("cast", s_ref.name, target="Opponent", detail=dmg_tag)
+            # Single card + face target ("Cast Boltwave at opponent", "Shock face", "Burst Lightning them")
+            s_ref = index.find(
+                name=mentions[0].name,
+                prefer_zones=("Hand", "Command", "Exile", "Graveyard", "Battlefield", "Stack"),
+            )
+            if _FACE_TARGET_RE.search(verbs_low) and s_ref is not None and s_ref.is_local:
+                if _is_land_card(s_ref, mentions[0].name):
+                    acc.add_highlight(s_ref, role="play", label="PLAY LAND")
+                    acc.add_callout("play_land", s_ref.name, detail=dmg_tag)
+                else:
+                    is_act = bool(re.search(r"\bactivate\b", verbs_low)) or s_ref.zone == "Battlefield"
+                    acc.add_highlight(
+                        s_ref,
+                        role="activate" if is_act else "play",
+                        label="ACTIVATE" if is_act else "CAST",
+                    )
+                    acc.add_arrow(kind="target", from_ref=s_ref, to_anchor="opponent_face", label=dmg_tag)
+                    acc.add_callout(
+                        "activate" if is_act else "cast", s_ref.name, target="Opponent", detail=dmg_tag
+                    )
             else:
-                acc.add_highlight(s_ref, role="target", label="TARGET", fallback_name=mentions[0].name)
-                acc.add_callout("target", s_ref.name if s_ref else mentions[0].name, detail=dmg_tag)
+                t_ref = index.find(
+                    name=mentions[0].name,
+                    prefer_zones=("Battlefield", "Stack", "Graveyard", "Hand"),
+                    prefer_local=False,
+                )
+                acc.add_highlight(t_ref, role="target", label="TARGET", fallback_name=mentions[0].name)
+                dec_src = index.find_decision_source()
+                eff_src_id = (
+                    dec_src.instance_id
+                    if dec_src is not None and dec_src.instance_id > 0
+                    else index.decision_source_id
+                )
+                t_iid = t_ref.instance_id if t_ref is not None else 0
+                if (dec_src is not None or eff_src_id > 0) and t_ref is not None and eff_src_id != t_iid:
+                    acc.add_arrow(
+                        kind="target",
+                        from_ref=dec_src,
+                        from_instance_id=eff_src_id,
+                        to_ref=t_ref,
+                        label=dmg_tag,
+                    )
+                acc.add_callout("target", t_ref.name if t_ref else mentions[0].name, detail=dmg_tag)
             continue
 
         # 7. Surveil / Scry / Bottom / Discard selection verbs
@@ -1494,7 +1947,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                     prefer_zones=("Hand", "Command", "Exile", "Graveyard", "Battlefield"),
                     prefer_local=True,
                 )
-                if ref is not None and ref.is_land and "cast" not in low:
+                if _is_land_card(ref, mention.name):
                     label, kind = "PLAY LAND", "play_land"
                 elif is_respond:
                     label, kind = "RESPOND", "respond"
@@ -1585,4 +2038,402 @@ def build_match_overlay_frame(
         match_highlights=highlights,
         match_arrows=arrows,
         match_callouts=callouts,
+    )
+
+
+# ── Multipart Turn Step-Advancement & Position Re-attachment ──────────
+
+_PRIMARY_STEP_ROLES = frozenset({"play", "activate"})
+_GENERIC_PRIORITY_PROMPTS = frozenset({"", "action required", "actions available"})
+
+
+def _normalize_step_decision(pending: Any) -> str:
+    raw = str(pending or "").strip().lower()
+    return "" if raw in _GENERIC_PRIORITY_PROMPTS else raw
+
+
+def _same_step_window(
+    previous_state: Mapping[str, Any] | None,
+    current_state: Mapping[str, Any] | None,
+) -> bool:
+    """True when both snapshots belong to the same match/turn/phase/step window."""
+    if not isinstance(previous_state, Mapping) or not isinstance(current_state, Mapping):
+        return False
+    if current_state.get("game_over") or current_state.get("match_ended"):
+        return False
+    if current_state.get("last_game_result") and not current_state.get("pending_decision"):
+        if current_state.get("last_game_result") != previous_state.get("last_game_result"):
+            return False
+
+    prev_match = str(previous_state.get("match_id") or "")
+    cur_match = str(current_state.get("match_id") or "")
+    if prev_match != cur_match:
+        return False
+
+    prev_game = previous_state.get("game_number")
+    cur_game = current_state.get("game_number")
+    if prev_game is not None and cur_game is not None and prev_game != cur_game:
+        return False
+
+    prev_turn = previous_state.get("turn") if isinstance(previous_state.get("turn"), Mapping) else {}
+    cur_turn = current_state.get("turn") if isinstance(current_state.get("turn"), Mapping) else {}
+    if _safe_int(prev_turn.get("turn_number"), 0) != _safe_int(cur_turn.get("turn_number"), 0):
+        return False
+    if str(prev_turn.get("phase") or "") != str(cur_turn.get("phase") or ""):
+        return False
+    if str(prev_turn.get("step") or "") != str(cur_turn.get("step") or ""):
+        return False
+
+    prev_dec = _normalize_step_decision(previous_state.get("pending_decision"))
+    cur_dec = _normalize_step_decision(current_state.get("pending_decision"))
+    if cur_dec != prev_dec and cur_dec != "":
+        return False
+    return True
+
+
+def _local_lands_played(game_state: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(game_state, Mapping):
+        return None
+    turn = game_state.get("turn")
+    if isinstance(turn, Mapping):
+        lp = _opt_int(turn.get("lands_played"))
+        if lp is not None:
+            return lp
+    lp_top = _opt_int(game_state.get("lands_played"))
+    if lp_top is not None:
+        return lp_top
+    players = game_state.get("players")
+    if isinstance(players, Sequence):
+        for p in players:
+            if isinstance(p, Mapping) and (p.get("is_local") or p.get("is_self")):
+                lp_p = _opt_int(p.get("lands_played"))
+                if lp_p is not None:
+                    return lp_p
+    return None
+
+
+def _count_local_in_zone(index: _BoardIndex, name: str, zone: str) -> int:
+    name_low = name.strip().lower()
+    zone_low = zone.strip().lower()
+    return sum(
+        1
+        for ref in index.refs
+        if ref.is_local and ref.zone.lower() == zone_low and ref.name.lower() == name_low
+    )
+
+
+def _local_battlefield_land_count(index: _BoardIndex) -> int:
+    return sum(1 for ref in index.refs if ref.is_local and ref.zone == "Battlefield" and ref.is_land)
+
+
+def _is_primary_step_completed(
+    hl: MatchHighlight,
+    prev_index: _BoardIndex,
+    cur_index: _BoardIndex,
+    *,
+    land_drop_used: bool,
+) -> bool:
+    label_up = str(hl.label or "").strip().upper()
+    zone_low = str(hl.zone or "").strip().lower()
+    if label_up == "PLAY LAND":
+        if land_drop_used:
+            return True
+        if hl.instance_id > 0:
+            cur_ref = cur_index.by_instance.get(hl.instance_id)
+            if cur_ref is None or cur_ref.zone.lower() != zone_low:
+                return True
+        if _count_local_in_zone(cur_index, hl.name, hl.zone) < _count_local_in_zone(
+            prev_index, hl.name, hl.zone
+        ):
+            return True
+        return False
+
+    if label_up in ("CAST", "RESPOND", "COUNTER", "CYCLE"):
+        if hl.instance_id > 0:
+            cur_ref = cur_index.by_instance.get(hl.instance_id)
+            if cur_ref is None or cur_ref.zone.lower() != zone_low:
+                return True
+        else:
+            cur_ref = cur_index.find(name=hl.name, prefer_zones=(hl.zone,), prefer_local=True)
+            if cur_ref is None or cur_ref.zone.lower() != zone_low:
+                return True
+        if _count_local_in_zone(cur_index, hl.name, hl.zone) < _count_local_in_zone(
+            prev_index, hl.name, hl.zone
+        ):
+            return True
+        return False
+
+    if label_up in ("ACTIVATE", "EQUIP"):
+        if hl.instance_id > 0:
+            cur_ref = cur_index.by_instance.get(hl.instance_id)
+            if cur_ref is None or cur_ref.zone.lower() != zone_low:
+                return True
+        else:
+            cur_ref = cur_index.find(name=hl.name, prefer_zones=(hl.zone,), prefer_local=True)
+            if cur_ref is None or cur_ref.zone.lower() != zone_low:
+                return True
+        return False
+
+    return False
+
+
+def _label_to_callout_kind(label: str) -> str:
+    low = str(label or "").strip().lower()
+    if low == "play land":
+        return "play_land"
+    if low in ("cast", "respond", "counter", "activate", "equip", "cycle"):
+        return low
+    return "cast"
+
+
+def advance_match_overlay_frame(
+    previous_frame: OverlayFrame | Mapping[str, Any] | None,
+    previous_state: Mapping[str, Any] | None,
+    current_state: Mapping[str, Any] | None,
+    *,
+    card_positions: Any = None,
+    anchors: Mapping[str, Any] | None = None,
+    seq: int = 0,
+    expires_at: float | None = None,
+    max_highlights: int = 8,
+    max_arrows: int = 6,
+    max_callouts: int = 6,
+) -> OverlayFrame | None:
+    """Prune completed step(s) from a multipart match cue and return the remaining frame.
+
+    Returns an updated ``OverlayFrame(mode="match")`` ONLY when:
+    1. ``current_state`` is in the same match/turn/phase/step window as ``previous_state``,
+    2. At least one actionable step in ``previous_frame`` was just completed, AND
+    3. At least one actionable step in ``previous_frame`` still remains uncompleted.
+
+    Returns ``None`` when the cue is single-step, fully completed, diverged from,
+    or the turn/phase/step/decision moved on (signaling the caller to clear).
+    """
+    if previous_frame is None:
+        return None
+    frame = (
+        previous_frame
+        if isinstance(previous_frame, OverlayFrame)
+        else OverlayFrame.from_dict(dict(previous_frame))
+    )
+    if frame.mode != "match" or not frame.match_highlights:
+        return None
+    if not _same_step_window(previous_state, current_state):
+        return None
+
+    primaries = [hl for hl in frame.match_highlights if hl.role in _PRIMARY_STEP_ROLES]
+    if len(primaries) < 2:
+        return None
+
+    prev_index = _BoardIndex(previous_state)
+    cur_index = _BoardIndex(current_state)
+
+    prev_lp = _local_lands_played(previous_state)
+    cur_lp = _local_lands_played(current_state)
+    land_drop_used = (
+        prev_lp is not None and cur_lp is not None and cur_lp > prev_lp
+    ) or _local_battlefield_land_count(cur_index) > _local_battlefield_land_count(prev_index)
+
+    completed_count = 0
+    remaining_primaries: list[MatchHighlight] = []
+    for hl in primaries:
+        if _is_primary_step_completed(hl, prev_index, cur_index, land_drop_used=land_drop_used):
+            completed_count += 1
+        else:
+            remaining_primaries.append(hl)
+
+    if completed_count == 0 or not remaining_primaries:
+        return None
+
+    norm_source = normalize_cue_source(remaining_primaries[0].source)
+    pos_by_instance, pos_by_grp_zone, anchor_points, screen_size = _unpack_card_positions(
+        card_positions, anchors
+    )
+    acc = _CueAccumulator(cur_index, norm_source, pos_by_instance, pos_by_grp_zone, anchor_points)
+
+    kept_keys: set[tuple[str, str]] = set()
+    kept_primaries: list[tuple[MatchHighlight, _CardRef | None, list[str]]] = []
+
+    for hl in remaining_primaries:
+        cur_ref = cur_index.find(
+            instance_id=hl.instance_id,
+            name=hl.name,
+            prefer_zones=(hl.zone, "Hand", "Command", "Exile", "Graveyard", "Battlefield"),
+            prefer_local=True,
+        )
+        if cur_ref is None:
+            continue
+
+        # Attach any arrows originating from this remaining primary step.
+        step_arrows = [
+            arr for arr in frame.match_arrows if hl.instance_id > 0 and arr.from_instance_id == hl.instance_id
+        ]
+        perm_arrows = [arr for arr in step_arrows if not arr.to_anchor and arr.to_instance_id > 0]
+        resolved_perm_targets: list[tuple[BoardArrow, _CardRef]] = []
+        for arr in perm_arrows:
+            t_ref = cur_index.find(
+                instance_id=arr.to_instance_id,
+                prefer_zones=("Battlefield", "Stack", "Graveyard", "Exile"),
+            )
+            if t_ref is not None:
+                resolved_perm_targets.append((arr, t_ref))
+        # If this step exclusively targeted permanent(s) that are all gone, drop it as stale.
+        if perm_arrows and not resolved_perm_targets and not any(arr.to_anchor for arr in step_arrows):
+            continue
+
+        acc.add_highlight(
+            cur_ref,
+            role=hl.role,
+            label=hl.label,
+            fallback_name=hl.name,
+            fallback_zone=hl.zone,
+            fallback_instance_id=hl.instance_id,
+            fallback_grp_id=hl.grp_id,
+        )
+        target_names: list[str] = []
+        for arr in step_arrows:
+            if arr.to_anchor:
+                acc.add_arrow(
+                    kind=arr.kind,
+                    from_ref=cur_ref,
+                    from_instance_id=cur_ref.instance_id,
+                    to_anchor=arr.to_anchor,
+                    label=arr.label,
+                )
+                target_names.append("Opponent" if arr.to_anchor == "opponent_face" else "You")
+        for arr, t_ref in resolved_perm_targets:
+            acc.add_highlight(t_ref, role="target", label="TARGET")
+            acc.add_arrow(
+                kind=arr.kind,
+                from_ref=cur_ref,
+                from_instance_id=cur_ref.instance_id,
+                to_ref=t_ref,
+                label=arr.label,
+            )
+            target_names.append(t_ref.name)
+
+        c_kind = _label_to_callout_kind(hl.label)
+        kept_keys.add((cur_ref.name.lower(), c_kind))
+        kept_keys.add((hl.name.lower(), c_kind))
+        kept_primaries.append((hl, cur_ref, target_names))
+
+    if not kept_primaries:
+        return None
+
+    matched_callouts = [c for c in frame.match_callouts if (c.card.lower(), c.kind.lower()) in kept_keys]
+    if matched_callouts:
+        for c in matched_callouts:
+            acc.add_callout(c.kind, c.card, target=c.target, detail=c.detail)
+    else:
+        for hl, cur_ref, target_names in kept_primaries:
+            acc.add_callout(
+                _label_to_callout_kind(hl.label),
+                cur_ref.name if cur_ref is not None else hl.name,
+                target=", ".join(target_names[:2]),
+            )
+
+    highlights, arrows, callouts = acc.finalize(
+        max_highlights=max_highlights,
+        max_arrows=max_arrows,
+        max_callouts=max_callouts,
+    )
+    if not highlights and not arrows and not callouts:
+        return None
+
+    geometry_source = "bridge" if acc.matched_any_rect else "callout"
+    return OverlayFrame(
+        mode="match",
+        seq=seq,
+        geometry_source=geometry_source,
+        expires_at=expires_at if expires_at is not None else frame.expires_at,
+        screen_size=screen_size,
+        banner=frame.banner,
+        match_highlights=highlights,
+        match_arrows=arrows,
+        match_callouts=callouts,
+    )
+
+
+def reattach_match_overlay_positions(
+    frame: OverlayFrame,
+    game_state: Mapping[str, Any] | None,
+    *,
+    card_positions: Any = None,
+    anchors: Mapping[str, Any] | None = None,
+    expires_at: float | None = None,
+) -> OverlayFrame:
+    """Refresh rect/point geometry on an existing match ``OverlayFrame`` without re-parsing text."""
+    if frame.mode != "match":
+        return frame
+    index = _BoardIndex(game_state)
+    pos_by_instance, pos_by_grp_zone, anchor_points, screen_size = _unpack_card_positions(
+        card_positions, anchors
+    )
+    acc = _CueAccumulator(
+        index,
+        frame.match_highlights[0].source if frame.match_highlights else "coach",
+        pos_by_instance,
+        pos_by_grp_zone,
+        anchor_points,
+    )
+    new_highlights: list[MatchHighlight] = []
+    for hl in frame.match_highlights:
+        rect = acc._lookup_rect(hl.instance_id, hl.grp_id, hl.zone)
+        new_highlights.append(
+            MatchHighlight(
+                instance_id=hl.instance_id,
+                grp_id=hl.grp_id,
+                name=hl.name,
+                zone=hl.zone,
+                role=hl.role,
+                label=hl.label,
+                source=hl.source,
+                hand_index=hl.hand_index,
+                hand_total=hl.hand_total,
+                rect=rect,
+            )
+        )
+    new_arrows: list[BoardArrow] = []
+    for arr in frame.match_arrows:
+        f_ref = index.by_instance.get(arr.from_instance_id) if arr.from_instance_id > 0 else None
+        t_ref = index.by_instance.get(arr.to_instance_id) if arr.to_instance_id > 0 else None
+        from_rect = acc._lookup_rect(
+            arr.from_instance_id,
+            f_ref.grp_id if f_ref is not None else 0,
+            f_ref.zone if f_ref is not None else "",
+        )
+        to_rect = (
+            acc._lookup_rect(
+                arr.to_instance_id,
+                t_ref.grp_id if t_ref is not None else 0,
+                t_ref.zone if t_ref is not None else "",
+            )
+            if not arr.to_anchor
+            else None
+        )
+        to_point = acc._resolve_anchor_point(arr.to_anchor, from_rect is not None) if arr.to_anchor else None
+        new_arrows.append(
+            BoardArrow(
+                kind=arr.kind,
+                from_instance_id=arr.from_instance_id,
+                to_instance_id=arr.to_instance_id,
+                to_anchor=arr.to_anchor,
+                label=arr.label,
+                source=arr.source,
+                from_rect=from_rect,
+                to_rect=to_rect,
+                to_point=to_point,
+            )
+        )
+    geometry_source = "bridge" if acc.matched_any_rect else "callout"
+    return OverlayFrame(
+        mode="match",
+        seq=frame.seq,
+        geometry_source=geometry_source,
+        expires_at=expires_at if expires_at is not None else frame.expires_at,
+        screen_size=screen_size or frame.screen_size,
+        banner=frame.banner,
+        match_highlights=tuple(new_highlights),
+        match_arrows=tuple(new_arrows),
+        match_callouts=frame.match_callouts,
     )

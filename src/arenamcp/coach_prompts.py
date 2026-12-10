@@ -348,6 +348,12 @@ CHOOSE: Make a selection from the available options.
 - Consider immediate impact and future implications
 Answer: "Choose [option]" with brief reason (1 sentence).
 """,
+    "choose_starting_player": """
+PLAY OR DRAW DECISION: You won the die roll.
+- Default to PLAY ("Choose: Play.") across Constructed, Brawl, and modern Limited — tempo and playing the first land/threat outweigh one extra card in almost every matchup.
+- Only recommend Draw if the supplied deck strategy or notes explicitly request a draw-first plan.
+Answer: "Choose: Play." (or "Choose: Draw." only with an explicit draw-first deck note).
+""",
 }
 
 
