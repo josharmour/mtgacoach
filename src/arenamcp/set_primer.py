@@ -29,6 +29,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from arenamcp.draft_grades import compute_distribution, grade_rows, resolve_card_grade
 from arenamcp.limited_formats import ratings_expansion, ratings_format
 
 logger = logging.getLogger(__name__)
@@ -155,6 +156,8 @@ class SetCard:
     # from the base set: an Alchemy draft's paper cards (draftstats.merge_alchemy_rows).
     # How often a card is played is judged against this, not the borrowed sample.
     format_games: int | None = None
+    grade: str = ""
+    z_score: float | None = None
 
 
 @dataclass
@@ -186,6 +189,17 @@ class SetPrimer:
     def from_json(cls, text: str) -> SetPrimer:
         data = json.loads(text)
         cards = {int(grp_id): SetCard(**card) for grp_id, card in (data.pop("cards", {}) or {}).items()}
+        if any(c.gih_wr is not None and not c.grade for c in cards.values()):
+            mean_wr, std_wr = compute_distribution(c.gih_wr for c in cards.values())
+            for card in cards.values():
+                if not card.grade and card.gih_wr is not None:
+                    card.grade, card.z_score = resolve_card_grade(
+                        card.gih_wr,
+                        explicit_grade=card.grade,
+                        explicit_z=card.z_score,
+                        mean_wr=mean_wr,
+                        std_wr=std_wr,
+                    )
         return cls(**data, cards=cards)
 
     # -- queries ----------------------------------------------------------
@@ -341,7 +355,8 @@ def collect_set_cards(
 ) -> dict[int, SetCard]:
     """17lands card rows (one per card, with mtga_id) joined to card rules."""
     cards: dict[int, SetCard] = {}
-    for row in raw_ratings:
+    computed_grades = grade_rows(raw_ratings)
+    for row, (grade, z_score) in zip(raw_ratings, computed_grades, strict=True):
         grp_id, name = row.get("mtga_id"), str(row.get("name") or "").strip()
         if not isinstance(grp_id, int) or grp_id <= 0 or not name:
             continue
@@ -365,6 +380,8 @@ def collect_set_cards(
             game_wr=row.get("win_rate"),
             play_rate=row.get("play_rate"),
             format_games=row.get("format_game_count"),
+            grade=grade,
+            z_score=z_score,
         )
     rated = [c.gih_wr for c in cards.values() if c.gih_wr is not None and c.games >= MIN_RATED_GAMES]
     if len(rated) >= 10:

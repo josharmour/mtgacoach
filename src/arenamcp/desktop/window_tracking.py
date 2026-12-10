@@ -1,0 +1,1059 @@
+"""Cross-platform MTGA window locator, client-rect tracker, and OS click-through.
+
+Used by the live click-through Visual Coaching Overlay
+(:mod:`arenamcp.desktop.visual_overlay`) to lock tightly onto Arena's client
+content area, hide when another app is in front, and guarantee zero
+click-stealing on macOS, Windows, and Linux.
+
+Entry points:
+- :func:`get_mtga_window_rect` — outer window rect ``(x, y, width, height)`` or ``None``.
+- :func:`get_mtga_client_rect` — client content rect ``(x, y, width, height)``
+  excluding OS window title bars in windowed mode.
+- :func:`is_mtga_or_coach_foreground` — True when Arena or MTGA Coach is the active
+  foreground application.
+- :func:`apply_click_through` (alias :func:`apply_system_click_through`) — applies
+  Qt + OS-native click-through so mouse events pass 100% through to MTGA.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+Rect = tuple[int, int, int, int]
+
+# How long a located rect stays fresh: concurrent lookups collapse into one
+# real query.
+_CACHE_TTL_S = 0.25
+
+# macOS: ignore tiny windows (menu-bar extras, tooltips) when scanning the
+# Quartz window list for the game window.
+_DARWIN_MIN_DIMENSION = 200
+
+# Standard windowed title-bar heights when exact client-rect math isn't available.
+_DARWIN_TITLEBAR_HEIGHT = 28
+_WIN32_TITLEBAR_HEIGHT = 31
+
+# Windows extended style constants for click-through overlays.
+_GWL_EXSTYLE = -20
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_NOACTIVATE = 0x08000000
+
+# macOS NSWindowCollectionBehavior flags (fallbacks if AppKit constants differ).
+_NS_COLLECTION_CAN_JOIN_ALL_SPACES = 1 << 0
+_NS_COLLECTION_STATIONARY = 1 << 4
+_NS_COLLECTION_FULL_SCREEN_AUXILIARY = 1 << 8
+_NS_FLOATING_WINDOW_LEVEL = 3
+
+# X11 XShape constants for Linux empty input region.
+_X11_SHAPE_SET = 0
+_X11_SHAPE_INPUT = 2
+_X11_YX_BANDED = 3
+
+try:  # Windows backend (also importable elsewhere, harmless off-Windows)
+    import pygetwindow as gw
+except (ImportError, NotImplementedError):  # pragma: no cover - env specific
+    gw = None  # type: ignore[assignment]
+
+
+def _platform() -> str:
+    """Indirection point so tests can force a platform."""
+    return sys.platform
+
+
+def _is_coach_name(name: str) -> bool:
+    """True when a window/owner name belongs to MTGA Coach itself."""
+    low = str(name or "").strip().lower()
+    return "mtga coach" in low or "mtgacoach" in low
+
+
+def _match_window_priority(name: str, title: str = "MTGA") -> int:
+    """Return match priority for an MTGA window title or owner name.
+
+    Returns:
+        ``2`` for an exact match (``"MTGA"``),
+        ``1`` for a multi-account prefix match (``"MTGA - Account 2"``),
+        ``0`` otherwise (strictly rejecting ``"MTGA Coach"``,
+        ``"MTGA_Draft_Tool"``, and arbitrary substring hits).
+    """
+    cleaned = str(name or "").strip()
+    target = str(title or "").strip()
+    if not cleaned or not target:
+        return 0
+    if _is_coach_name(cleaned):
+        return 0
+    if cleaned == target:
+        return 2
+    if cleaned.startswith(f"{target} - "):
+        return 1
+    return 0
+
+
+def _normalize_screen_size(
+    screen_size: tuple[int, int] | list[int] | None,
+) -> tuple[int, int] | None:
+    if not screen_size or len(screen_size) != 2:
+        return None
+    try:
+        bw = int(screen_size[0])
+        bh = int(screen_size[1])
+    except (TypeError, ValueError):
+        return None
+    if bw <= 0 or bh <= 0:
+        return None
+    return (bw, bh)
+
+
+# -- win32 --------------------------------------------------------------------
+
+
+_configured_user32_ids: set[int] = set()
+
+
+def _set_cfunc_sig(func: Any, argtypes: list[Any], restype: Any) -> None:
+    """Attach ctypes argtypes/restype only on real C function pointers (safe with test mocks)."""
+    cfunc_cls = getattr(ctypes, "_CFuncPtr", None)
+    if func is None or cfunc_cls is None or not isinstance(func, cfunc_cls):
+        return
+    with contextlib.suppress(Exception):
+        func.argtypes = argtypes
+        func.restype = restype
+
+
+def _configure_win32_user32(user32: Any) -> Any:
+    """Ensure 64-bit-safe HWND / LONG_PTR signatures on ctypes.windll.user32."""
+    if user32 is None:
+        return None
+    uid = id(user32)
+    if uid in _configured_user32_ids:
+        return user32
+    _configured_user32_ids.add(uid)
+    _set_cfunc_sig(getattr(user32, "GetForegroundWindow", None), [], ctypes.c_void_p)
+    _set_cfunc_sig(
+        getattr(user32, "GetWindowThreadProcessId", None),
+        [ctypes.c_void_p, ctypes.c_void_p],
+        ctypes.c_ulong,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "GetWindowTextW", None),
+        [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int],
+        ctypes.c_int,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "GetClientRect", None),
+        [ctypes.c_void_p, ctypes.c_void_p],
+        ctypes.c_int,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "ClientToScreen", None),
+        [ctypes.c_void_p, ctypes.c_void_p],
+        ctypes.c_int,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "GetWindowLongPtrW", None),
+        [ctypes.c_void_p, ctypes.c_int],
+        ctypes.c_ssize_t,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "SetWindowLongPtrW", None),
+        [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t],
+        ctypes.c_ssize_t,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "GetWindowLongW", None),
+        [ctypes.c_void_p, ctypes.c_int],
+        ctypes.c_long,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "SetWindowLongW", None),
+        [ctypes.c_void_p, ctypes.c_int, ctypes.c_long],
+        ctypes.c_long,
+    )
+    return user32
+
+
+def _win32_user32() -> Any:
+    """Return ``ctypes.windll.user32`` when available on Windows."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    return _configure_win32_user32(getattr(windll, "user32", None))
+
+
+def _win32_window_pid(hwnd: int) -> int | None:
+    user32 = _win32_user32()
+    if user32 is None or not hwnd:
+        return None
+    try:
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(int(hwnd)), ctypes.byref(pid))
+        return int(pid.value) or None
+    except Exception:
+        return None
+
+
+def _win32_find_window(title: str) -> Any:
+    """Locate the best matching pygetwindow object for ``title``."""
+    if gw is None:
+        return None
+    try:
+        candidates = gw.getWindowsWithTitle(title) or []
+    except Exception:
+        return None
+
+    own_pid = os.getpid()
+    best_win = None
+    best_prio = 0
+    for win in candidates:
+        try:
+            win_title = str(getattr(win, "title", "") or "")
+            prio = _match_window_priority(win_title, title)
+            if prio == 0:
+                continue
+            if getattr(win, "isMinimized", False):
+                continue
+            hwnd = getattr(win, "_hWnd", None)
+            if hwnd:
+                pid = _win32_window_pid(int(hwnd))
+                if pid == own_pid:
+                    continue
+            w = int(getattr(win, "width", 0) or 0)
+            h = int(getattr(win, "height", 0) or 0)
+            if w <= 0 or h <= 0:
+                continue
+            if prio > best_prio:
+                best_win = win
+                best_prio = prio
+                if prio == 2:
+                    break
+        except Exception:
+            continue
+    return best_win
+
+
+def _win32_rect(title: str) -> Rect | None:
+    """pygetwindow lookup: exact-title first, then ``"<title> - "`` prefix."""
+    mtga = _win32_find_window(title)
+    if mtga is None:
+        return None
+    try:
+        return (int(mtga.left), int(mtga.top), int(mtga.width), int(mtga.height))
+    except Exception:
+        return None
+
+
+def _win32_client_rect_for_hwnd(hwnd: int) -> Rect | None:
+    """Query Win32 client content rect via ``GetClientRect`` + ``ClientToScreen``."""
+    user32 = _win32_user32()
+    if user32 is None or not hwnd:
+        return None
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    class _POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    try:
+        rc = _RECT()
+        pt = _POINT(0, 0)
+        if not user32.GetClientRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(rc)):
+            return None
+        if not user32.ClientToScreen(ctypes.c_void_p(int(hwnd)), ctypes.byref(pt)):
+            return None
+        cw = int(rc.right - rc.left)
+        ch = int(rc.bottom - rc.top)
+        if cw <= 0 or ch <= 0:
+            return None
+        return (int(pt.x), int(pt.y), cw, ch)
+    except Exception:
+        return None
+
+
+def _win32_client_rect(
+    title: str,
+    *,
+    screen_size: tuple[int, int] | None = None,
+) -> Rect | None:
+    mtga = _win32_find_window(title)
+    if mtga is None:
+        return None
+    hwnd = getattr(mtga, "_hWnd", None)
+    if hwnd:
+        client = _win32_client_rect_for_hwnd(int(hwnd))
+        if client is not None:
+            return client
+    try:
+        outer = (int(mtga.left), int(mtga.top), int(mtga.width), int(mtga.height))
+    except Exception:
+        return None
+    x, y, w, h = outer
+    if screen_size is not None:
+        bw, bh = screen_size
+        if abs(w - bw) <= 2 and abs(h - bh) <= 2:
+            return outer
+        if w > bw and h > bh and (w - bw) <= 24 and (h - bh) <= 64:
+            side = (w - bw) // 2
+            top = (h - bh) - side
+            if top >= 0:
+                return (x + side, y + top, bw, bh)
+    if h > _WIN32_TITLEBAR_HEIGHT:
+        return (x, y + _WIN32_TITLEBAR_HEIGHT, w, h - _WIN32_TITLEBAR_HEIGHT)
+    return outer
+
+
+def _win32_is_foreground(title: str) -> bool:
+    user32 = _win32_user32()
+    own_pid = os.getpid()
+    if user32 is not None:
+        try:
+            hwnd = int(user32.GetForegroundWindow() or 0)
+            if not hwnd:
+                return False
+            pid = _win32_window_pid(hwnd)
+            if pid == own_pid:
+                return True
+            buf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(ctypes.c_void_p(hwnd), buf, 512)
+            fg_title = buf.value or ""
+            return _match_window_priority(fg_title, title) > 0 or _is_coach_name(fg_title)
+        except Exception:
+            pass
+    if gw is not None and hasattr(gw, "getActiveWindow"):
+        try:
+            active = gw.getActiveWindow()
+            if active is None:
+                return False
+            fg_title = str(getattr(active, "title", "") or "")
+            return _match_window_priority(fg_title, title) > 0 or _is_coach_name(fg_title)
+        except Exception:
+            pass
+    return True
+
+
+# -- linux --------------------------------------------------------------------
+
+
+def _parse_xwininfo_output(stdout: str) -> Rect | None:
+    geom: dict[str, int | bool] = {}
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Absolute upper-left X:"):
+            geom["left"] = int(line.split(":")[-1].strip())
+        elif line.startswith("Absolute upper-left Y:"):
+            geom["top"] = int(line.split(":")[-1].strip())
+        elif line.startswith("Width:"):
+            geom["width"] = int(line.split(":")[-1].strip())
+        elif line.startswith("Height:"):
+            geom["height"] = int(line.split(":")[-1].strip())
+        elif line.startswith("Map State:"):
+            geom["is_visible"] = "IsViewable" in line
+    if not geom.get("is_visible", True):
+        return None
+    if all(k in geom for k in ("left", "top", "width", "height")):
+        w = int(geom["width"])
+        h = int(geom["height"])
+        if w > 0 and h > 0:
+            return (int(geom["left"]), int(geom["top"]), w, h)
+    return None
+
+
+def _linux_find_prefixed_rect(title: str) -> Rect | None:
+    """X11 tree scan supporting exact title and multi-account ``MTGA - Account 2``."""
+    xwininfo = shutil.which("xwininfo")
+    if not xwininfo:
+        return None
+    try:
+        tree = subprocess.run(
+            [xwininfo, "-root", "-tree"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if tree.returncode != 0:
+            return None
+    except Exception:
+        return None
+
+    best_wid: str | None = None
+    best_prio = 0
+    pattern = re.compile(r'^\s*(0x[0-9a-fA-F]+)\s+"([^"]+)":')
+    for line in tree.stdout.splitlines():
+        m = pattern.match(line)
+        if not m:
+            continue
+        wid, win_name = m.group(1), m.group(2)
+        prio = _match_window_priority(win_name, title)
+        if prio > best_prio:
+            best_wid = wid
+            best_prio = prio
+            if prio == 2:
+                break
+    if not best_wid:
+        return None
+    try:
+        info = subprocess.run(
+            [xwininfo, "-id", best_wid],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if info.returncode != 0:
+            return None
+        return _parse_xwininfo_output(info.stdout)
+    except Exception:
+        return None
+
+
+def _linux_rect(title: str) -> Rect | None:
+    xwininfo = shutil.which("xwininfo")
+    if not xwininfo:
+        return None
+    try:
+        exact = subprocess.run(
+            [xwininfo, "-name", title],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if exact.returncode == 0:
+            parsed = _parse_xwininfo_output(exact.stdout)
+            if parsed is not None:
+                return parsed
+    except Exception:
+        pass
+    return _linux_find_prefixed_rect(title)
+
+
+def _linux_is_foreground(title: str) -> bool:
+    """Check X11 active window via xprop/xdotool.
+
+    Fail-closed (``False``) whenever another app is clearly active; fail-open
+    (``True``) only when X11 query tools are unavailable (e.g. pure Wayland).
+    """
+    own_pid = os.getpid()
+
+    xprop = shutil.which("xprop")
+    if xprop:
+        try:
+            root_res = subprocess.run(
+                [xprop, "-root", "_NET_ACTIVE_WINDOW"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if root_res.returncode == 0:
+                m = re.search(r"0x[0-9a-fA-F]+", root_res.stdout)
+                if m and m.group(0) != "0x0":
+                    wid = m.group(0)
+                    win_res = subprocess.run(
+                        [xprop, "-id", wid, "_NET_WM_PID", "_NET_WM_NAME", "WM_NAME"],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    if win_res.returncode == 0:
+                        out = win_res.stdout
+                        pid_match = re.search(r"_NET_WM_PID\([^)]*\)\s*=\s*(\d+)", out)
+                        if pid_match and int(pid_match.group(1)) == own_pid:
+                            return True
+                        names = re.findall(r'(?:_NET_WM_NAME|WM_NAME)\([^)]*\)\s*=\s*"([^"]*)"', out)
+                        if names:
+                            return any(
+                                _match_window_priority(n, title) > 0 or _is_coach_name(n) for n in names
+                            )
+        except Exception:
+            pass
+
+    xdotool = shutil.which("xdotool")
+    if xdotool:
+        try:
+            pid_res = subprocess.run(
+                [xdotool, "getactivewindow", "getwindowpid"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if pid_res.returncode == 0 and pid_res.stdout.strip().isdigit():
+                if int(pid_res.stdout.strip()) == own_pid:
+                    return True
+            name_res = subprocess.run(
+                [xdotool, "getactivewindow", "getwindowname"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if name_res.returncode == 0:
+                active_name = name_res.stdout.strip()
+                if active_name:
+                    return _match_window_priority(active_name, title) > 0 or _is_coach_name(active_name)
+        except Exception:
+            pass
+
+    return True
+
+
+# -- darwin -------------------------------------------------------------------
+
+_quartz_module: Any = None
+_quartz_checked = False
+
+
+def _load_quartz() -> Any:
+    """Import pyobjc's Quartz once; missing pyobjc degrades to None."""
+    global _quartz_module, _quartz_checked
+    if not _quartz_checked:
+        _quartz_checked = True
+        try:
+            import Quartz  # type: ignore[import-not-found]
+
+            _quartz_module = Quartz
+        except Exception:
+            _quartz_module = None
+    return _quartz_module
+
+
+def _darwin_find_window(title: str) -> tuple[Rect, int] | None:
+    """Return ``(rect, owner_pid)`` for the best matching on-screen MTGA window."""
+    quartz = _load_quartz()
+    if quartz is None:
+        return None
+    try:
+        window_list = quartz.CGWindowListCopyWindowInfo(
+            quartz.kCGWindowListOptionOnScreenOnly,
+            quartz.kCGNullWindowID,
+        )
+    except Exception:
+        return None
+
+    own_pid = os.getpid()
+    title_low = str(title or "").strip().lower()
+    prefix_match: tuple[Rect, int] | None = None
+
+    for info in window_list or []:
+        try:
+            owner_pid = int(info.get("kCGWindowOwnerPID") or 0)
+            # Never match our own process ("MTGA Coach").
+            if owner_pid == own_pid:
+                continue
+            # Layer 0 is the normal window layer; skip status-bar items & overlays.
+            if int(info.get("kCGWindowLayer") or 0) != 0:
+                continue
+
+            owner = str(info.get("kCGWindowOwnerName") or "").strip()
+            win_name = str(info.get("kCGWindowName") or "").strip()
+            if _is_coach_name(owner) or _is_coach_name(win_name):
+                continue
+
+            owner_prio = _match_window_priority(owner, title)
+            name_prio = _match_window_priority(win_name, title)
+            # Strictly reject third-party MTGA companion tools (e.g.
+            # "MTGA_Draft_Tool", "com.wizards.MTGA Helper") whose owner
+            # contains the title substring without being "MTGA" or "MTGA - ...".
+            if title_low and title_low in owner.lower() and owner_prio == 0:
+                continue
+
+            prio = max(owner_prio, name_prio)
+            if prio == 0:
+                continue
+
+            bounds = info.get("kCGWindowBounds") or {}
+            x = int(bounds.get("X") or 0)
+            y = int(bounds.get("Y") or 0)
+            w = int(bounds.get("Width") or 0)
+            h = int(bounds.get("Height") or 0)
+            if w < _DARWIN_MIN_DIMENSION or h < _DARWIN_MIN_DIMENSION:
+                continue
+
+            if prio == 2:
+                return ((x, y, w, h), owner_pid)
+            if prefix_match is None:
+                prefix_match = ((x, y, w, h), owner_pid)
+        except Exception:
+            continue
+    return prefix_match
+
+
+def _darwin_rect(title: str) -> Rect | None:
+    match = _darwin_find_window(title)
+    return match[0] if match is not None else None
+
+
+def _darwin_matches_display_bounds(rect: Rect, quartz: Any) -> bool:
+    """True when ``rect`` fills an entire macOS display (fullscreen / borderless)."""
+    x, y, w, h = rect
+    try:
+        if hasattr(quartz, "CGGetActiveDisplayList") and hasattr(quartz, "CGDisplayBounds"):
+            err, displays, _count = quartz.CGGetActiveDisplayList(16, None, None)
+            if err == 0 and displays:
+                for disp in displays:
+                    b = quartz.CGDisplayBounds(disp)
+                    dx = int(round(b.origin.x))
+                    dy = int(round(b.origin.y))
+                    dw = int(round(b.size.width))
+                    dh = int(round(b.size.height))
+                    if abs(x - dx) <= 2 and abs(y - dy) <= 2 and abs(w - dw) <= 2 and abs(h - dh) <= 2:
+                        return True
+                return False
+        if hasattr(quartz, "CGMainDisplayID") and hasattr(quartz, "CGDisplayBounds"):
+            b = quartz.CGDisplayBounds(quartz.CGMainDisplayID())
+            dx = int(round(b.origin.x))
+            dy = int(round(b.origin.y))
+            dw = int(round(b.size.width))
+            dh = int(round(b.size.height))
+            return abs(x - dx) <= 2 and abs(y - dy) <= 2 and abs(w - dw) <= 2 and abs(h - dh) <= 2
+    except Exception:
+        pass
+    return False
+
+
+def _darwin_client_rect(
+    title: str,
+    *,
+    screen_size: tuple[int, int] | None = None,
+) -> Rect | None:
+    match = _darwin_find_window(title)
+    if match is None:
+        return None
+    rect, _pid = match
+    x, y, w, h = rect
+
+    # 1. Exact ratio check when client screen dimensions are known
+    #    (automatically Retina-safe: Quartz bounds are points, client is backing px).
+    if screen_size is not None:
+        bw, bh = screen_size
+        expected_h = round(w * (bh / bw))
+        diff = h - expected_h
+        if 18 <= diff <= 48 and h > diff:
+            return (x, y + diff, w, h - diff)
+        if abs(diff) <= 4:
+            return rect
+
+    # 2. Fullscreen display-bounds check vs windowed title-bar inset.
+    quartz = _load_quartz()
+    if quartz is not None and _darwin_matches_display_bounds(rect, quartz):
+        return rect
+    if h > _DARWIN_TITLEBAR_HEIGHT:
+        return (x, y + _DARWIN_TITLEBAR_HEIGHT, w, h - _DARWIN_TITLEBAR_HEIGHT)
+    return rect
+
+
+def _darwin_is_foreground(title: str) -> bool:
+    own_pid = os.getpid()
+    mtga_match = _darwin_find_window(title)
+    mtga_pid = mtga_match[1] if mtga_match is not None else None
+
+    try:
+        import AppKit  # type: ignore[import-not-found]
+
+        ws = AppKit.NSWorkspace.sharedWorkspace()
+        front = ws.frontmostApplication() if ws is not None else None
+        if front is not None:
+            front_pid = int(front.processIdentifier() or 0)
+            if front_pid == own_pid:
+                return True
+            if mtga_pid and front_pid == mtga_pid:
+                return True
+            name = str(front.localizedName() or "")
+            return _match_window_priority(name, title) > 0 or _is_coach_name(name)
+    except Exception:
+        pass
+
+    # Fallback: inspect frontmost normal-layer window from Quartz.
+    quartz = _load_quartz()
+    if quartz is None:
+        return True
+    try:
+        window_list = quartz.CGWindowListCopyWindowInfo(
+            quartz.kCGWindowListOptionOnScreenOnly,
+            quartz.kCGNullWindowID,
+        )
+    except Exception:
+        return True
+    for info in window_list or []:
+        try:
+            if int(info.get("kCGWindowLayer") or 0) != 0:
+                continue
+            bounds = info.get("kCGWindowBounds") or {}
+            w = int(bounds.get("Width") or 0)
+            h = int(bounds.get("Height") or 0)
+            if w < _DARWIN_MIN_DIMENSION or h < _DARWIN_MIN_DIMENSION:
+                continue
+            owner_pid = int(info.get("kCGWindowOwnerPID") or 0)
+            if owner_pid == own_pid:
+                return True
+            if mtga_pid and owner_pid == mtga_pid:
+                return True
+            owner = str(info.get("kCGWindowOwnerName") or "")
+            win_name = str(info.get("kCGWindowName") or "")
+            return (
+                _match_window_priority(owner, title) > 0
+                or _match_window_priority(win_name, title) > 0
+                or _is_coach_name(owner)
+                or _is_coach_name(win_name)
+            )
+        except Exception:
+            continue
+    return False
+
+
+# -- OS-native click-through --------------------------------------------------
+
+
+def _qt_platform_name() -> str:
+    """Return active Qt platform plugin name (e.g. ``cocoa``, ``windows``, ``xcb``, ``offscreen``)."""
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        return str(QGuiApplication.platformName() or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _apply_darwin_click_through(widget: Any) -> bool:
+    """Apply AppKit NSWindow click-through + Spaces/FullScreenAuxiliary behavior.
+
+    Strictly guarded to the ``cocoa`` QPA so offscreen/headless pytest runs
+    never call pyobjc on a synthetic ``winId()``.
+    """
+    if _qt_platform_name() != "cocoa":
+        return False
+    try:
+        import AppKit  # type: ignore[import-not-found]
+        import objc  # type: ignore[import-not-found]
+
+        view_ptr = int(widget.winId())
+        if not view_ptr:
+            return False
+        ns_view = objc.objc_object(c_void_p=view_ptr)
+        ns_window = ns_view.window() if ns_view is not None else None
+        if ns_window is None:
+            return False
+        ns_window.setIgnoresMouseEvents_(True)
+        with contextlib.suppress(Exception):
+            ns_window.setHasShadow_(False)
+        behavior = (
+            int(
+                getattr(
+                    AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", _NS_COLLECTION_CAN_JOIN_ALL_SPACES
+                )
+            )
+            | int(
+                getattr(
+                    AppKit,
+                    "NSWindowCollectionBehaviorFullScreenAuxiliary",
+                    _NS_COLLECTION_FULL_SCREEN_AUXILIARY,
+                )
+            )
+            | int(getattr(AppKit, "NSWindowCollectionBehaviorStationary", _NS_COLLECTION_STATIONARY))
+        )
+        with contextlib.suppress(Exception):
+            ns_window.setCollectionBehavior_(behavior)
+        floating_level = int(getattr(AppKit, "NSFloatingWindowLevel", _NS_FLOATING_WINDOW_LEVEL))
+        with contextlib.suppress(Exception):
+            cur_level = int(ns_window.level())
+            ns_window.setLevel_(max(cur_level, floating_level))
+        return True
+    except Exception as exc:
+        logger.debug("macOS native click-through unavailable: %s", exc)
+        return False
+
+
+def _apply_win32_click_through(widget: Any) -> bool:
+    """Apply ``WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW``."""
+    qpa = _qt_platform_name()
+    if qpa and qpa != "windows":
+        return False
+    user32 = _win32_user32()
+    if user32 is None:
+        return False
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        get_long = getattr(user32, "GetWindowLongPtrW", None) or getattr(user32, "GetWindowLongW", None)
+        set_long = getattr(user32, "SetWindowLongPtrW", None) or getattr(user32, "SetWindowLongW", None)
+        if get_long is None or set_long is None:
+            return False
+        raw_style = get_long(ctypes.c_void_p(hwnd), _GWL_EXSTYLE)
+        ex_style = int(raw_style.value if hasattr(raw_style, "value") else raw_style)
+        target_style = ex_style | _WS_EX_TRANSPARENT | _WS_EX_LAYERED | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW
+        func_ptr = getattr(ctypes, "_CFuncPtr", None)
+        if func_ptr is not None and isinstance(set_long, func_ptr):
+            set_long(ctypes.c_void_p(hwnd), ctypes.c_int(_GWL_EXSTYLE), ctypes.c_ssize_t(target_style))
+        else:
+            set_long(ctypes.c_void_p(hwnd), _GWL_EXSTYLE, target_style)
+        return True
+    except Exception as exc:
+        logger.debug("Win32 native click-through unavailable: %s", exc)
+        return False
+
+
+def _apply_linux_click_through(widget: Any) -> bool:
+    """Apply empty X11 XShape input region under ``xcb``; degrade cleanly on Wayland."""
+    if _qt_platform_name() != "xcb":
+        return False
+    try:
+        wid = int(widget.winId())
+        if not wid:
+            return False
+        x11 = ctypes.CDLL("libX11.so.6")
+        xext = ctypes.CDLL("libXext.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        xext.XShapeCombineRectangles.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        display = x11.XOpenDisplay(None)
+        if not display:
+            return False
+        try:
+            xext.XShapeCombineRectangles(
+                display,
+                ctypes.c_ulong(wid),
+                _X11_SHAPE_INPUT,
+                0,
+                0,
+                None,
+                0,
+                _X11_SHAPE_SET,
+                _X11_YX_BANDED,
+            )
+            x11.XFlush(display)
+        finally:
+            x11.XCloseDisplay(display)
+        return True
+    except Exception as exc:
+        logger.debug("X11 XShape click-through unavailable: %s", exc)
+        return False
+
+
+def apply_click_through(widget: Any) -> bool:
+    """Configure Qt and OS-native click-through on a top-level overlay widget.
+
+    Always sets ``WA_TransparentForMouseEvents``, ``WA_ShowWithoutActivating``,
+    and ``WindowTransparentForInput | WindowDoesNotAcceptFocus`` on ``widget``,
+    then applies the platform-native pass-through call when running on a real
+    windowing backend.
+
+    Returns ``True`` when the OS-native click-through call succeeded, ``False``
+    when running offscreen/Wayland or when the OS backend is unavailable.
+    """
+    if widget is None:
+        return False
+    try:
+        from PySide6.QtCore import Qt
+
+        widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        required = Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus
+        current_flags = widget.windowFlags()
+        if (current_flags & required) != required:
+            widget.setWindowFlags(current_flags | required)
+    except Exception:
+        pass
+
+    plat = _platform()
+    if plat == "darwin":
+        return _apply_darwin_click_through(widget)
+    if plat == "win32":
+        return _apply_win32_click_through(widget)
+    return _apply_linux_click_through(widget)
+
+
+apply_system_click_through = apply_click_through
+
+
+# -- dispatch + cache ---------------------------------------------------------
+
+
+def _locate_uncached(title: str) -> Rect | None:
+    plat = _platform()
+    if plat == "win32":
+        return _win32_rect(title)
+    if plat == "darwin":
+        return _darwin_rect(title)
+    return _linux_rect(title)
+
+
+def _locate_client_uncached(
+    title: str,
+    *,
+    screen_size: tuple[int, int] | None = None,
+) -> Rect | None:
+    plat = _platform()
+    if plat == "win32":
+        return _win32_client_rect(title, screen_size=screen_size)
+    if plat == "darwin":
+        return _darwin_client_rect(title, screen_size=screen_size)
+    return _linux_rect(title)
+
+
+_cache_lock = threading.Lock()
+_cache_value: dict[str, tuple[float, Rect | None]] = {}
+_client_cache_value: dict[tuple[str, tuple[int, int] | None], tuple[float, Rect | None]] = {}
+
+
+def get_mtga_window_rect(title: str = "MTGA") -> Rect | None:
+    """Return MTGA's outer window rect ``(x, y, width, height)`` or ``None``.
+
+    ``None`` means "no usable window right now": MTGA not running,
+    minimized, or the platform locator (pygetwindow / xwininfo / Quartz)
+    is unavailable.
+    """
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _cache_value.get(title)
+        if cached is not None and now - cached[0] < _CACHE_TTL_S:
+            return cached[1]
+
+    rect = _locate_uncached(title)
+
+    with _cache_lock:
+        _cache_value[title] = (time.monotonic(), rect)
+    return rect
+
+
+def get_mtga_client_rect(
+    title: str = "MTGA",
+    *,
+    screen_size: tuple[int, int] | list[int] | None = None,
+) -> Rect | None:
+    """Return MTGA's inner client content rect ``(x, y, width, height)`` or ``None``.
+
+    Excludes the OS window title bar in windowed mode so normalized
+    ``[0.0, 1.0]`` coordinates map cleanly onto the game canvas.
+    """
+    norm_size = _normalize_screen_size(screen_size)
+    key = (title, norm_size)
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _client_cache_value.get(key)
+        if cached is not None and now - cached[0] < _CACHE_TTL_S:
+            return cached[1]
+
+    rect = _locate_client_uncached(title, screen_size=norm_size)
+
+    with _cache_lock:
+        _client_cache_value[key] = (time.monotonic(), rect)
+    return rect
+
+
+def is_mtga_or_coach_foreground(title: str = "MTGA") -> bool:
+    """True when MTGA or MTGA Coach is the active foreground application."""
+    plat = _platform()
+    if plat == "darwin":
+        return _darwin_is_foreground(title)
+    if plat == "win32":
+        return _win32_is_foreground(title)
+    return _linux_is_foreground(title)
+
+
+def physical_rect_to_logical(
+    rect: Rect,
+    *,
+    platform: str | None = None,
+    screens: list[Any] | None = None,
+) -> Rect:
+    """Convert physical screen pixels to Qt logical DIPs on Windows/Linux HiDPI displays.
+
+    On macOS (``darwin``), Quartz ``kCGWindowBounds`` is already in logical points,
+    so ``rect`` is returned unchanged.
+    """
+    plat = _platform() if platform is None else platform
+    x, y, w, h = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+    if plat == "darwin" or w <= 0 or h <= 0:
+        return (x, y, w, h)
+    try:
+        if screens is None:
+            from PySide6.QtGui import QGuiApplication
+
+            screens = list(QGuiApplication.screens() or [])
+            if not screens:
+                primary = QGuiApplication.primaryScreen()
+                if primary is not None:
+                    screens = [primary]
+        if not screens:
+            return (x, y, w, h)
+
+        cx = x + w * 0.5
+        cy = y + h * 0.5
+        matched_screen = None
+        matched_origin = (0.0, 0.0)
+        matched_dpr = 1.0
+        for screen in screens:
+            geo = screen.geometry()
+            dpr = float(screen.devicePixelRatio() or 1.0)
+            if dpr <= 0.0:
+                dpr = 1.0
+            gx, gy = float(geo.x()), float(geo.y())
+            phys_w = float(geo.width()) * dpr
+            phys_h = float(geo.height()) * dpr
+            for ox, oy in ((gx * dpr, gy * dpr), (gx, gy)):
+                if ox <= cx <= ox + phys_w and oy <= cy <= oy + phys_h:
+                    matched_screen = screen
+                    matched_origin = (ox, oy)
+                    matched_dpr = dpr
+                    break
+            if matched_screen is not None:
+                break
+        if matched_screen is None:
+            matched_screen = screens[0]
+            geo = matched_screen.geometry()
+            matched_dpr = float(matched_screen.devicePixelRatio() or 1.0)
+            if matched_dpr <= 0.0:
+                matched_dpr = 1.0
+            matched_origin = (float(geo.x()) * matched_dpr, float(geo.y()) * matched_dpr)
+
+        if abs(matched_dpr - 1.0) <= 1e-3 or matched_dpr <= 0.0:
+            return (x, y, w, h)
+        geo = matched_screen.geometry()
+        lx = int(round(float(geo.x()) + (x - matched_origin[0]) / matched_dpr))
+        ly = int(round(float(geo.y()) + (y - matched_origin[1]) / matched_dpr))
+        lw = max(1, int(round(w / matched_dpr)))
+        lh = max(1, int(round(h / matched_dpr)))
+        return (lx, ly, lw, lh)
+    except Exception:
+        return (x, y, w, h)
+
+
+def clear_cache() -> None:
+    """Drop cached lookups (used by tests and after display changes)."""
+    with _cache_lock:
+        _cache_value.clear()
+        _client_cache_value.clear()

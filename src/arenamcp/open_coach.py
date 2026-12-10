@@ -11,10 +11,11 @@ Connects MTG Arena's local ``Player.log`` to the full Shared Coaching Core:
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from typing import Any
 
@@ -24,13 +25,21 @@ from arenamcp.board_assessment import assess as assess_board
 from arenamcp.coach import CoachEngine
 from arenamcp.coach_triggers import GameStateTrigger
 from arenamcp.draft_advisor import DraftAdvisor
+from arenamcp.draft_grades import format_grade_wr, resolve_card_grade
 from arenamcp.draftstate import DraftState, create_draft_handler
 from arenamcp.gamestate import GameState, create_game_state_handler
 from arenamcp.llm_backend import LLMBackend, create_backend
 from arenamcp.outlook import outlook as compute_outlook
+from arenamcp.overlay_cues import build_match_overlay_frame
+from arenamcp.overlay_deck_diff import build_deckbuild_overlay_frame, normalize_basic_land_name
+from arenamcp.overlay_models import OverlayFrame, build_draft_overlay_frame, empty_overlay_frame
 from arenamcp.parser import LogParser
 from arenamcp.player_names import clean_name
-from arenamcp.settings import get_settings
+from arenamcp.settings import (
+    get_settings,
+    normalize_overlay_grid_custom_rect,
+    normalize_overlay_grid_layout,
+)
 from arenamcp.watcher import MTGALogWatcher
 
 logger = logging.getLogger(__name__)
@@ -394,12 +403,14 @@ class OpenCoachSession:
         on_advice: Callable[[str], None] | None = None,
         on_state: Callable[[dict[str, Any]], None] | None = None,
         on_status: Callable[[str], None] | None = None,
+        on_overlay: Callable[[dict[str, Any]], None] | None = None,
         log_path: str | None = None,
         backend: LLMBackend | None = None,
     ) -> None:
         self._on_advice = on_advice
         self._on_state = on_state
         self._on_status = on_status
+        self._on_overlay = on_overlay
 
         self._lock = threading.RLock()
         self._advice_lock = threading.Lock()
@@ -412,6 +423,16 @@ class OpenCoachSession:
         self._last_completed_pool_key: tuple[int, ...] | None = None
         self._last_sideboard_key: tuple[Any, ...] | None = None
         self._draft_stats_cache: Any | None = None
+        self._overlay_seq: int = 0
+        self._last_overlay_mode: str = "none"
+        self._last_overlay_frame: dict[str, Any] = empty_overlay_frame().to_dict()
+        self._match_overlay_context: tuple[Any, ...] | None = None
+        self._was_draft_active: bool = False
+        self._was_deckbuilding: bool = False
+        self._active_limited_build: dict[str, Any] | None = None
+        self._logged_limited_main: Counter[int] | None = None
+        self._logged_limited_sideboard: Counter[int] | None = None
+        self._last_deckbuild_signature: tuple[Any, ...] | None = None
         self._running = False
 
         self.game_state = GameState()
@@ -443,12 +464,37 @@ class OpenCoachSession:
 
     def _wire_parser_handlers(self) -> None:
         gs_handler = create_game_state_handler(self.game_state)
+        draft_handler = create_draft_handler(self.draft_state)
+
+        def _default_handler(event_type: str, payload: dict[str, Any]) -> None:
+            draft_handler(event_type, payload)
+            if isinstance(payload, dict) and self._looks_like_deck_payload(payload):
+                self._handle_deck_event(payload)
+
         self.parser.register_handler("GreToClientEvent", gs_handler)
         self.parser.register_handler("MatchCreated", self._handle_match_room_event)
         self.parser.register_handler("MatchGameRoomStateChangedEvent", self._handle_match_room_event)
         self.parser.register_handler("ClientToMatchServiceMessage", self._handle_match_room_event)
         self.parser.register_handler("EventSetDeckV3", self._handle_deck_event)
-        self.parser.set_default_handler(create_draft_handler(self.draft_state))
+        self.parser.set_default_handler(_default_handler)
+
+    @staticmethod
+    def _looks_like_deck_payload(payload: dict[str, Any]) -> bool:
+        if "greToClientEvent" in payload:
+            return False
+        if any(
+            key in payload for key in ("MainDeck", "mainDeck", "Deck", "deck", "CourseDeck", "courseDeck")
+        ):
+            return True
+        course = payload.get("Course")
+        if isinstance(course, dict) and ("CourseDeck" in course or "courseDeck" in course):
+            return True
+        raw_req = payload.get("request")
+        if isinstance(raw_req, dict):
+            return any(key in raw_req for key in ("MainDeck", "mainDeck", "Deck", "deck"))
+        if isinstance(raw_req, str):
+            return any(tok in raw_req for tok in ("MainDeck", "mainDeck", '"Deck"', '"deck"'))
+        return False
 
     # ── Lifecycle & configuration ──
 
@@ -463,6 +509,7 @@ class OpenCoachSession:
     def stop(self) -> None:
         with self._lock:
             self._running = False
+        self._clear_overlay()
         try:
             self.watcher.stop()
         except Exception as exc:
@@ -496,8 +543,27 @@ class OpenCoachSession:
     def _handle_deck_event(self, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
             return
-        deck_obj = payload.get("Deck") or payload.get("deck") or payload
-        summary = payload.get("Summary") or payload.get("summary") or {}
+        root = payload
+        # Arena sometimes wraps DeckSubmit / EventSetDeck payloads inside a JSON-encoded "request" field.
+        raw_req = payload.get("request")
+        if isinstance(raw_req, str) and raw_req.strip().startswith("{"):
+            try:
+                parsed_req = json.loads(raw_req)
+                if isinstance(parsed_req, dict):
+                    root = parsed_req
+            except ValueError:
+                pass
+        elif isinstance(raw_req, dict):
+            root = raw_req
+        if isinstance(root.get("Course"), dict) and (
+            "CourseDeck" in root["Course"] or "courseDeck" in root["Course"]
+        ):
+            root = root["Course"]
+
+        deck_obj = (
+            root.get("Deck") or root.get("deck") or root.get("CourseDeck") or root.get("courseDeck") or root
+        )
+        summary = root.get("Summary") or root.get("summary") or root.get("CourseDeckSummary") or {}
         if isinstance(summary, dict):
             name = summary.get("Name") or summary.get("name")
             deck_id = summary.get("DeckId") or summary.get("deckId")
@@ -506,9 +572,19 @@ class OpenCoachSession:
             if deck_id:
                 self.game_state.arena_deck_id = str(deck_id)
         if isinstance(deck_obj, dict):
-            main = _extract_deck_entries(deck_obj.get("MainDeck") or deck_obj.get("mainDeck"))
-            side = _extract_deck_entries(deck_obj.get("Sideboard") or deck_obj.get("sideboard"))
-            cmd = _extract_deck_entries(deck_obj.get("CommandZone") or deck_obj.get("commandZone"))
+            raw_main = deck_obj.get("MainDeck")
+            if raw_main is None:
+                raw_main = deck_obj.get("mainDeck")
+            raw_side = deck_obj.get("Sideboard")
+            if raw_side is None:
+                raw_side = deck_obj.get("sideboard")
+            raw_cmd = deck_obj.get("CommandZone")
+            if raw_cmd is None:
+                raw_cmd = deck_obj.get("commandZone")
+
+            main = _extract_deck_entries(raw_main)
+            side = _extract_deck_entries(raw_side)
+            cmd = _extract_deck_entries(raw_cmd)
             with self.game_state._state_lock:
                 if main:
                     self.game_state.deck_cards = main
@@ -517,6 +593,26 @@ class OpenCoachSession:
                 if cmd:
                     self.game_state.commander_grp_ids = list(dict.fromkeys(cmd))
                 self.game_state._published_snapshot = self.game_state._build_raw_snapshot_locked()
+
+            # Live Limited deckbuilder sync from DeckSubmit / EventSetDeckV3
+            if raw_main is not None or raw_side is not None:
+                should_refresh = False
+                with self._lock:
+                    in_limited_build = (
+                        self._active_limited_build is not None
+                        or self.draft_state.is_building
+                        or self.draft_state.is_sealed
+                    )
+                    if in_limited_build:
+                        if raw_main is not None:
+                            main_counter = Counter(main)
+                            self._logged_limited_main = main_counter
+                            self.draft_state.editor_main_deck = dict(main_counter)
+                        if raw_side is not None:
+                            self._logged_limited_sideboard = Counter(side)
+                        should_refresh = self._active_limited_build is not None
+                if should_refresh:
+                    self._emit_active_deckbuild_overlay()
 
     def _handle_match_room_event(self, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
@@ -571,6 +667,9 @@ class OpenCoachSession:
                     if cmd:
                         self.game_state.commander_grp_ids = list(dict.fromkeys(cmd))
 
+        if state_type == "MatchGameRoomStateType_MatchCompleted":
+            self._clear_overlay(only_modes=("match",))
+
         if match_id and self.game_state.match_id != match_id:
             if state_type != "MatchGameRoomStateType_MatchCompleted":
                 if self.game_state.match_id is not None:
@@ -580,6 +679,10 @@ class OpenCoachSession:
                 self.game_state.note_game_identity(str(match_id))
                 if self.draft_state.is_active:
                     self.draft_state.is_active = False
+                if self.draft_state.is_building:
+                    self.draft_state.is_building = False
+                self._clear_limited_build_state()
+                self._clear_overlay(only_modes=("draft", "deckbuild", "match"))
             self.game_state.match_id = str(match_id)
 
         if seat_id is not None:
@@ -629,8 +732,10 @@ class OpenCoachSession:
             self._prev_coach_snap = {}
             self._analyzed_deck_identity = ""
             self._last_sideboard_key = None
+            self._match_overlay_context = None
             if self.coach._game_plan_mgr is not None:
                 self.coach._game_plan_mgr.reset()
+        self._clear_overlay(only_modes=("match",))
 
     def _on_log_chunk(self, chunk: str) -> None:
         try:
@@ -649,6 +754,20 @@ class OpenCoachSession:
 
         if turn_num <= 0 and not pending:
             return
+
+        # Entering live gameplay clears any lingering draft/deckbuild overlay,
+        # and advancing turn/phase/decision clears stale match callouts.
+        if self._last_overlay_mode in ("draft", "deckbuild"):
+            self._clear_limited_build_state()
+            self._clear_overlay(only_modes=("draft", "deckbuild"))
+        elif self._last_overlay_mode == "match":
+            cur_ctx = self._match_context_key(coach_snap)
+            with self._lock:
+                prev_ctx = self._match_overlay_context
+            if prev_ctx is not None and cur_ctx != prev_ctx:
+                self._clear_overlay(only_modes=("match",))
+            elif coach_snap.get("last_game_result") and not pending:
+                self._clear_overlay(only_modes=("match",))
 
         assessment = self._safe_assess(coach_snap)
         self._emit_ui_state(coach_snap, assessment=assessment)
@@ -873,6 +992,7 @@ class OpenCoachSession:
             )
             if clean and not is_backend_error_text(clean):
                 self._emit_advice(clean)
+                self._emit_match_overlay(coach_snap, clean)
             elif clean:
                 self._emit_status(clean)
             return clean
@@ -914,6 +1034,7 @@ class OpenCoachSession:
                 )
                 if clean and not is_backend_error_text(clean):
                     self._emit_advice(clean)
+                    self._emit_match_overlay(coach_snap, clean)
                 elif clean:
                     self._emit_status(clean)
                 return clean
@@ -946,9 +1067,11 @@ class OpenCoachSession:
         if ds.is_active and ds.cards_in_pack:
             pack_key = (ds.event_name, ds.pack_number, ds.pick_number, tuple(ds.cards_in_pack))
             with self._lock:
+                self._was_draft_active = True
                 if pack_key == self._last_draft_pack_key:
                     return
                 self._last_draft_pack_key = pack_key
+            self._clear_limited_build_state()
             pack_snapshot = {
                 "event_name": ds.event_name,
                 "set_code": ds.set_code,
@@ -957,6 +1080,7 @@ class OpenCoachSession:
                 "picks_per_pack": ds.picks_per_pack,
                 "cards_in_pack": list(ds.cards_in_pack),
                 "picked_cards": list(ds.picked_cards),
+                "pack_key": pack_key,
             }
             threading.Thread(
                 target=self._advise_draft_pack,
@@ -966,30 +1090,82 @@ class OpenCoachSession:
             ).start()
             return
 
+        if self._was_draft_active and (not ds.is_active or not ds.cards_in_pack):
+            with self._lock:
+                self._was_draft_active = False
+            self._clear_overlay(only_modes=("draft",))
+
         if ds.is_sealed and ds.sealed_pool and not ds.sealed_analyzed:
             ds.sealed_analyzed = True
+            with self._lock:
+                self._was_deckbuilding = True
             pool_ids = list(ds.sealed_pool)
             set_code = ds.set_code
+            event_name = ds.event_name
             threading.Thread(
                 target=self._advise_sealed_pool,
-                args=(pool_ids, set_code),
+                args=(pool_ids, set_code, event_name),
                 daemon=True,
                 name="open-coach-sealed",
             ).start()
             return
 
-        if not ds.is_active and len(ds.last_completed_pool) >= 30:
-            pool_key = tuple(ds.last_completed_pool)
-            with self._lock:
-                if pool_key == self._last_completed_pool_key:
+        if not ds.is_active and (ds.is_building or len(ds.last_completed_pool) >= 30):
+            pool_ids = list(ds.last_completed_pool or ds.picked_cards)
+            if pool_ids:
+                pool_key = tuple(pool_ids)
+                should_build = False
+                with self._lock:
+                    if ds.is_building:
+                        self._was_deckbuilding = True
+                    if pool_key != self._last_completed_pool_key:
+                        self._last_completed_pool_key = pool_key
+                        should_build = True
+                if should_build:
+                    threading.Thread(
+                        target=self._advise_limited_build,
+                        args=(pool_ids, ds.set_code, ds.event_name),
+                        daemon=True,
+                        name="open-coach-limited-build",
+                    ).start()
                     return
-                self._last_completed_pool_key = pool_key
-            threading.Thread(
-                target=self._advise_limited_build,
-                args=(list(ds.last_completed_pool), ds.set_code, ds.event_name),
-                daemon=True,
-                name="open-coach-limited-build",
-            ).start()
+
+        if self._active_limited_build is not None:
+            if ds.is_building or ds.is_sealed:
+                self._emit_active_deckbuild_overlay()
+                return
+            if self._was_deckbuilding and self._last_overlay_mode == "deckbuild":
+                self._clear_limited_build_state()
+                self._clear_overlay(only_modes=("deckbuild",))
+
+    @staticmethod
+    def _infer_pool_lane(pool_cards: list[dict[str, Any]]) -> str:
+        """Infer a rough 2-color lane from drafted pool once >= 3 colored picks exist."""
+        if len(pool_cards) < 3:
+            return ""
+        counts: Counter[str] = Counter()
+        for card in pool_cards:
+            raw_colors = card.get("colors") or ()
+            for col in raw_colors:
+                c = str(col).strip().upper()
+                if c in "WUBRG":
+                    counts[c] += 1
+        if len(counts) < 2:
+            return ""
+        top_two = [c for c, _ in counts.most_common(2)]
+        return "".join(c for c in "WUBRG" if c in top_two)
+
+    @staticmethod
+    def _extract_role_tag(info: dict[str, Any]) -> str:
+        role_val = info.get("role_tag") or info.get("limited_role") or info.get("role")
+        if isinstance(role_val, dict):
+            for key in ("role", "tag", "archetype", "category"):
+                if role_val.get(key):
+                    return str(role_val[key]).strip()[:20]
+            return ""
+        if isinstance(role_val, str):
+            return role_val.strip()[:20]
+        return ""
 
     def _advise_draft_pack(self, pack_snapshot: dict[str, Any]) -> str:
         from arenamcp import draft_guidance
@@ -1004,38 +1180,90 @@ class OpenCoachSession:
         picks_per_pack = int(pack_snapshot.get("picks_per_pack") or 1)
         pack_ids = list(pack_snapshot.get("cards_in_pack") or [])
         picked_ids = list(pack_snapshot.get("picked_cards") or [])
+        pack_key = pack_snapshot.get("pack_key")
 
         role_set = reviewed_event_set(event_name, set_code)
         draft_stats = self._get_draft_stats()
+        grid_layout, custom_bounds = self._overlay_grid_settings()
+
+        pair_stats: Any = None
+        fmt_context: Any = None
+        if set_code:
+            try:
+                pair_stats = draft_stats.get_color_pair_stats(set_code)
+                fmt_context = draft_guidance.format_context_from_pair_stats(pair_stats)
+            except Exception as exc:
+                logger.debug("Color pair stats unavailable: %s", exc)
+
+        # Enrich pack cards in Arena's exact display order and emit instant grid badges
+        # BEFORE running LLM advice so grades & GIH WR appear at t=0ms.
+        pack_infos: list[dict[str, Any]] = []
+        pack_stats: list[Any] = []
+        for idx, gid in enumerate(pack_ids):
+            info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
+            info["grp_id"] = gid
+            info["pack_index"] = idx
+            st = (
+                draft_stats.get_draft_rating(info["name"], set_code)
+                if set_code and info.get("name")
+                else None
+            )
+            pack_stats.append(st)
+            if st is not None:
+                st_wr = getattr(st, "gih_wr", None)
+                st_grade = getattr(st, "grade", "")
+                st_z = getattr(st, "z_score", None)
+                resolved_grade, resolved_z = resolve_card_grade(
+                    st_wr, explicit_grade=st_grade, explicit_z=st_z
+                )
+                info["gih_wr"] = st_wr
+                info["grade"] = resolved_grade
+                info["z_score"] = resolved_z
+                info["alsa"] = getattr(st, "alsa", None)
+                info["iwd"] = getattr(st, "iwd", None)
+            else:
+                info.setdefault("grade", "")
+            info["role_tag"] = self._extract_role_tag(info)
+            pack_infos.append(info)
+
+        pool: list[dict[str, Any]] = []
+        pool_stats: list[Any] = []
+        for gid in picked_ids:
+            p_info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
+            p_info["grp_id"] = gid
+            st = (
+                draft_stats.get_draft_rating(p_info["name"], set_code)
+                if set_code and p_info.get("name")
+                else None
+            )
+            pool.append(p_info)
+            pool_stats.append(st)
+
+        initial_lane = self._infer_pool_lane(pool)
+        initial_frame = build_draft_overlay_frame(
+            pack_infos,
+            pick_two=picks_per_pack >= 2,
+            lane_colors=initial_lane,
+            set_code=set_code,
+            pack_number=pack_number,
+            pick_number=pick_number,
+            layout=grid_layout,
+            custom_bounds=custom_bounds,
+            seq=self._next_overlay_seq(),
+        )
+        self._emit_overlay_frame(initial_frame)
 
         eval_map: dict[int, Any] = {}
         evaluations: list[Any] = []
         try:
-            fmt_context = None
-            if set_code:
-                pair_stats = draft_stats.get_color_pair_stats(set_code)
-                fmt_context = draft_guidance.format_context_from_pair_stats(pair_stats)
-
-            pool_norm = []
-            for gid in picked_ids:
-                info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
-                st = (
-                    draft_stats.get_draft_rating(info["name"], set_code)
-                    if set_code and info.get("name")
-                    else None
-                )
-                pool_norm.append(draft_guidance.normalize_card(info, stats=st))
-
-            pack_norm = []
-            for gid in pack_ids:
-                info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
-                st = (
-                    draft_stats.get_draft_rating(info["name"], set_code)
-                    if set_code and info.get("name")
-                    else None
-                )
-                pack_norm.append(draft_guidance.normalize_card(info, stats=st))
-
+            pool_norm = [
+                draft_guidance.normalize_card(p_info, stats=st)
+                for p_info, st in zip(pool, pool_stats, strict=False)
+            ]
+            pack_norm = [
+                draft_guidance.normalize_card(c_info, stats=st)
+                for c_info, st in zip(pack_infos, pack_stats, strict=False)
+            ]
             evaluations = draft_guidance.evaluate_pack(
                 pack=pack_norm,
                 pool=pool_norm,
@@ -1047,27 +1275,26 @@ class OpenCoachSession:
         except Exception as exc:
             logger.debug("Draft guidance scoring fallback: %s", exc)
 
-        cards: list[dict[str, Any]] = []
-        for idx, gid in enumerate(pack_ids):
-            info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
-            info["grp_id"] = gid
-            info["pack_index"] = idx
-            ev = eval_map.get(gid)
+        for info in pack_infos:
+            ev = eval_map.get(info["grp_id"])
             if ev is not None:
-                info["gih_wr"] = ev.gih_wr_pct / 100.0 if ev.gih_wr_pct else None
+                if info.get("gih_wr") is None and getattr(ev, "gih_wr_pct", None):
+                    info["gih_wr"] = ev.gih_wr_pct / 100.0
+                    grade, z_val = resolve_card_grade(info["gih_wr"], explicit_grade=info.get("grade", ""))
+                    info["grade"] = grade
+                    info["z_score"] = z_val
                 info["composite_score"] = ev.score
                 info["pick_reason"] = ev.reasons[0] if ev.reasons else ""
                 info["all_reasons"] = list(ev.reasons)
                 info["tier"] = ev.tier
                 info["best_pair"] = ev.lane
                 info["wheel_probability"] = ev.wheel_probability
-            cards.append(info)
-        cards.sort(key=lambda c: float(c.get("composite_score") or c.get("gih_wr") or 0.0), reverse=True)
 
-        pool = [
-            {**with_role(card_lookup.enrich_with_oracle_text(gid), role_set), "grp_id": gid}
-            for gid in picked_ids
-        ]
+        cards = sorted(
+            pack_infos,
+            key=lambda c: float(c.get("composite_score") or c.get("gih_wr") or 0.0),
+            reverse=True,
+        )
 
         fallback_rows = [
             {
@@ -1103,8 +1330,81 @@ class OpenCoachSession:
             logger.debug("DraftAdvisor failed, using deterministic guidance: %s", exc)
             rec = fallback_result
 
+        # Emit updated draft overlay highlighting Coach's #1 pick (and #2 in PickTwo)
+        rec_picks: list[int] = []
+        for raw_pick in rec.get("picks") or []:
+            try:
+                gid_i = int(raw_pick["grp_id"] if isinstance(raw_pick, dict) else raw_pick)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if gid_i > 0:
+                rec_picks.append(gid_i)
+        if not rec_picks and cards:
+            rec_picks = [c["grp_id"] for c in cards[:picks_per_pack]]
+
+        is_pick_two = picks_per_pack >= 2 or len(rec_picks) >= 2
+        runner_up_id: int | None = None
+        alt_obj = rec.get("alternative")
+        if isinstance(alt_obj, dict) and alt_obj.get("grp_id"):
+            try:
+                runner_up_id = int(alt_obj["grp_id"])
+            except (TypeError, ValueError):
+                runner_up_id = None
+        if runner_up_id is None and not is_pick_two and len(cards) >= 2:
+            primary_id = rec_picks[0] if rec_picks else 0
+            runner_up_id = next((c["grp_id"] for c in cards if c["grp_id"] != primary_id), None)
+
+        pick_reasons: dict[int, str] = {}
+        rec_reason = str(rec.get("reason") or rec.get("summary") or "").strip()
+        if rec_picks and rec_reason:
+            pick_reasons[rec_picks[0]] = rec_reason[:80]
+        for c in pack_infos:
+            if c["grp_id"] not in pick_reasons and c.get("pick_reason"):
+                pick_reasons[c["grp_id"]] = str(c["pick_reason"])[:80]
+
+        final_lane = str(rec.get("lane") or "").strip().upper() or initial_lane
+        final_splash = str(rec.get("splash") or "").strip().upper()
+        archetype_label = ""
+        if final_lane:
+            archetype_label = final_lane
+            if isinstance(pair_stats, dict):
+                ps = pair_stats.get(final_lane)
+                ps_wr = getattr(ps, "win_rate", None) if ps is not None else None
+                if isinstance(ps_wr, (int, float)) and ps_wr > 0:
+                    archetype_label = f"{final_lane} ({ps_wr * 100:.1f}% WR)"
+
+        with self._lock:
+            is_current_pack = (
+                pack_key is None or self._last_draft_pack_key is None or self._last_draft_pack_key == pack_key
+            )
+        if is_current_pack:
+            grid_layout, custom_bounds = self._overlay_grid_settings()
+            recommended_frame = build_draft_overlay_frame(
+                pack_infos,
+                recommended_ids=rec_picks,
+                runner_up_id=runner_up_id,
+                pick_reasons=pick_reasons,
+                pick_two=is_pick_two,
+                lane_colors=final_lane,
+                splash_colors=final_splash,
+                archetype_label=archetype_label,
+                set_code=set_code,
+                pack_number=pack_number,
+                pick_number=pick_number,
+                layout=grid_layout,
+                custom_bounds=custom_bounds,
+                seq=self._next_overlay_seq(),
+            )
+            self._emit_overlay_frame(recommended_frame)
+
         spoken = self._format_draft_advice(
-            rec, cards, pack_number, pick_number, format_pick_recommendation, evaluations
+            rec,
+            cards,
+            pack_number,
+            pick_number,
+            format_pick_recommendation,
+            evaluations,
+            picks_per_pack=picks_per_pack,
         )
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         self._record_llm_call(
@@ -1122,16 +1422,26 @@ class OpenCoachSession:
         pick_number: int,
         format_pick_recommendation: Callable[..., str],
         evaluations: list[Any],
+        *,
+        picks_per_pack: int = 1,
     ) -> str:
         by_id = {c["grp_id"]: c for c in cards}
         picks = rec.get("picks") or []
-        names = [by_id[gid].get("name", str(gid)) for gid in picks if gid in by_id]
-        if not names and rec.get("pick_names"):
-            names = [str(n) for n in rec["pick_names"] if n]
+        pick_labels: list[str] = []
+        for raw_pick in picks:
+            gid = raw_pick["grp_id"] if isinstance(raw_pick, dict) and "grp_id" in raw_pick else raw_pick
+            if gid not in by_id:
+                continue
+            card = by_id[gid]
+            name = str(card.get("name") or gid)
+            stat = format_grade_wr(card.get("grade"), card.get("gih_wr"), style="spoken")
+            pick_labels.append(f"{name} ({stat})" if stat else name)
+        if not pick_labels and rec.get("pick_names"):
+            pick_labels = [str(n) for n in rec["pick_names"] if n]
         reason = str(rec.get("reason") or rec.get("summary") or "").strip()
         plan = str(rec.get("plan") or "").strip()
-        if names:
-            pick_str = " and ".join(names)
+        if pick_labels:
+            pick_str = " and ".join(pick_labels)
             parts = [f"Pack {pack_number} Pick {pick_number}: Take {pick_str}."]
             if reason:
                 parts.append(reason)
@@ -1140,48 +1450,388 @@ class OpenCoachSession:
             return " ".join(parts)
         if evaluations:
             try:
-                return format_pick_recommendation(evaluations)
+                return format_pick_recommendation(evaluations, pack_number, pick_number, picks_per_pack)
             except Exception:
                 pass
         return ""
 
-    def _advise_sealed_pool(self, pool_ids: list[int], set_code: str) -> str:
-        from arenamcp.sealed_eval import analyze_sealed_pool, format_sealed_recommendation
+    def _enrich_limited_pool(
+        self,
+        pool_ids: list[int],
+        set_code: str,
+        event_name: str,
+    ) -> list[dict[str, Any]]:
+        from arenamcp.card_facts.limited_roles import reviewed_event_set, with_role
 
+        role_set = reviewed_event_set(event_name, set_code)
         draft_stats = self._get_draft_stats()
-        pool_cards: list[dict[str, Any]] = []
+        pool: list[dict[str, Any]] = []
         for gid in pool_ids:
-            info = card_lookup.enrich_with_oracle_text(gid)
+            info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
             info["grp_id"] = gid
             if set_code and info.get("name"):
                 st = draft_stats.get_draft_rating(info["name"], set_code)
                 if st is not None:
-                    info["gih_wr"] = st.gih_wr
-            pool_cards.append(info)
+                    st_wr = getattr(st, "gih_wr", None)
+                    grade, z_val = resolve_card_grade(
+                        st_wr,
+                        explicit_grade=getattr(st, "grade", ""),
+                        explicit_z=getattr(st, "z_score", None),
+                    )
+                    info["gih_wr"] = st_wr
+                    info["grade"] = grade
+                    info["z_score"] = z_val
+                    info["alsa"] = getattr(st, "alsa", None)
+                    info["iwd"] = getattr(st, "iwd", None)
+            info.setdefault("grade", "")
+            pool.append(info)
+        return pool
 
+    def _build_sealed_fallback_plan(
+        self,
+        analysis: Any,
+        pool_cards: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Synthesize a 40-card build dict from ``SealedAnalysis`` when ``fallback_deck`` has no candidate."""
+        rec_build = getattr(analysis, "recommended_build", None)
+        colors = tuple(getattr(rec_build, "colors", ()) or ())
+        if not colors:
+            return None
+        color_set = set(colors)
+        on_color: list[dict[str, Any]] = []
+        off_color: list[dict[str, Any]] = []
+        for card in pool_cards:
+            tl = str(card.get("type_line") or "").lower()
+            if "basic land" in tl:
+                continue
+            card_colors = {str(c).upper() for c in (card.get("colors") or ()) if str(c).upper() in "WUBRG"}
+            if not card_colors or card_colors.issubset(color_set):
+                on_color.append(card)
+            else:
+                off_color.append(card)
+        on_color.sort(key=lambda c: float(c.get("gih_wr") or 0.0), reverse=True)
+        chosen = on_color[:23]
+        if not chosen:
+            return None
+        main_counts = Counter(int(c["grp_id"]) for c in chosen)
+        land_slots = max(0, 40 - len(chosen))
+        basics: dict[str, int] = {}
+        if len(colors) == 1:
+            basics[colors[0]] = land_slots
+        else:
+            first_half = (land_slots + 1) // 2
+            basics[colors[0]] = first_half
+            basics[colors[1]] = land_slots - first_half
+        cuts = [
+            {"grp_id": int(c["grp_id"]), "reason": "off-color"}
+            for c in off_color
+            if int(c.get("grp_id") or 0) > 0
+        ]
+        for extra in on_color[23:]:
+            gid = int(extra.get("grp_id") or 0)
+            if gid > 0:
+                cuts.append({"grp_id": gid, "reason": "lower priority"})
+        return {
+            "main_deck": [{"grp_id": gid, "count": cnt} for gid, cnt in main_counts.items()],
+            "basic_lands": {col: cnt for col, cnt in basics.items() if cnt > 0},
+            "cuts": cuts,
+            "quality": {"colors": "".join(colors), "archetype": "".join(colors)},
+            "plan": f"Play {''.join(colors)} with your highest-impact cards.",
+        }
+
+    def _activate_limited_build_overlay(
+        self,
+        build_result: dict[str, Any],
+        pool_cards: list[dict[str, Any]],
+        *,
+        event_name: str,
+        set_code: str,
+    ) -> dict[str, Any] | None:
+        raw_main = build_result.get("main_deck")
+        if not raw_main:
+            return None
+
+        recommended_main: Counter[int] = Counter()
+        for entry in raw_main:
+            if isinstance(entry, dict):
+                gid = int(entry.get("grp_id") or entry.get("id") or 0)
+                cnt = int(entry.get("count") or entry.get("quantity") or 1)
+                if gid > 0 and cnt > 0:
+                    recommended_main[gid] += cnt
+            elif isinstance(entry, int) and entry > 0:
+                recommended_main[entry] += 1
+        if not recommended_main:
+            return None
+
+        recommended_lands = {
+            str(k): int(v) for k, v in (build_result.get("basic_lands") or {}).items() if v and int(v) > 0
+        }
+        cut_reasons: dict[int, str] = {}
+        for cut in build_result.get("cuts") or []:
+            if isinstance(cut, dict) and cut.get("grp_id"):
+                gid = int(cut["grp_id"])
+                reason = str(cut.get("reason") or "").strip()
+                if gid > 0 and reason:
+                    cut_reasons[gid] = reason
+
+        card_names: dict[int, str] = {}
+        card_grades: dict[int, str] = {}
+        card_gih_wr: dict[int, float | None] = {}
+        basic_land_grp_ids: dict[int, str] = {}
+        pool_counts: Counter[int] = Counter()
+
+        for card in pool_cards:
+            gid = int(card.get("grp_id") or 0)
+            if gid <= 0:
+                continue
+            pool_counts[gid] += 1
+            cname = str(card.get("name") or "").strip()
+            if cname:
+                card_names[gid] = cname
+                bname = normalize_basic_land_name(cname)
+                if bname and "basic" in str(card.get("type_line") or "").lower():
+                    basic_land_grp_ids[gid] = bname
+            if card.get("grade"):
+                card_grades[gid] = str(card["grade"])
+            if card.get("gih_wr") is not None:
+                card_gih_wr[gid] = card["gih_wr"]
+
+        quality = build_result.get("quality") if isinstance(build_result.get("quality"), dict) else {}
+        raw_arch = str(quality.get("archetype") or "").strip()
+        raw_cols = quality.get("colors")
+        col_code = (
+            "".join(str(c) for c in raw_cols)
+            if isinstance(raw_cols, (list, tuple))
+            else str(raw_cols or "").strip()
+        )
+        archetype = raw_arch or col_code or set_code or "Limited"
+
+        option_labels: list[str] = []
+        deck_options = build_result.get("deck_options") or []
+        for idx, opt in enumerate(deck_options[:3]):
+            if not isinstance(opt, dict):
+                continue
+            oq = opt.get("quality") if isinstance(opt.get("quality"), dict) else {}
+            o_cols = oq.get("colors")
+            o_code = (
+                "".join(str(c) for c in o_cols)
+                if isinstance(o_cols, (list, tuple))
+                else str(o_cols or "").strip()
+            )
+            lands_n = sum(int(v or 0) for v in (opt.get("basic_lands") or {}).values())
+            prefix = "Recommended" if idx == 0 else f"Alt {idx}"
+            label = f"{prefix}: {o_code} ({lands_n} basics)" if o_code else f"{prefix} ({lands_n} basics)"
+            option_labels.append(label)
+
+        with self._lock:
+            self._active_limited_build = {
+                "recommended_main": dict(recommended_main),
+                "recommended_lands": dict(recommended_lands),
+                "pool_counts": dict(pool_counts),
+                "card_names": card_names,
+                "card_grades": card_grades,
+                "card_gih_wr": card_gih_wr,
+                "cut_reasons": cut_reasons,
+                "basic_land_grp_ids": basic_land_grp_ids,
+                "event": event_name or set_code,
+                "archetype": archetype,
+                "option_labels": tuple(option_labels),
+                "selected_option": 0,
+            }
+            self._last_deckbuild_signature = None
+
+        return self._emit_active_deckbuild_overlay(force=True)
+
+    def _emit_active_deckbuild_overlay(self, *, force: bool = False) -> dict[str, Any] | None:
+        with self._lock:
+            state = self._active_limited_build
+            if state is None:
+                return None
+            if self.draft_state.editor_main_deck is not None:
+                current_main: Counter[int] = Counter(
+                    {int(k): int(v) for k, v in self.draft_state.editor_main_deck.items() if int(v) > 0}
+                )
+            elif self._logged_limited_main is not None:
+                current_main = Counter(self._logged_limited_main)
+            else:
+                current_main = Counter()
+
+            if self._logged_limited_sideboard is not None:
+                current_sideboard: Counter[int] = Counter(self._logged_limited_sideboard)
+            else:
+                pool_counts = Counter(state["pool_counts"])
+                current_sideboard = Counter()
+                for gid, total in pool_counts.items():
+                    rem = total - current_main.get(gid, 0)
+                    if rem > 0:
+                        current_sideboard[gid] = rem
+
+            sig = (
+                tuple(sorted(current_main.items())),
+                tuple(sorted(current_sideboard.items())),
+                state["selected_option"],
+            )
+            if not force and sig == self._last_deckbuild_signature:
+                return None
+            self._last_deckbuild_signature = sig
+
+            card_names = dict(state["card_names"])
+            basic_land_grp_ids = dict(state["basic_land_grp_ids"])
+            rec_main = dict(state["recommended_main"])
+            rec_lands = dict(state["recommended_lands"])
+            card_grades = dict(state["card_grades"])
+            card_gih_wr = dict(state["card_gih_wr"])
+            cut_reasons = dict(state["cut_reasons"])
+            event = state["event"]
+            archetype = state["archetype"]
+            option_labels = state["option_labels"]
+            selected_option = state["selected_option"]
+
+        # Resolve any newly-added cards in current_main (especially Arena basic lands)
+        # so basic land counts and deck totals stay accurate on live DeckSubmit updates.
+        for gid in set(current_main) | set(current_sideboard):
+            if gid not in card_names:
+                info = card_lookup.enrich_with_oracle_text(gid)
+                cname = str(info.get("name") or "").strip()
+                if cname:
+                    card_names[gid] = cname
+                bname = normalize_basic_land_name(cname)
+                if bname and (
+                    "basic" in str(info.get("type_line") or "").lower() or not info.get("type_line")
+                ):
+                    basic_land_grp_ids[gid] = bname
+
+        frame = build_deckbuild_overlay_frame(
+            recommended_main=rec_main,
+            recommended_lands=rec_lands,
+            current_main=current_main,
+            current_sideboard=current_sideboard,
+            card_names=card_names,
+            card_grades=card_grades,
+            card_gih_wr=card_gih_wr,
+            cut_reasons=cut_reasons,
+            basic_land_grp_ids=basic_land_grp_ids,
+            event=event,
+            archetype=archetype,
+            target_total=40,
+            selected_option=selected_option,
+            option_labels=option_labels,
+            seq=self._next_overlay_seq(),
+        )
+        return self._emit_overlay_frame(frame)
+
+    def _clear_limited_build_state(self) -> None:
+        with self._lock:
+            self._active_limited_build = None
+            self._logged_limited_main = None
+            self._logged_limited_sideboard = None
+            self._last_deckbuild_signature = None
+            self._was_deckbuilding = False
+
+    def _advise_sealed_pool(
+        self,
+        pool_ids: list[int],
+        set_code: str,
+        event_name: str = "",
+    ) -> str:
+        from arenamcp.limited_deck import fallback_deck
+        from arenamcp.sealed_eval import analyze_sealed_pool, format_sealed_recommendation
+
+        draft_stats = self._get_draft_stats()
+        pool_cards = self._enrich_limited_pool(pool_ids, set_code, event_name)
         analysis = analyze_sealed_pool(pool_cards, set_code, draft_stats)
         spoken = format_sealed_recommendation(analysis)
         if spoken:
             self._emit_advice(f"Sealed pool: {spoken}")
+
+        # Build and emit live Deckbuilder Add/Cut Checklist overlay for the Sealed pool.
+        pair_win_rates: dict[str, float] | None = None
+        if set_code:
+            try:
+                raw_pairs = draft_stats.get_color_pair_stats(set_code)
+                if isinstance(raw_pairs, dict):
+                    pair_win_rates = {
+                        k: float(v.win_rate)
+                        for k, v in raw_pairs.items()
+                        if getattr(v, "win_rate", None) is not None
+                    }
+            except Exception:
+                pair_win_rates = None
+
+        build_result: dict[str, Any] | None = None
+        try:
+            fallback = fallback_deck(pool_cards, pair_win_rates, fmt="sealed")
+            if fallback.get("main_deck"):
+                enriched_fallback = {
+                    **fallback,
+                    "pool_cards": pool_cards,
+                    "event_name": event_name or f"Sealed_{set_code}",
+                    "set_code": set_code,
+                }
+                try:
+                    build_result = self._draft_advisor.recommend_deck(enriched_fallback)
+                except Exception as exc:
+                    logger.debug("Sealed LLM deck review unavailable; keeping fallback build: %s", exc)
+                    build_result = fallback
+        except Exception as exc:
+            logger.debug("Sealed fallback_deck skipped: %s", exc)
+
+        if not build_result or not build_result.get("main_deck"):
+            build_result = self._build_sealed_fallback_plan(analysis, pool_cards)
+        if build_result:
+            self._activate_limited_build_overlay(
+                build_result,
+                pool_cards,
+                event_name=event_name or f"Sealed_{set_code}",
+                set_code=set_code,
+            )
         return spoken
 
     def _advise_limited_build(self, pool_ids: list[int], set_code: str, event_name: str) -> str:
-        from arenamcp.card_facts.limited_roles import reviewed_event_set, with_role
-        from arenamcp.limited_deck import build_fallback_deck
+        from arenamcp.limited_deck import fallback_deck
 
-        role_set = reviewed_event_set(event_name, set_code)
-        pool = [
-            {**with_role(card_lookup.enrich_with_oracle_text(gid), role_set), "grp_id": gid}
-            for gid in pool_ids
-        ]
+        draft_stats = self._get_draft_stats()
+        pool = self._enrich_limited_pool(pool_ids, set_code, event_name)
+
+        pair_win_rates: dict[str, float] | None = None
+        if set_code:
+            try:
+                raw_pairs = draft_stats.get_color_pair_stats(set_code)
+                if isinstance(raw_pairs, dict):
+                    pair_win_rates = {
+                        k: float(v.win_rate)
+                        for k, v in raw_pairs.items()
+                        if getattr(v, "win_rate", None) is not None
+                    }
+            except Exception:
+                pair_win_rates = None
+
         try:
-            fallback = build_fallback_deck(pool)
-            result = self._draft_advisor.build_deck(
-                pool, fallback, format_kind="draft", event_name=event_name
-            )
+            fallback = fallback_deck(pool, pair_win_rates, fmt="draft")
+            if not fallback.get("main_deck"):
+                return ""
+            enriched_fallback = {
+                **fallback,
+                "pool_cards": pool,
+                "event_name": event_name,
+                "set_code": set_code,
+            }
+            try:
+                result = self._draft_advisor.recommend_deck(enriched_fallback)
+            except Exception as exc:
+                logger.debug("Limited deck LLM review unavailable; keeping fallback build: %s", exc)
+                result = fallback
         except Exception as exc:
             logger.debug("Limited deck recommendation skipped: %s", exc)
             return ""
+
+        self._activate_limited_build_overlay(
+            result,
+            pool,
+            event_name=event_name,
+            set_code=set_code,
+        )
+
         plan = str(result.get("plan") or "").strip()
         basics = result.get("basic_lands") or {}
         land_str = ", ".join(f"{cnt} {col}" for col, cnt in basics.items() if cnt)
@@ -1274,6 +1924,78 @@ class OpenCoachSession:
 
     def get_zones_debug_summary(self) -> list[dict[str, Any]]:
         return get_zones_debug_summary(self.game_state)
+
+    def get_overlay_frame(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._last_overlay_frame)
+
+    def _next_overlay_seq(self) -> int:
+        with self._lock:
+            self._overlay_seq += 1
+            return self._overlay_seq
+
+    def _overlay_grid_settings(self) -> tuple[str, tuple[float, float, float, float] | None]:
+        try:
+            s = get_settings()
+            layout = normalize_overlay_grid_layout(s.get("overlay_grid_layout", "deck_right"))
+            raw_rect = normalize_overlay_grid_custom_rect(s.get("overlay_grid_custom_rect"))
+            custom = tuple(raw_rect) if raw_rect and len(raw_rect) == 4 else None
+            return layout, custom
+        except Exception:
+            return "deck_right", None
+
+    @staticmethod
+    def _match_context_key(coach_snap: dict[str, Any]) -> tuple[Any, ...]:
+        turn = coach_snap.get("turn") or {}
+        return (
+            coach_snap.get("match_id"),
+            coach_snap.get("game_number"),
+            int(turn.get("turn_number") or 0),
+            str(turn.get("phase") or ""),
+            str(turn.get("step") or ""),
+            str(coach_snap.get("pending_decision") or ""),
+        )
+
+    def _emit_match_overlay(self, coach_snap: dict[str, Any], advice_text: str) -> dict[str, Any] | None:
+        try:
+            frame = build_match_overlay_frame(
+                coach_snap,
+                advice_text=advice_text,
+                source="coach",
+                seq=self._next_overlay_seq(),
+                expires_at=time.time() + 20.0,
+            )
+        except Exception as exc:
+            logger.debug("Match overlay cue extraction failed: %s", exc)
+            return None
+        if frame.mode != "match":
+            return None
+        with self._lock:
+            self._match_overlay_context = self._match_context_key(coach_snap)
+        return self._emit_overlay_frame(frame)
+
+    def _emit_overlay_frame(self, frame: OverlayFrame | dict[str, Any]) -> dict[str, Any]:
+        payload = frame.to_dict() if hasattr(frame, "to_dict") else dict(frame)
+        mode = str(payload.get("mode") or "none").strip().lower()
+        with self._lock:
+            self._last_overlay_mode = mode
+            self._last_overlay_frame = payload
+        if self._on_overlay is not None:
+            try:
+                self._on_overlay(payload)
+            except Exception as exc:
+                logger.debug("on_overlay callback failed: %s", exc)
+        return payload
+
+    def _clear_overlay(self, *, only_modes: tuple[str, ...] | None = None) -> None:
+        with self._lock:
+            if only_modes is not None and self._last_overlay_mode not in only_modes:
+                return
+            if self._last_overlay_mode == "none" and only_modes is not None:
+                return
+            if only_modes is None or "match" in only_modes:
+                self._match_overlay_context = None
+        self._emit_overlay_frame(empty_overlay_frame(seq=self._next_overlay_seq()))
 
     def _emit_advice(self, text: str) -> None:
         self._last_advice = text

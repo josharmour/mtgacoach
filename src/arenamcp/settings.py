@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,15 @@ DEFAULTS: dict[str, Any] = {
     "desktop_theme": "dark",
     "log_path": "",
     "verbose": False,
+    "overlay_enabled": True,
+    "overlay_draft": True,
+    "overlay_match": True,
+    "overlay_deckbuild": True,
+    "overlay_only_when_mtga_active": True,
+    "overlay_opacity": 0.92,
+    "overlay_draft_detail": "compact",
+    "overlay_grid_layout": "deck_right",
+    "overlay_grid_custom_rect": None,
 }
 
 
@@ -66,6 +76,22 @@ class SettingsManager:
             return DEFAULTS.get(key, default)
 
     def set(self, key: str, value: Any, save: bool = True) -> None:
+        if key == "overlay_opacity":
+            value = clamp_overlay_opacity(value)
+        elif key == "overlay_draft_detail":
+            value = normalize_overlay_draft_detail(value)
+        elif key == "overlay_grid_layout":
+            value = normalize_overlay_grid_layout(value)
+        elif key == "overlay_grid_custom_rect":
+            value = normalize_overlay_grid_custom_rect(value)
+        elif key in (
+            "overlay_enabled",
+            "overlay_draft",
+            "overlay_match",
+            "overlay_deckbuild",
+            "overlay_only_when_mtga_active",
+        ):
+            value = bool(value)
         with self._lock:
             self._data[key] = value
             if save:
@@ -96,6 +122,58 @@ def clamp_voice_volume(value: Any, *, default: float = 0.85) -> float:
     except (TypeError, ValueError):
         return default
     return max(0.0, min(1.0, val))
+
+
+def clamp_overlay_opacity(value: Any, default: float = 0.92) -> float:
+    """Return a finite visual overlay opacity clamped to ``[0.50, 1.00]``."""
+    if isinstance(value, bool):
+        return float(default)
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(numeric):
+        return float(default)
+    return round(max(0.50, min(1.00, numeric)), 4)
+
+
+def normalize_overlay_draft_detail(value: Any, default: str = "compact") -> str:
+    """Return a valid draft overlay badge detail mode (``compact`` or ``detailed``)."""
+    val = str(value or default).strip().lower()
+    return val if val in ("compact", "detailed") else default
+
+
+def normalize_overlay_grid_layout(value: Any, default: str = "deck_right") -> str:
+    """Return a valid draft overlay grid preset (``deck_right`` or ``deck_bottom``)."""
+    val = str(value or default).strip().lower()
+    return val if val in ("deck_right", "deck_bottom") else default
+
+
+def normalize_overlay_grid_custom_rect(value: Any) -> list[float] | None:
+    """Validate an optional ``[nx, ny, nw, nh]`` normalized calibration rect."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    coords: list[float] = []
+    for item in value:
+        if isinstance(item, bool):
+            return None
+        try:
+            num = float(item)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(num):
+            return None
+        coords.append(num)
+    nx, ny, nw, nh = coords
+    if nw <= 0.0 or nh <= 0.0:
+        return None
+    nx = max(0.0, min(0.95, nx))
+    ny = max(0.0, min(0.95, ny))
+    nw = max(0.05, min(1.0 - nx, nw))
+    nh = max(0.05, min(1.0 - ny, nh))
+    return [round(nx, 4), round(ny, 4), round(nw, 4), round(nh, 4)]
 
 
 def reset_settings() -> None:

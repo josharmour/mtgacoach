@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import sys
 import threading
 import webbrowser
 from pathlib import Path
@@ -29,6 +31,7 @@ from arenamcp import __version__
 from arenamcp.debug_report import save_debug_report
 from arenamcp.desktop.settings_dialog import SettingsDialog
 from arenamcp.desktop.tts_manager import TtsManager
+from arenamcp.desktop.visual_overlay import VisualOverlaySettingsDialog, VisualOverlayWindow
 from arenamcp.llm_backend import create_backend
 from arenamcp.open_coach import OpenCoachSession
 from arenamcp.settings import get_settings
@@ -60,6 +63,7 @@ class MainWindow(QMainWindow):
     adviceArrived = Signal(str)
     stateUpdated = Signal(dict)
     statusUpdated = Signal(str)
+    overlayFrameArrived = Signal(dict)
 
     def __init__(self) -> None:
         super().__init__()
@@ -67,18 +71,24 @@ class MainWindow(QMainWindow):
         self.resize(560, 700)
 
         self._settings = get_settings()
+        self._visual_overlay_action: QAction | None = None
+        self._overlay_settings_dialog: VisualOverlaySettingsDialog | None = None
         self._tts = TtsManager(self)
         self._tts.statusLine.connect(lambda msg: self.statusBar().showMessage(msg, 5000))
         self._tts.errorLine.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
 
+        self.visual_overlay = VisualOverlayWindow(settings=self._settings)
+
         self.adviceArrived.connect(self._on_advice_ui)
         self.stateUpdated.connect(self._on_state_ui)
         self.statusUpdated.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+        self.overlayFrameArrived.connect(self.visual_overlay.set_frame)
 
         self._engine = OpenCoachSession(
             on_advice=self.adviceArrived.emit,
             on_state=self.stateUpdated.emit,
             on_status=self.statusUpdated.emit,
+            on_overlay=self.overlayFrameArrived.emit,
             log_path=str(self._settings.get("log_path") or "").strip() or None,
         )
 
@@ -89,12 +99,38 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F5"), self, activated=self._request_advice)
         QShortcut(QKeySequence("F10"), self, activated=self._engine.repeat_last_advice)
         QShortcut(QKeySequence("F12"), self, activated=self._save_debug_report)
+        self._overlay_f8_shortcut = QShortcut(QKeySequence("F8"), self, activated=self._toggle_visual_overlay)
+        self._overlay_f8_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        self._overlay_combo_shortcut = QShortcut(
+            QKeySequence("Ctrl+Shift+O"), self, activated=self._toggle_visual_overlay
+        )
+        self._overlay_combo_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
 
         if not os.environ.get("MTGACOACH_SKIP_ENGINE_START"):
             QTimer.singleShot(100, self._engine.start)
 
     def _build_menu(self) -> None:
         menu = self.menuBar()
+        mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
+
+        view = menu.addMenu("View")
+        visual_overlay_act = QAction("Visual Overlay\tF8", self)
+        visual_overlay_act.setCheckable(True)
+        visual_overlay_act.setChecked(bool(self._settings.get("overlay_enabled", True)))
+        visual_overlay_act.setToolTip(
+            f"Toggle click-through Visual Coaching Overlay over MTGA (F8 or {mod}+Shift+O)"
+        )
+        visual_overlay_act.toggled.connect(self._set_visual_overlay_enabled)
+        view.addAction(visual_overlay_act)
+        self._visual_overlay_action = visual_overlay_act
+
+        overlay_cfg_act = QAction("Visual Overlay Settings…", self)
+        overlay_cfg_act.setToolTip(
+            "Configure Visual Overlay modes, opacity, draft badge detail, and grid layout"
+        )
+        overlay_cfg_act.triggered.connect(self._open_visual_overlay_settings)
+        view.addAction(overlay_cfg_act)
+
         tools = menu.addMenu("Tools")
         adv = QAction("Get Advice Now\tF5", self)
         adv.triggered.connect(self._request_advice)
@@ -320,6 +356,44 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "Arena Detailed Logs", msg)
 
+    def _set_visual_overlay_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self._settings.set("overlay_enabled", flag)
+        if getattr(self, "visual_overlay", None) is not None:
+            self.visual_overlay.reload_settings()
+        if self._visual_overlay_action is not None and self._visual_overlay_action.isChecked() != flag:
+            self._visual_overlay_action.blockSignals(True)
+            self._visual_overlay_action.setChecked(flag)
+            self._visual_overlay_action.blockSignals(False)
+        self.statusBar().showMessage(
+            "Visual Overlay enabled" if flag else "Visual Overlay disabled",
+            4000,
+        )
+
+    def _toggle_visual_overlay(self) -> None:
+        next_state = not bool(self._settings.get("overlay_enabled", True))
+        self._set_visual_overlay_enabled(next_state)
+
+    def _on_visual_overlay_settings_changed(self) -> None:
+        enabled = bool(self._settings.get("overlay_enabled", True))
+        if getattr(self, "visual_overlay", None) is not None:
+            self.visual_overlay.reload_settings()
+        if self._visual_overlay_action is not None and self._visual_overlay_action.isChecked() != enabled:
+            self._visual_overlay_action.blockSignals(True)
+            self._visual_overlay_action.setChecked(enabled)
+            self._visual_overlay_action.blockSignals(False)
+
+    def _open_visual_overlay_settings(self) -> None:
+        if self._overlay_settings_dialog is None:
+            dlg = VisualOverlaySettingsDialog(settings_obj=self._settings, parent=self)
+            dlg.panel.settingsChanged.connect(self._on_visual_overlay_settings_changed)
+            self._overlay_settings_dialog = dlg
+        else:
+            self._overlay_settings_dialog.panel.sync_from_settings()
+        self._overlay_settings_dialog.show()
+        self._overlay_settings_dialog.raise_()
+        self._overlay_settings_dialog.activateWindow()
+
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self)
         if dlg.exec() == QDialog.Accepted:
@@ -328,9 +402,13 @@ class MainWindow(QMainWindow):
                 self._engine.set_advice_style(str(self._settings.get("advice_style", "quick") or "quick"))
             except Exception as exc:
                 self.statusBar().showMessage(str(exc), 6000)
+            self._on_visual_overlay_settings_changed()
             self._refresh_provider_chip()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "visual_overlay", None) is not None:
+            with contextlib.suppress(Exception):
+                self.visual_overlay.close()
         self._engine.stop()
         self._tts.shutdown()
         super().closeEvent(event)

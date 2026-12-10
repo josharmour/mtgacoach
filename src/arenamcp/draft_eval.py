@@ -12,6 +12,7 @@ This module contains the composite scoring logic for draft picks, combining:
 import logging
 from dataclasses import dataclass, field
 
+from arenamcp.draft_grades import compute_grade_and_z, format_grade_wr, normalize_grade
 from arenamcp.draftstats import ColorPairStats, DraftStatsCache
 from arenamcp.mtgadb import MTGADatabase
 from arenamcp.scryfall import ScryfallCache, ScryfallCard
@@ -70,6 +71,8 @@ class CardEvaluation:
     per_pair_scores: dict[str, float] = field(default_factory=dict)
     best_pair: str | None = None
     alsa: float | None = None
+    grade: str = ""
+    z_score: float | None = None
 
 
 def get_deck_colors(picked_cards: list[int], scryfall: ScryfallCache) -> set[str]:
@@ -581,13 +584,22 @@ def evaluate_pack(
 
         gih_wr = None
         alsa = None
+        grade = ""
+        z_score = None
         if set_code and draft_stats:
             stats = draft_stats.get_draft_rating(card_name, set_code)
-            if stats and stats.gih_wr:
+            if stats and stats.gih_wr is not None:
                 gih_wr = stats.gih_wr
                 alsa = stats.alsa
+                grade = normalize_grade(getattr(stats, "grade", ""))
+                z_score = getattr(stats, "z_score", None)
+                if not grade:
+                    grade, z_score = compute_grade_and_z(gih_wr)
                 base_score += gih_wr * 100
-                reasons.append(f"{int(gih_wr * 100)}% WR")
+                if grade:
+                    reasons.append(format_grade_wr(grade, gih_wr, style="full"))
+                else:
+                    reasons.append(f"{int(gih_wr * 100)}% WR")
 
         if alsa is not None and pick_depth >= 4:
             pick_num = (pick_depth % 14) + 1
@@ -714,6 +726,8 @@ def evaluate_pack(
                 per_pair_scores=per_pair,
                 best_pair=best_pair,
                 alsa=alsa,
+                grade=grade,
+                z_score=z_score,
             )
         )
 

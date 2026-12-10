@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -19,10 +20,12 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from arenamcp.desktop.visual_overlay import VisualOverlaySettingsWidget
 from arenamcp.kokoro_voices import KOKORO_VOICES
 from arenamcp.llm_backend import list_ollama_models
 from arenamcp.settings import get_settings
@@ -64,14 +67,23 @@ class SettingsDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Model & Voice Settings")
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(560)
+        self.resize(580, 720)
         self._settings = get_settings()
         self._download_worker: _ProDownloadWorker | None = None
         self._build_ui()
         self._load_values()
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setSpacing(10)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body = QWidget()
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 4, 0)
         root.setSpacing(10)
 
         # Provider choice
@@ -143,6 +155,14 @@ class SettingsDialog(QDialog):
         voice_form.addRow("Speed:", self.tts_speed)
         root.addWidget(voice_box)
 
+        # Visual Overlay settings
+        self.overlay_settings = VisualOverlaySettingsWidget(
+            settings_obj=self._settings,
+            parent=body,
+            auto_save=False,
+        )
+        root.addWidget(self.overlay_settings)
+
         # Optional Patreon custom model + Pro upgrade section
         patreon_box = QGroupBox("Optional Upgrade: Custom Fine-Tuned Magic Model (Patreon)")
         patreon_layout = QVBoxLayout(patreon_box)
@@ -180,6 +200,10 @@ class SettingsDialog(QDialog):
         upgrade_row.addStretch(1)
         patreon_layout.addLayout(upgrade_row)
         root.addWidget(patreon_box)
+        root.addStretch(1)
+
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
 
         # Dialog actions
         actions = QHBoxLayout()
@@ -191,7 +215,7 @@ class SettingsDialog(QDialog):
         save_btn.clicked.connect(self._save_and_close)
         actions.addWidget(cancel_btn)
         actions.addWidget(save_btn)
-        root.addLayout(actions)
+        outer.addLayout(actions)
 
     def _load_values(self) -> None:
         prov = str(self._settings.get("provider", "ollama")).lower()
@@ -222,6 +246,7 @@ class SettingsDialog(QDialog):
             self.tts_voice.setCurrentIndex(idx)
         self.tts_volume.setValue(float(self._settings.get("tts_volume", 0.85)))
         self.tts_speed.setValue(float(self._settings.get("tts_speed", 1.05)))
+        self.overlay_settings.sync_from_settings()
 
     def _detect_ollama(self) -> None:
         models = list_ollama_models(self.ollama_url.text().strip())
@@ -339,6 +364,7 @@ class SettingsDialog(QDialog):
         self._settings.set("tts_enabled", self.tts_enabled.isChecked(), save=False)
         voice_id = self.tts_voice.currentData() or "am_fenrir"
         self._settings.set("tts_voice", str(voice_id), save=False)
+        self.overlay_settings.save_to_settings(save=False)
         self._settings.set("tts_volume", float(self.tts_volume.value()), save=False)
         self._settings.set("tts_speed", float(self.tts_speed.value()), save=True)
         self.accept()

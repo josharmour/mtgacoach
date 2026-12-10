@@ -11,6 +11,7 @@ from typing import Any
 import requests
 
 from arenamcp.cache_utils import FileCache
+from arenamcp.draft_grades import grade_rows
 from arenamcp.limited_formats import (  # noqa: F401  (re-exported)
     alchemy_expansion,
     draft_format_from_event,
@@ -188,6 +189,10 @@ def _merge_hosted_onto_existing(
             for field in _EXTRA_RATING_FIELDS:
                 if out.get(field) is None and erow.get(field) is not None:
                     out[field] = erow[field]
+            if not out.get("grade") and erow.get("grade"):
+                out["grade"] = erow["grade"]
+            if out.get("z_score") is None and erow.get("z_score") is not None:
+                out["z_score"] = erow["z_score"]
         merged.append(out)
 
     for row in existing_rows:
@@ -217,6 +222,8 @@ class DraftStats:
     alsa: float | None  # Average Last Seen At
     iwd: float | None  # Improvement When Drawn
     games_in_hand: int  # Sample size for GIH WR
+    grade: str = ""  # Canonical A+..F letter grade ("" when unrated)
+    z_score: float | None = None  # Within-set GIH WR z-score
 
 
 @dataclass
@@ -412,8 +419,9 @@ class DraftStatsCache:
         - drawn_improvement_win_rate: IWD (Improvement When Drawn)
         """
         result: dict[str, DraftStats] = {}
+        computed_grades = grade_rows(cards_data)
 
-        for card in cards_data:
+        for card, (grade, z_score) in zip(cards_data, computed_grades, strict=True):
             name = card.get("name", "").strip()
             if not name:
                 continue
@@ -431,6 +439,8 @@ class DraftStatsCache:
                 alsa=alsa,
                 iwd=iwd,
                 games_in_hand=games_in_hand,
+                grade=grade,
+                z_score=z_score,
             )
 
             result[name.lower()] = stats

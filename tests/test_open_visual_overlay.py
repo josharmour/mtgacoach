@@ -1,0 +1,949 @@
+"""End-to-end regression tests for MTGA Coach Open Visual Coaching Overlay.
+
+Covers:
+- Draft grid overlay (immediate 17Lands A+..F grades + GIH WR, Coach #1/#2 pick
+  updates, PickTwo dual rings, graded draft commentary, clear on leave)
+- Match Board Callout Strip + hand-slot indicators (manual advice & Q&A,
+  auto-clear on turn/phase/decision advance or match end)
+- Post-Draft & Sealed Deckbuilder Add/Cut Checklist & basic land delta bar
+  (live DeckSubmit updates until 40/40 Ready, clear on leave)
+- Cross-platform window tracking (multi-account "MTGA - ", self-PID & third-party
+  exclusion, macOS windowed title-bar inset vs fullscreen) and OS click-through
+  with strict cocoa QPA guard
+- Persistent overlay settings, MainWindow View menu & F8/Ctrl+Shift+O hotkeys,
+  and SettingsDialog Save/Cancel semantics
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from arenamcp.card_db import CardInfo
+from arenamcp.draftstats import DraftStats
+from arenamcp.llm_backend import LLMBackend
+from arenamcp.open_coach import OpenCoachSession
+from arenamcp.settings import (
+    SettingsManager,
+    clamp_overlay_opacity,
+    normalize_overlay_draft_detail,
+    normalize_overlay_grid_custom_rect,
+    normalize_overlay_grid_layout,
+    reset_settings,
+)
+
+PySide6 = pytest.importorskip("PySide6")
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from arenamcp.desktop import window_tracking as wt  # noqa: E402
+from arenamcp.desktop.main_window import MainWindow  # noqa: E402
+from arenamcp.desktop.settings_dialog import SettingsDialog  # noqa: E402
+from arenamcp.desktop.visual_overlay import VisualOverlayWindow  # noqa: E402
+
+
+def _qapp() -> QApplication:
+    return QApplication.instance() or QApplication([])
+
+
+def _count_non_bg_pixels(image, bg: QColor) -> int:
+    bg_rgb = bg.rgb()
+    changed = 0
+    for y in range(0, image.height(), 4):
+        for x in range(0, image.width(), 4):
+            if image.pixel(x, y) != bg_rgb:
+                changed += 1
+    return changed
+
+
+class _StaticLLM(LLMBackend):
+    def __init__(self, response: str) -> None:
+        super().__init__(base_url="http://localhost:11434/v1", model="qwen3:8b")
+        self._response = response
+
+    def complete(self, *args: Any, **kwargs: Any) -> str:
+        return self._response
+
+
+class _DictCardDB:
+    def __init__(self, cards: dict[int, CardInfo]) -> None:
+        self._cards = cards
+
+    def get_card_by_arena_id(self, grp_id: int) -> CardInfo | None:
+        return self._cards.get(grp_id)
+
+    def get_ability_text(self, grp_id: int) -> str:
+        return ""
+
+
+class _DictDraftStats:
+    def __init__(self, stats_by_name: dict[str, DraftStats], pairs: dict[str, Any] | None = None) -> None:
+        self._stats = stats_by_name
+        self._pairs = pairs or {}
+
+    def get_draft_rating(self, name: str, set_code: str) -> DraftStats | None:
+        return self._stats.get(name)
+
+    def get_color_pair_stats(self, set_code: str) -> dict[str, Any] | None:
+        return self._pairs or None
+
+
+# ---------------------------------------------------------------------------
+# 1. Open Draft Grid Overlay + Graded Commentary
+# ---------------------------------------------------------------------------
+
+
+def test_open_draft_overlay_emits_instant_grid_then_pick_and_cites_grade(monkeypatch, tmp_path: Path) -> None:
+    sm = SettingsManager(tmp_path / "settings.json")
+    sm.set("overlay_grid_layout", "deck_right")
+    monkeypatch.setattr("arenamcp.open_coach.get_settings", lambda: sm)
+
+    cards = {
+        7001: CardInfo(
+            name="Cha'DIch Investigator",
+            type_line="Creature — Alien Detective",
+            mana_cost="{1}{B}{R}",
+            oracle_text="Menace. When Cha'DIch Investigator enters, draw a card.",
+            colors=["B", "R"],
+        ),
+        7002: CardInfo(
+            name="Planetary Patrol",
+            type_line="Creature — Human Soldier",
+            mana_cost="{2}{W}",
+            oracle_text="Vigilance",
+            colors=["W"],
+        ),
+        7003: CardInfo(
+            name="Rusty Relic",
+            type_line="Artifact",
+            mana_cost="{3}",
+            oracle_text="{T}: Add {C}.",
+            colors=[],
+        ),
+    }
+    stats = {
+        "Cha'DIch Investigator": DraftStats(
+            name="Cha'DIch Investigator",
+            set_code="TRK",
+            gih_wr=0.585,
+            alsa=3.2,
+            iwd=0.048,
+            games_in_hand=9000,
+            grade="B+",
+            z_score=1.0,
+        ),
+        "Planetary Patrol": DraftStats(
+            name="Planetary Patrol",
+            set_code="TRK",
+            gih_wr=0.556,
+            alsa=5.4,
+            iwd=0.012,
+            games_in_hand=8000,
+            grade="B-",
+            z_score=0.25,
+        ),
+        "Rusty Relic": DraftStats(
+            name="Rusty Relic",
+            set_code="TRK",
+            gih_wr=0.491,
+            alsa=10.5,
+            iwd=-0.031,
+            games_in_hand=4000,
+            grade="D",
+            z_score=-1.6,
+        ),
+    }
+
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    advice_seen: list[str] = []
+    frames_seen: list[dict[str, Any]] = []
+    llm_saw_initial_frame: list[bool] = []
+
+    class _CheckingBackend(_StaticLLM):
+        def complete(self, *args: Any, **kwargs: Any) -> str:
+            # Verify instant grid frame was already emitted BEFORE LLM responds
+            llm_saw_initial_frame.append(
+                len(frames_seen) >= 1
+                and frames_seen[-1]["mode"] == "draft"
+                and frames_seen[-1]["geometry_source"] == "grid"
+            )
+            return json.dumps(
+                {
+                    "picks": [{"grp_id": 7001, "reason": "Strong Rakdos threat with card draw."}],
+                    "plan": "Draft aggressive BR Rakdos.",
+                    "lane": "BR",
+                    "needs": ["2-drops"],
+                    "alternative": {"grp_id": 7002, "reason": "Off-color white creature."},
+                }
+            )
+
+    session = OpenCoachSession(
+        on_advice=advice_seen.append,
+        on_overlay=frames_seen.append,
+        backend=_CheckingBackend(""),
+    )
+    session._draft_stats_cache = _DictDraftStats(stats)
+
+    spoken = session._advise_draft_pack(
+        {
+            "event_name": "QuickDraft_TRK_20261209",
+            "set_code": "TRK",
+            "pack_number": 1,
+            "pick_number": 2,
+            "picks_per_pack": 1,
+            "cards_in_pack": [7003, 7001, 7002],  # intentionally unsorted to verify Arena pack slot order
+            "picked_cards": [],
+        }
+    )
+
+    assert llm_saw_initial_frame == [True]
+    assert len(frames_seen) >= 2
+
+    initial_frame = frames_seen[0]
+    assert initial_frame["mode"] == "draft"
+    assert initial_frame["geometry_source"] == "grid"
+    assert [b["grp_id"] for b in initial_frame["draft_badges"]] == [7003, 7001, 7002]
+    assert all(b["rect"] is not None for b in initial_frame["draft_badges"])
+
+    final_frame = frames_seen[-1]
+    assert final_frame["mode"] == "draft"
+    assert final_frame["geometry_source"] == "grid"
+    by_gid = {b["grp_id"]: b for b in final_frame["draft_badges"]}
+    assert by_gid[7001]["grade"] == "B+"
+    assert by_gid[7001]["gih_wr"] == pytest.approx(0.585)
+    assert by_gid[7001]["is_recommended"] is True
+    assert by_gid[7001]["rank"] == 1
+    assert by_gid[7001]["pick_badge"] == "BEST PICK"
+    assert by_gid[7002]["rank"] == 2
+    assert by_gid[7003]["grade"] == "D"
+    assert "Cha'DIch Investigator" in final_frame["banner"]["title"]
+    assert "B+" in final_frame["banner"]["title"]
+
+    # Commentary cites actual grade & GIH WR instead of generic 17Lands phrasing
+    assert "B+" in spoken
+    assert "58.5%" in spoken
+    assert "on 17Lands data" not in spoken
+    assert advice_seen == [spoken]
+
+    # PickTwoDraft dual rings
+    frames_seen.clear()
+    session._advise_draft_pack(
+        {
+            "event_name": "PickTwoDraft_TRK_20261209",
+            "set_code": "TRK",
+            "pack_number": 1,
+            "pick_number": 1,
+            "picks_per_pack": 2,
+            "cards_in_pack": [7001, 7002, 7003],
+            "picked_cards": [],
+        }
+    )
+    pick_two_frame = frames_seen[-1]
+    rec_badges = [b for b in pick_two_frame["draft_badges"] if b["is_recommended"]]
+    assert len(rec_badges) == 2
+    assert {b["pick_badge"] for b in rec_badges} == {"PICK #1", "PICK #2"}
+
+    # Leaving draft clears overlay
+    session._was_draft_active = True
+    session.draft_state.is_active = False
+    session.draft_state.cards_in_pack = []
+    session._maybe_handle_draft_updates()
+    assert frames_seen[-1]["mode"] == "none"
+
+
+def test_visual_overlay_renders_draft_match_and_deckbuild_offscreen(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    _qapp()
+    sm = SettingsManager(tmp_path / "settings.json")
+    win = VisualOverlayWindow(settings=sm)
+    bg = QColor.fromRgb(18, 22, 28, 255)
+
+    # Draft compact & detailed + 3x5 vs 2x7 live reflow
+    draft_frame = {
+        "mode": "draft",
+        "seq": 1,
+        "geometry_source": "grid",
+        "banner": {
+            "title": "TRK P1P2 · Best: Bolt (A · 62.1%)",
+            "subtitle": "BR · Alt: Bear (C+)",
+            "accent": "gold",
+        },
+        "draft_badges": [
+            {
+                "grp_id": 1,
+                "slot_index": 0,
+                "name": "Bolt",
+                "grade": "A",
+                "gih_wr": 0.621,
+                "alsa": 2.1,
+                "iwd": 0.06,
+                "role_tag": "Removal",
+                "rank": 1,
+                "is_recommended": True,
+                "pick_badge": "BEST PICK",
+                "lane_fit": "on_color",
+                "rect": {"nx": 0.15, "ny": 0.20, "nw": 0.10, "nh": 0.20},
+            },
+            {
+                "grp_id": 2,
+                "slot_index": 1,
+                "name": "Bear",
+                "grade": "C+",
+                "gih_wr": 0.545,
+                "alsa": 6.4,
+                "iwd": 0.01,
+                "role_tag": "Curve",
+                "rank": 2,
+                "is_recommended": False,
+                "pick_badge": "#2",
+                "lane_fit": "off_color",
+                "rect": {"nx": 0.27, "ny": 0.20, "nw": 0.10, "nh": 0.20},
+            },
+        ],
+    }
+    win.set_frame(draft_frame)
+    img_right = win.render_to_image(1280, 720, background_color=bg)
+    assert _count_non_bg_pixels(img_right, bg) > 200
+
+    sm.set("overlay_draft_detail", "detailed")
+    sm.set("overlay_grid_layout", "deck_bottom")
+    win.reload_settings()
+    img_bottom = win.render_to_image(1280, 720, background_color=bg)
+    assert _count_non_bg_pixels(img_bottom, bg) > 200
+    assert img_bottom != img_right
+
+    # Match Callout Strip + hand-slot indicator bar
+    match_frame = {
+        "mode": "match",
+        "seq": 2,
+        "geometry_source": "callout",
+        "match_callouts": [
+            {"kind": "cast", "card": "Lightning Strike", "target": "Sheoldred", "detail": "3 dmg"}
+        ],
+        "match_highlights": [
+            {
+                "instance_id": 101,
+                "grp_id": 1001,
+                "name": "Lightning Strike",
+                "zone": "Hand",
+                "role": "play",
+                "label": "CAST",
+                "source": "coach",
+                "hand_index": 1,
+                "hand_total": 4,
+                "rect": None,
+            }
+        ],
+        "match_arrows": [],
+    }
+    win.set_frame(match_frame)
+    img_match = win.render_to_image(1280, 720, background_color=bg)
+    assert _count_non_bg_pixels(img_match, bg) > 150
+
+    # Deckbuilder Add/Cut Checklist & basic land bar
+    deck_frame = {
+        "mode": "deckbuild",
+        "seq": 3,
+        "geometry_source": "callout",
+        "deckbuild_badges": [
+            {
+                "grp_id": 7001,
+                "name": "Cha'DIch Investigator",
+                "action": "add",
+                "delta": 1,
+                "zone": "sideboard",
+                "grade": "B+",
+                "gih_wr": 0.585,
+                "reason": "",
+                "rect": None,
+            },
+            {
+                "grp_id": 7003,
+                "name": "Rusty Relic",
+                "action": "cut",
+                "delta": -1,
+                "zone": "main_deck",
+                "grade": "D",
+                "gih_wr": 0.491,
+                "reason": "off-color",
+                "rect": None,
+            },
+        ],
+        "deckbuild_summary": {
+            "event": "QuickDraft_TRK",
+            "archetype": "BR Rakdos",
+            "current_total": 37,
+            "target_total": 40,
+            "to_add": 4,
+            "to_cut": 1,
+            "land_deltas": [
+                {"name": "Mountain", "current": 7, "target": 9},
+                {"name": "Swamp", "current": 8, "target": 8},
+            ],
+            "selected_option": 0,
+            "option_labels": ["Recommended: BR (17 basics)"],
+        },
+    }
+    win.set_frame(deck_frame)
+    img_deck = win.render_to_image(1280, 720, background_color=bg)
+    assert _count_non_bg_pixels(img_deck, bg) > 250
+    win.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Open Match Callout Strip + Hand-Slot Markers + Auto-Clear
+# ---------------------------------------------------------------------------
+
+
+def _gre_turn_chunk(turn_number: int, phase: str, *, pending_decision: bool = False) -> str:
+    messages: list[dict[str, Any]] = [
+        {
+            "type": "GREMessageType_GameStateMessage",
+            "systemSeatIds": [1],
+            "gameStateMessage": {
+                "gameStateId": turn_number * 10,
+                "players": [
+                    {"systemSeatNumber": 1, "lifeTotal": 18},
+                    {"systemSeatNumber": 2, "lifeTotal": 14},
+                ],
+                "turnInfo": {
+                    "turnNumber": turn_number,
+                    "activePlayer": 1,
+                    "priorityPlayer": 1,
+                    "phase": phase,
+                },
+                "zones": [
+                    {
+                        "zoneId": 10,
+                        "type": "ZoneType_Hand",
+                        "ownerSeatId": 1,
+                        "objectInstanceIds": [101, 102],
+                    },
+                    {"zoneId": 20, "type": "ZoneType_Battlefield", "objectInstanceIds": [201]},
+                ],
+                "gameObjects": [
+                    {"instanceId": 101, "grpId": 1001, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+                    {"instanceId": 102, "grpId": 1002, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+                    {
+                        "instanceId": 201,
+                        "grpId": 1003,
+                        "ownerSeatId": 2,
+                        "controllerSeatId": 2,
+                        "zoneId": 20,
+                        "power": {"value": 4},
+                        "toughness": {"value": 5},
+                    },
+                ],
+            },
+        }
+    ]
+    if pending_decision:
+        messages.append(
+            {
+                "type": "GREMessageType_ActionsAvailableReq",
+                "systemSeatIds": [1],
+                "actionsAvailableReq": {"actions": []},
+            }
+        )
+    return (
+        "[UnityCrossThreadLogger]GreToClientEvent\n"
+        + json.dumps({"greToClientEvent": {"greToClientMessages": messages}})
+        + "\n"
+    )
+
+
+def test_open_match_overlay_callouts_hand_slots_and_auto_clear(monkeypatch) -> None:
+    cards = {
+        1001: CardInfo(
+            name="Mountain", type_line="Basic Land — Mountain", mana_cost="", oracle_text="{T}: Add {R}."
+        ),
+        1002: CardInfo(
+            name="Lightning Strike",
+            type_line="Instant",
+            mana_cost="{1}{R}",
+            oracle_text="Lightning Strike deals 3 damage to any target.",
+        ),
+        1003: CardInfo(
+            name="Sheoldred, the Apocalypse",
+            type_line="Legendary Creature — Phyrexian Praetor",
+            mana_cost="{2}{B}{B}",
+            oracle_text="Deathtouch",
+        ),
+    }
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(
+        on_overlay=frames.append,
+        backend=_StaticLLM("Cast Lightning Strike targeting Sheoldred, the Apocalypse."),
+    )
+    monkeypatch.setattr(session.trigger_detector, "check_triggers", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        session.coach,
+        "get_advice",
+        lambda *args, **kwargs: "Cast Lightning Strike targeting Sheoldred, the Apocalypse.",
+    )
+
+    room_chunk = (
+        "[UnityCrossThreadLogger]MatchGameRoomStateChangedEvent\n"
+        + json.dumps(
+            {
+                "matchGameRoomStateChangedEvent": {
+                    "gameRoomInfo": {
+                        "gameRoomConfig": {
+                            "matchId": "match-overlay-1",
+                            "reservedPlayers": [
+                                {"systemSeatId": 1, "playerName": "You"},
+                                {"systemSeatId": 2, "playerName": "Opp"},
+                            ],
+                        }
+                    }
+                }
+            }
+        )
+        + "\n"
+    )
+    session._on_log_chunk(room_chunk + _gre_turn_chunk(3, "Phase_Main1"))
+
+    # Manual advice emits match overlay with callout + hand_index/hand_total
+    session.request_advice(force=True)
+    match_frames = [f for f in frames if f["mode"] == "match"]
+    assert len(match_frames) == 1
+    mf = match_frames[0]
+    assert mf["geometry_source"] == "callout"
+    assert any(c["card"] == "Lightning Strike" for c in mf["match_callouts"])
+    hl_strike = next(h for h in mf["match_highlights"] if h["name"] == "Lightning Strike")
+    assert hl_strike["source"] == "coach"
+    assert hl_strike["hand_index"] == 1
+    assert hl_strike["hand_total"] == 2
+
+    # Advancing phase automatically clears match overlay
+    session._on_log_chunk(_gre_turn_chunk(3, "Phase_Combat"))
+    assert frames[-1]["mode"] == "none"
+
+    # Interactive Q&A also emits match callouts, and match completion clears it
+    session.ask_question("Should I play Mountain?")
+    assert frames[-1]["mode"] == "match"
+    end_chunk = (
+        "[UnityCrossThreadLogger]MatchGameRoomStateChangedEvent\n"
+        + json.dumps(
+            {
+                "matchGameRoomStateChangedEvent": {
+                    "gameRoomInfo": {
+                        "stateType": "MatchGameRoomStateType_MatchCompleted",
+                        "gameRoomConfig": {"matchId": "match-overlay-1"},
+                    }
+                }
+            }
+        )
+        + "\n"
+    )
+    session._on_log_chunk(end_chunk)
+    assert frames[-1]["mode"] == "none"
+
+
+# ---------------------------------------------------------------------------
+# 3. Open Post-Draft & Sealed Deckbuilder Overlay + Live DeckSubmit Updates
+# ---------------------------------------------------------------------------
+
+
+def _build_synthetic_limited_pool() -> tuple[dict[int, CardInfo], list[int]]:
+    cards: dict[int, CardInfo] = {
+        9901: CardInfo(
+            name="Mountain", type_line="Basic Land — Mountain", mana_cost="", oracle_text="{T}: Add {R}."
+        ),
+        9902: CardInfo(
+            name="Swamp", type_line="Basic Land — Swamp", mana_cost="", oracle_text="{T}: Add {B}."
+        ),
+        9903: CardInfo(
+            name="Island", type_line="Basic Land — Island", mana_cost="", oracle_text="{T}: Add {U}."
+        ),
+    }
+    pool_ids: list[int] = []
+    # 13 Red creatures/spells + 12 Black creatures/spells + 8 off-color Blue cards = 33 nonbasic pool
+    for i in range(13):
+        gid = 8000 + i
+        cards[gid] = CardInfo(
+            name=f"Red Raider {i + 1}",
+            type_line="Creature — Goblin" if i < 10 else "Instant",
+            mana_cost="{1}{R}" if i < 6 else "{2}{R}",
+            oracle_text="Haste" if i < 10 else "Deal 3 damage to target creature.",
+            colors=["R"],
+        )
+        pool_ids.append(gid)
+    for i in range(12):
+        gid = 8100 + i
+        cards[gid] = CardInfo(
+            name=f"Black Stalker {i + 1}",
+            type_line="Creature — Rogue" if i < 9 else "Instant",
+            mana_cost="{1}{B}" if i < 5 else "{2}{B}",
+            oracle_text="Menace" if i < 9 else "Destroy target creature.",
+            colors=["B"],
+        )
+        pool_ids.append(gid)
+    for i in range(8):
+        gid = 8200 + i
+        cards[gid] = CardInfo(
+            name=f"Offcolor Crab {i + 1}",
+            type_line="Creature — Crab",
+            mana_cost="{3}{U}",
+            oracle_text="Defender",
+            colors=["U"],
+        )
+        pool_ids.append(gid)
+    return cards, pool_ids
+
+
+def test_open_deckbuilder_overlay_post_draft_live_decksubmit_and_clear(monkeypatch) -> None:
+    cards, pool_ids = _build_synthetic_limited_pool()
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(
+        on_overlay=frames.append,
+        backend=_StaticLLM("[BACKEND ERROR] offline"),
+    )
+    session._draft_stats_cache = _DictDraftStats({})
+    session.draft_state.is_building = True
+
+    # Start with partial deck: first 10 recommended + 1 off-color card + 6 Mountain + 1 Island
+    session.draft_state.editor_main_deck = {8000: 1, 8001: 1, 8200: 1, 9901: 6, 9903: 1}
+    session._advise_limited_build(pool_ids, "TRK", "QuickDraft_TRK_20261209")
+
+    deck_frames = [f for f in frames if f["mode"] == "deckbuild"]
+    assert len(deck_frames) == 1
+    first = deck_frames[0]
+    assert first["geometry_source"] == "callout"
+    summary = first["deckbuild_summary"]
+    assert summary["current_total"] == 10
+    assert summary["target_total"] == 40
+    assert summary["to_add"] > 0
+    assert summary["to_cut"] >= 2  # off-color Blue card + Island
+    actions = {b["action"] for b in first["deckbuild_badges"]}
+    assert {"add", "cut"} <= actions
+
+    # Now send a live DeckSubmit matching the exact recommended 40-card build
+    rec_state = session._active_limited_build
+    assert rec_state is not None
+    basic_gid_by_color = {"R": 9901, "B": 9902, "U": 9903}
+    full_main: list[dict[str, int]] = [
+        {"cardId": gid, "quantity": cnt} for gid, cnt in rec_state["recommended_main"].items()
+    ]
+    for col, cnt in rec_state["recommended_lands"].items():
+        gid = basic_gid_by_color.get(col)
+        if gid and cnt > 0:
+            full_main.append({"cardId": gid, "quantity": cnt})
+
+    submit_chunk = (
+        "[UnityCrossThreadLogger]DeckSubmit\n"
+        + json.dumps({"Deck": {"MainDeck": full_main, "Sideboard": []}})
+        + "\n"
+    )
+    session._on_log_chunk(submit_chunk)
+
+    updated = frames[-1]
+    assert updated["mode"] == "deckbuild"
+    assert updated["deckbuild_summary"]["current_total"] == 40
+    assert updated["deckbuild_summary"]["to_add"] == 0
+    assert updated["deckbuild_summary"]["to_cut"] == 0
+    assert "Ready" in updated["banner"]["title"]
+
+    # Leaving deckbuilding clears the deckbuild overlay
+    session.draft_state.is_building = False
+    session._was_deckbuilding = True
+    session._maybe_handle_draft_updates()
+    assert frames[-1]["mode"] == "none"
+
+
+def test_open_sealed_pool_emits_deckbuilder_overlay(monkeypatch) -> None:
+    cards, pool_ids = _build_synthetic_limited_pool()
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    advice: list[str] = []
+    session = OpenCoachSession(
+        on_advice=advice.append,
+        on_overlay=frames.append,
+        backend=_StaticLLM("[BACKEND ERROR] offline"),
+    )
+    session._draft_stats_cache = _DictDraftStats({})
+    session.draft_state.is_sealed = True
+
+    spoken = session._advise_sealed_pool(pool_ids, "TRK", "Sealed_TRK_20261209")
+    assert spoken
+    assert any(a.startswith("Sealed pool:") for a in advice)
+    assert frames[-1]["mode"] == "deckbuild"
+    assert frames[-1]["geometry_source"] == "callout"
+    assert frames[-1]["deckbuild_summary"]["target_total"] == 40
+
+
+# ---------------------------------------------------------------------------
+# 4. Window Tracking, OS Click-Through (Cocoa Guard), Auto-Hide & Timer
+# ---------------------------------------------------------------------------
+
+
+def test_window_tracking_multi_account_exclusions_and_cocoa_guard(monkeypatch) -> None:
+    wt.clear_cache()
+    own_pid = os.getpid()
+
+    # Exact match beats prefix; self-PID, MTGA Coach, and MTGA_Draft_Tool are rejected
+    assert wt._match_window_priority("MTGA") == 2
+    assert wt._match_window_priority("MTGA - Account 2") == 1
+    assert wt._match_window_priority("MTGA Coach Open") == 0
+    assert wt._match_window_priority("MTGA_Draft_Tool") == 0
+
+    fake_windows = [
+        {
+            "kCGWindowOwnerPID": own_pid,
+            "kCGWindowLayer": 0,
+            "kCGWindowOwnerName": "MTGA",
+            "kCGWindowName": "MTGA",
+            "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1200, "Height": 800},
+        },
+        {
+            "kCGWindowOwnerPID": own_pid + 10,
+            "kCGWindowLayer": 0,
+            "kCGWindowOwnerName": "MTGA_Draft_Tool",
+            "kCGWindowName": "MTGA_Draft_Tool",
+            "kCGWindowBounds": {"X": 10, "Y": 10, "Width": 900, "Height": 700},
+        },
+        {
+            "kCGWindowOwnerPID": own_pid + 20,
+            "kCGWindowLayer": 0,
+            "kCGWindowOwnerName": "MTGA - Account 2",
+            "kCGWindowName": "MTGA - Account 2",
+            "kCGWindowBounds": {"X": 100, "Y": 50, "Width": 1600, "Height": 928},
+        },
+    ]
+
+    class _FakeQuartz:
+        kCGWindowListOptionOnScreenOnly = 1
+        kCGNullWindowID = 0
+
+        @staticmethod
+        def CGWindowListCopyWindowInfo(_opt: int, _wid: int) -> list[dict[str, Any]]:
+            return fake_windows
+
+        @staticmethod
+        def CGMainDisplayID() -> int:
+            return 1
+
+        @staticmethod
+        def CGDisplayBounds(_disp: int) -> Any:
+            return types.SimpleNamespace(
+                origin=types.SimpleNamespace(x=0, y=0),
+                size=types.SimpleNamespace(width=2560, height=1440),
+            )
+
+    monkeypatch.setattr(wt, "_platform", lambda: "darwin")
+    monkeypatch.setattr(wt, "_load_quartz", lambda: _FakeQuartz)
+
+    assert wt.get_mtga_window_rect() == (100, 50, 1600, 928)
+    # Windowed mode subtracts 28 pt titlebar
+    assert wt.get_mtga_client_rect() == (100, 78, 1600, 900)
+
+    # Fullscreen display-bounds match keeps full rect with zero inset
+    wt.clear_cache()
+    fake_windows[-1]["kCGWindowBounds"] = {"X": 0, "Y": 0, "Width": 2560, "Height": 1440}
+    assert wt.get_mtga_client_rect() == (0, 0, 2560, 1440)
+
+    # HiDPI physical-to-logical conversion scales Win32/Linux physical px by DPR, leaves macOS intact
+    fake_screen = types.SimpleNamespace(
+        geometry=lambda: types.SimpleNamespace(
+            x=lambda: 0, y=lambda: 0, width=lambda: 1920, height=lambda: 1080
+        ),
+        devicePixelRatio=lambda: 1.5,
+    )
+    assert wt.physical_rect_to_logical((150, 300, 1920, 1080), platform="win32", screens=[fake_screen]) == (
+        100,
+        200,
+        1280,
+        720,
+    )
+    assert wt.physical_rect_to_logical((150, 300, 1920, 1080), platform="darwin", screens=[fake_screen]) == (
+        150,
+        300,
+        1920,
+        1080,
+    )
+
+    # Strict cocoa QPA guard: under offscreen QPA, darwin click-through MUST NOT call objc
+    monkeypatch.setattr(wt, "_qt_platform_name", lambda: "offscreen")
+    called_objc = False
+
+    def _boom_import(*_a: Any, **_kw: Any) -> Any:
+        nonlocal called_objc
+        called_objc = True
+        raise AssertionError("objc must never be touched on offscreen QPA")
+
+    monkeypatch.setitem(sys.modules, "objc", types.SimpleNamespace(objc_object=_boom_import))
+    _qapp()
+    overlay = VisualOverlayWindow()
+    assert wt.apply_click_through(overlay) is False
+    assert called_objc is False
+    assert bool(overlay.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+    assert bool(overlay.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+    assert overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    overlay.close()
+    wt.clear_cache()
+
+
+def test_visual_overlay_auto_hide_ttl_and_adaptive_timer(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    _qapp()
+    sm = SettingsManager(tmp_path / "settings.json")
+    overlay = VisualOverlayWindow(settings=sm)
+
+    rect_state = {"rect": (10, 20, 1280, 720), "fg": True}
+    monkeypatch.setattr(
+        "arenamcp.desktop.visual_overlay.get_mtga_client_rect",
+        lambda *_a, **_kw: rect_state["rect"],
+    )
+    monkeypatch.setattr(
+        "arenamcp.desktop.visual_overlay.is_mtga_or_coach_foreground",
+        lambda *_a, **_kw: rect_state["fg"],
+    )
+
+    overlay.set_frame(
+        {
+            "mode": "match",
+            "seq": 1,
+            "expires_at": time.time() + 30.0,
+            "match_callouts": [{"kind": "cast", "card": "Bolt"}],
+        }
+    )
+    assert overlay.should_be_visible() is True
+    # Initial placement moved from None -> rect, so timer accelerates to 20 Hz (50 ms)
+    assert overlay.tracking_interval_ms == VisualOverlayWindow._POLL_MOVING_MS
+
+    # Backgrounding MTGA auto-hides the overlay
+    rect_state["fg"] = False
+    assert overlay.should_be_visible() is False
+
+    # Closing/minimizing MTGA stops tracking timer completely
+    rect_state["rect"] = None
+    overlay._poll_window_tracking()
+    assert overlay.is_tracking_active is False
+
+    # Expired TTL frame is never visible
+    rect_state["rect"] = (10, 20, 1280, 720)
+    rect_state["fg"] = True
+    overlay.set_frame({"mode": "match", "seq": 2, "expires_at": time.time() - 5.0})
+    assert overlay.should_be_visible() is False
+    overlay.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Settings Persistence, MainWindow View Toggle/Hotkeys & SettingsDialog
+# ---------------------------------------------------------------------------
+
+
+def test_overlay_settings_persistence_and_normalization(tmp_path: Path) -> None:
+    assert clamp_overlay_opacity(0.2) == 0.5
+    assert clamp_overlay_opacity(1.5) == 1.0
+    assert clamp_overlay_opacity("bad") == 0.92
+    assert normalize_overlay_draft_detail("DETAILED") == "detailed"
+    assert normalize_overlay_draft_detail("bogus") == "compact"
+    assert normalize_overlay_grid_layout("deck_bottom") == "deck_bottom"
+    assert normalize_overlay_grid_layout("invalid") == "deck_right"
+    assert normalize_overlay_grid_custom_rect([0.1, 0.2, 0.5, 0.6]) == [0.1, 0.2, 0.5, 0.6]
+    assert normalize_overlay_grid_custom_rect([0.1, 0.2]) is None
+
+    path = tmp_path / "settings.json"
+    sm = SettingsManager(path)
+    sm.set("overlay_enabled", False, save=False)
+    sm.set("overlay_draft", True, save=False)
+    sm.set("overlay_match", False, save=False)
+    sm.set("overlay_deckbuild", True, save=False)
+    sm.set("overlay_only_when_mtga_active", False, save=False)
+    sm.set("overlay_opacity", 0.78, save=False)
+    sm.set("overlay_draft_detail", "detailed", save=False)
+    sm.set("overlay_grid_layout", "deck_bottom", save=False)
+    sm.set("overlay_grid_custom_rect", [0.12, 0.18, 0.62, 0.64], save=True)
+
+    reloaded = SettingsManager(path)
+    assert reloaded.get("overlay_enabled") is False
+    assert reloaded.get("overlay_draft") is True
+    assert reloaded.get("overlay_match") is False
+    assert reloaded.get("overlay_deckbuild") is True
+    assert reloaded.get("overlay_only_when_mtga_active") is False
+    assert reloaded.get("overlay_opacity") == pytest.approx(0.78)
+    assert reloaded.get("overlay_draft_detail") == "detailed"
+    assert reloaded.get("overlay_grid_layout") == "deck_bottom"
+    assert reloaded.get("overlay_grid_custom_rect") == [0.12, 0.18, 0.62, 0.64]
+
+
+def test_main_window_and_settings_dialog_overlay_controls(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("MTGACOACH_SKIP_ENGINE_START", "1")
+    reset_settings()
+    sm = SettingsManager(tmp_path / "settings.json")
+    monkeypatch.setattr("arenamcp.desktop.main_window.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.desktop.settings_dialog.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.open_coach.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.llm_backend.get_settings", lambda: sm)
+
+    _qapp()
+    win = MainWindow()
+    assert isinstance(win.visual_overlay, VisualOverlayWindow)
+    assert win._visual_overlay_action is not None
+    assert win._visual_overlay_action.isCheckable()
+    assert win._visual_overlay_action.isChecked() is True
+
+    # Hotkey toggle flips setting & View menu checkmark in sync
+    win._toggle_visual_overlay()
+    assert sm.get("overlay_enabled") is False
+    assert win._visual_overlay_action.isChecked() is False
+
+    win._toggle_visual_overlay()
+    assert sm.get("overlay_enabled") is True
+    assert win._visual_overlay_action.isChecked() is True
+
+    # Open engine overlay callback routes cleanly into VisualOverlayWindow
+    win._engine._emit_overlay_frame(
+        {"mode": "draft", "seq": 9, "geometry_source": "grid", "draft_badges": []}
+    )
+    QApplication.processEvents()
+    assert win.visual_overlay.current_frame["mode"] == "draft"
+    assert win.visual_overlay.current_frame["seq"] == 9
+
+    # SettingsDialog: edits do NOT persist on Cancel, DO persist on Save
+    dlg = SettingsDialog(win)
+    osw = dlg.overlay_settings
+    osw.draft_cb.setChecked(False)
+    osw.opacity_slider.setValue(72)
+    osw.draft_detail_combo.setCurrentIndex(osw.draft_detail_combo.findData("detailed"))
+    osw.grid_layout_combo.setCurrentIndex(osw.grid_layout_combo.findData("deck_bottom"))
+    osw.active_only_cb.setChecked(False)
+    dlg.reject()
+    assert sm.get("overlay_draft") is True
+    assert sm.get("overlay_opacity") == pytest.approx(0.92)
+
+    dlg2 = SettingsDialog(win)
+    osw2 = dlg2.overlay_settings
+    osw2.match_cb.setChecked(False)
+    osw2.opacity_slider.setValue(80)
+    osw2.draft_detail_combo.setCurrentIndex(osw2.draft_detail_combo.findData("detailed"))
+    osw2.grid_layout_combo.setCurrentIndex(osw2.grid_layout_combo.findData("deck_bottom"))
+    osw2.active_only_cb.setChecked(False)
+    dlg2._save_and_close()
+
+    assert sm.get("overlay_match") is False
+    assert sm.get("overlay_opacity") == pytest.approx(0.80)
+    assert sm.get("overlay_draft_detail") == "detailed"
+    assert sm.get("overlay_grid_layout") == "deck_bottom"
+    assert sm.get("overlay_only_when_mtga_active") is False
+
+    win._on_visual_overlay_settings_changed()
+    assert win.visual_overlay._draft_detail == "detailed"
+    assert win.visual_overlay._grid_layout == "deck_bottom"
+    win.close()
