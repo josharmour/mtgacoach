@@ -63,6 +63,11 @@ def _clean_ability_text(text: str) -> str:
 
 def describe_ability(ability_grp_id: int) -> tuple[str, str]:
     """Loyalty cost and rules text of an ability from the local MTGA database."""
+    from arenamcp.coaching_hooks import get_ability_describer
+
+    provider = get_ability_describer()
+    if provider is not None:
+        return provider(ability_grp_id)
     if not ability_grp_id:
         return "", ""
     cost = text = ""

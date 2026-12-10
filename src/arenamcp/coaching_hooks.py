@@ -82,6 +82,9 @@ _NARRATION_POLICY_PROVIDER: Callable[[str], str | None] | None = None
 # Optional extended post-match prompt suffix provider: callable(mode) -> str
 _POSTMATCH_MODE_PROVIDER: Callable[[str], str] | None = None
 
+# Optional ability describer override: callable(ability_grp_id) -> tuple[str, str]
+_ABILITY_DESCRIBER: Callable[[int], tuple[str, str]] | None = None
+
 # Optional bootstrap hook run lazily on first hook query so runtime extensions can self-register
 _BOOTSTRAP_HOOKS: list[Callable[[], None]] = []
 _BOOTSTRAPPED = False
@@ -340,6 +343,16 @@ def register_postmatch_mode_provider(fn: Callable[[str], str] | None) -> None:
 def get_postmatch_mode_provider() -> Callable[[str], str] | None:
     _ensure_bootstrapped()
     return _POSTMATCH_MODE_PROVIDER
+
+
+def register_ability_describer(fn: Callable[[int], tuple[str, str]] | None) -> None:
+    global _ABILITY_DESCRIBER
+    _ABILITY_DESCRIBER = fn
+
+
+def get_ability_describer() -> Callable[[int], tuple[str, str]] | None:
+    _ensure_bootstrapped()
+    return _ABILITY_DESCRIBER
 
 
 def live_request_info(state: Any) -> dict[str, Any]:
