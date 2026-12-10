@@ -38,8 +38,9 @@ import requests
 logger = logging.getLogger(__name__)
 
 SEVENTEEN_LANDS_RATINGS_URL = "https://www.17lands.com/card_ratings/data"
+SEVENTEEN_LANDS_PUBLIC_DATASETS_URL = "https://www.17lands.com/api/public_datasets"
 PUBLIC_GAME_DATA_URL = (
-    "https://17lands-public.s3.amazonaws.com/analysis_data/game_data/game_data_public.{set}.{fmt}.csv.gz"
+    "https://data.17landscapes.com/analysis_data/game_data/game_data_public.{set}.{fmt}.csv.gz"
 )
 
 CATALOG_WORK_SUBPATH = Path("public") / "work"
@@ -174,6 +175,24 @@ def enrich_meta_rows(meta_rows: list[dict[str, Any]]) -> dict[str, dict[str, Any
     return enriched
 
 
+def _parse_qty(val: str) -> int:
+    if val in _ZERO:
+        return 0
+    if val == "1":
+        return 1
+    if val == "2":
+        return 2
+    if val == "3":
+        return 3
+    if val == "4":
+        return 4
+    try:
+        qty = int(float(val))
+        return qty if qty > 0 else 0
+    except ValueError:
+        return 0
+
+
 def build_catalog_from_stream(
     set_code: str,
     meta_rows: list[dict[str, Any]],
@@ -194,12 +213,20 @@ def build_catalog_from_stream(
     gih_wins = [0] * len(names)
     gp_games = [0] * len(names)
     gp_wins = [0] * len(names)
+    oh_games = [0] * len(names)
+    oh_wins = [0] * len(names)
+    gns_games = [0] * len(names)
+    gns_wins = [0] * len(names)
+    deck_copies = [0] * len(names)
+    pool_copies = [0] * len(names)
     rating_games = 0
 
     header_seen = False
     oh_idx: list[int] = []
     dr_idx: list[int] = []
     dk_idx: list[int] = []
+    tut_idx: list[int] = []
+    sb_idx: list[int] = []
     won_idx = -1
     for header, row in game_rows:
         if not header_seen:
@@ -215,22 +242,50 @@ def build_catalog_from_stream(
             oh_idx = [col["opening_hand_" + name] for name in names]
             dr_idx = [col["drawn_" + name] for name in names]
             dk_idx = [col["deck_" + name] for name in names]
+            tut_idx = [col.get("tutored_" + name, -1) for name in names]
+            sb_idx = [col.get("sideboard_" + name, -1) for name in names]
             won_idx = col["won"]
             header_seen = True
         rating_games += 1
         won = row[won_idx] in _TRUE
         for i in range(len(names)):
-            if row[dk_idx[i]] in _ZERO:
+            dk_val = row[dk_idx[i]]
+            si = sb_idx[i]
+            sb_val = row[si] if (si >= 0 and si < len(row)) else ""
+            in_sb = sb_val not in _ZERO
+            if dk_val in _ZERO:
+                if in_sb:
+                    pool_copies[i] += _parse_qty(sb_val)
                 continue
+            dq = _parse_qty(dk_val)
+            if dq <= 0:
+                if in_sb:
+                    pool_copies[i] += _parse_qty(sb_val)
+                continue
+            sq = _parse_qty(sb_val) if in_sb else 0
+            deck_copies[i] += dq
+            pool_copies[i] += dq + sq
             gp_games[i] += 1
             gp_wins[i] += won
-            if row[oh_idx[i]] not in _ZERO or row[dr_idx[i]] not in _ZERO:
+            in_oh = row[oh_idx[i]] not in _ZERO
+            in_dr = row[dr_idx[i]] not in _ZERO
+            ti = tut_idx[i]
+            in_tut = ti >= 0 and ti < len(row) and row[ti] not in _ZERO
+            if in_oh:
+                oh_games[i] += 1
+                oh_wins[i] += won
+            if in_oh or in_dr or in_tut:
                 gih_games[i] += 1
                 gih_wins[i] += won
+            else:
+                gns_games[i] += 1
+                gns_wins[i] += won
 
     cards: dict[str, dict[str, Any]] = {}
     synthetic = 9_000_000
     seen_grps: set[int] = set()
+    min_g = max(1, MIN_GIH_GAMES)
+    min_half = max(1, min_g // 2)
     for i, name in enumerate(names):
         meta = meta_by_name[name]
         grp_id = meta.get("grp_id")
@@ -240,11 +295,21 @@ def build_catalog_from_stream(
         seen_grps.add(grp_id)
         card = _card_dict(meta, grp_id, name)
         games_in_hand, games_present = gih_games[i], gp_games[i]
+        games_oh, games_gns = oh_games[i], gns_games[i]
+        dc, pc = deck_copies[i], pool_copies[i]
         if card["type_line"].lower().startswith("basic land"):
-            games_in_hand = games_present = 0  # 17Lands does not rate basic lands
+            games_in_hand = games_present = games_oh = games_gns = dc = pc = 0  # 17Lands does not rate basics
         card["gih_games"] = games_in_hand
-        card["gih_wr"] = round(gih_wins[i] / games_in_hand, 5) if games_in_hand >= MIN_GIH_GAMES else None
-        card["gp_wr"] = round(gp_wins[i] / games_present, 5) if games_present >= MIN_GIH_GAMES else None
+        card["gp_games"] = games_present
+        card["gih_wr"] = round(gih_wins[i] / games_in_hand, 5) if games_in_hand >= min_g else None
+        card["gp_wr"] = round(gp_wins[i] / games_present, 5) if games_present >= min_g else None
+        card["oh_wr"] = round(oh_wins[i] / games_oh, 5) if games_oh >= min_half else None
+        card["iwd"] = (
+            round((gih_wins[i] / games_in_hand) - (gns_wins[i] / games_gns), 5)
+            if (games_in_hand >= min_g and games_gns >= min_half)
+            else None
+        )
+        card["play_rate"] = round(dc / pc, 4) if (sb_idx and sb_idx[i] >= 0 and pc >= min_g) else None
         cards[name] = card
 
     rated = sum(1 for card in cards.values() if card["gih_wr"] is not None)
@@ -291,13 +356,40 @@ class _LimitedReader:
         return data
 
 
+def _discover_public_game_url(expansion: str, timeout_s: float) -> str:
+    """Resolve the current 17Lands public game_data URL (preferring PremierDraftCombined/PremierDraft)."""
+    exp = expansion.upper()
+    try:
+        resp = requests.get(SEVENTEEN_LANDS_PUBLIC_DATASETS_URL, timeout=min(timeout_s, 20))
+        resp.raise_for_status()
+        datasets = resp.json()
+        if isinstance(datasets, list):
+            by_type: dict[str, str] = {}
+            for entry in datasets:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("expansion") or "").strip().upper() != exp:
+                    continue
+                game_url = str((entry.get("urls") or {}).get("game") or "").strip()
+                if game_url:
+                    by_type[str(entry.get("event_type") or "")] = game_url
+            for pref in ("PremierDraftCombined", "PremierDraft", "PickTwoDraft", "TradDraft"):
+                if pref in by_type:
+                    return by_type[pref]
+            if by_type:
+                return next(iter(by_type.values()))
+    except Exception as e:
+        logger.debug(f"17lands public_datasets index lookup failed for {exp}: {e}")
+    return PUBLIC_GAME_DATA_URL.format(set=exp, fmt="PremierDraft")
+
+
 def _stream_game_rows(
     expansion: str,
     timeout_s: float,
     max_bytes: int,
 ) -> Iterable[tuple[list[str], list[str]]]:
-    """Stream (header, row) pairs from the public PremierDraft game-data dump."""
-    url = PUBLIC_GAME_DATA_URL.format(set=expansion.upper(), fmt="PremierDraft")
+    """Stream (header, row) pairs from the public game-data dump."""
+    url = _discover_public_game_url(expansion, timeout_s=timeout_s)
     deadline = time.monotonic() + timeout_s
     with requests.get(url, stream=True, timeout=(10, timeout_s)) as response:
         response.raise_for_status()
@@ -313,6 +405,8 @@ def _stream_game_rows(
             for row in reader:
                 if header is None:
                     header = row
+                    continue
+                if row == header:
                     continue
                 yield header, row
                 if time.monotonic() > deadline:

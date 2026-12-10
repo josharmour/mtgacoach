@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from arenamcp.limited_formats import ratings_expansion
+from arenamcp.limited_formats import ratings_expansion, ratings_format
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,9 @@ PRIMER_MAX_AGE_S = 3 * 24 * 3600
 # A primer missing pieces because the model was skipped (server down) or the
 # background lane dropped the call is kept in memory only, and rebuilt after this.
 PARTIAL_RETRY_S = 600.0
+# Sparse Day-1 primers back off longer before re-checking for fuller ratings so
+# a brand-new set does not re-run synthesis every 10 minutes on unchanged data.
+SPARSE_RETRY_S = 3600.0
 MIN_RATED_GAMES = 200
 COLOR_ORDER = "WUBRG"
 TWO_COLOR_PAIRS = ("WU", "WB", "WR", "WG", "UB", "UR", "UG", "BR", "BG", "RG")
@@ -797,8 +800,18 @@ class SetPrimerService:
 
     @staticmethod
     def _key(set_code: str) -> str:
-        """Primers follow the event's format: an Alchemy FRA draft is "Y26FRA", not "FRA"."""
-        return ratings_expansion(set_code)
+        """Primers follow the event's expansion and draft format (e.g. 'Y26FRA', 'TRK_PickTwoDraft')."""
+        exp = ratings_expansion(set_code)
+        fmt = ratings_format(set_code)
+        return exp if fmt == "PremierDraft" else f"{exp}_{fmt}"
+
+    @staticmethod
+    def _is_sparse(primer: SetPrimer) -> bool:
+        """True when a full-set primer (>= 100 cards) was built from thin ratings (< 40% rated)."""
+        if len(primer.cards) < 100:
+            return False
+        rated = sum(1 for c in primer.cards.values() if c.baseline is not None)
+        return rated < int(len(primer.cards) * 0.4)
 
     def _path(self, set_code: str) -> Path:
         return self._dir / f"{set_code.upper()}.json"
@@ -817,14 +830,18 @@ class SetPrimerService:
 
     @staticmethod
     def is_stale(primer: SetPrimer) -> bool:
-        return primer.version != PRIMER_VERSION or time.time() - primer.built_at > PRIMER_MAX_AGE_S
+        return (
+            primer.version != PRIMER_VERSION
+            or time.time() - primer.built_at > PRIMER_MAX_AGE_S
+            or SetPrimerService._is_sparse(primer)
+        )
 
     def status(self, set_code: str | None) -> str:
         """ "ready", "refreshing" (stale, served while rebuilding), "building", or "missing"."""
         if not set_code:
             return "missing"
         key = self._key(set_code)
-        primer = self.get(key)
+        primer = self.get(set_code)
         with self._lock:
             worker = self._building.get(key)
             building = worker is not None and worker.is_alive()
@@ -851,11 +868,18 @@ class SetPrimerService:
             return
         key = self._key(set_code)
         primer = self.get(set_code)
-        if primer is not None and not self.is_stale(primer):
+        if primer is not None:
+            version_or_age_stale = (
+                primer.version != PRIMER_VERSION or time.time() - primer.built_at > PRIMER_MAX_AGE_S
+            )
+            sparse = self._is_sparse(primer)
             with self._lock:
                 retry_at = self._partial.get(key)
-            if retry_at is None or time.monotonic() < retry_at:
-                return
+            if not version_or_age_stale:
+                if not sparse and (retry_at is None or time.monotonic() < retry_at):
+                    return
+                if sparse and retry_at is not None and time.monotonic() < retry_at:
+                    return
         with self._lock:
             worker = self._building.get(key)
             if worker is not None and worker.is_alive():
@@ -897,13 +921,40 @@ class SetPrimerService:
         try:
             raw = self._ratings_fn(base)
             primer = data_primer(key, raw, self._color_stats_fn(base), self._rules_lookup)
-            if len([c for c in primer.cards.values() if c.baseline is not None]) < 20:
+            new_rated = sum(1 for c in primer.cards.values() if c.baseline is not None)
+            if new_rated < 20:
                 with self._lock:
                     if primer.cards:
                         self._primers.setdefault(key, primer)
                     self._partial[key] = time.monotonic() + PARTIAL_RETRY_S
                 logger.warning("Set primer for %s skipped: too little 17lands data", key)
                 return
+            # Avoid repeating LLM synthesis on a Day-1 sparse set when ratings coverage
+            # has not grown since the existing current-version model primer was built.
+            with self._lock:
+                existing = self._primers.get(key)
+            if existing is None:
+                existing = self._load(key)
+            if (
+                existing is not None
+                and existing.source == "model"
+                and existing.version == PRIMER_VERSION
+                and time.time() - existing.built_at <= PRIMER_MAX_AGE_S
+                and self._is_sparse(primer)
+            ):
+                prev_rated = sum(1 for c in existing.cards.values() if c.baseline is not None)
+                if new_rated <= prev_rated:
+                    with self._lock:
+                        self._primers[key] = existing
+                        self._partial[key] = time.monotonic() + SPARSE_RETRY_S
+                    logger.info(
+                        "Set primer for %s still sparse (%d <= %d rated); keeping existing model primer for %.0fs",
+                        key,
+                        new_rated,
+                        prev_rated,
+                        SPARSE_RETRY_S,
+                    )
+                    return
             backend = self._backend_fn()
             report: dict[str, Any] = {}
             if backend is not None:
@@ -935,9 +986,13 @@ class SetPrimerService:
                 return
             self._dir.mkdir(parents=True, exist_ok=True)
             self._path(key).write_text(primer.to_json(), encoding="utf-8")
+            still_sparse = self._is_sparse(primer)
             with self._lock:
                 self._primers[key] = primer
-                self._partial.pop(key, None)
+                if still_sparse:
+                    self._partial[key] = time.monotonic() + SPARSE_RETRY_S
+                else:
+                    self._partial.pop(key, None)
             logger.info(
                 "Set primer for %s built (%s, %d cards, %d archetypes) in %.0fs",
                 key,
