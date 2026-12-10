@@ -429,6 +429,7 @@ class OpenCoachSession:
         self._match_overlay_context: tuple[Any, ...] | None = None
         self._was_draft_active: bool = False
         self._was_deckbuilding: bool = False
+        self._limited_build_generation: int = 0
         self._active_limited_build: dict[str, Any] | None = None
         self._logged_limited_main: Counter[int] | None = None
         self._logged_limited_sideboard: Counter[int] | None = None
@@ -509,6 +510,9 @@ class OpenCoachSession:
     def stop(self) -> None:
         with self._lock:
             self._running = False
+            self._was_draft_active = False
+            self._last_draft_pack_key = None
+        self._clear_limited_build_state()
         self._clear_overlay()
         try:
             self.watcher.stop()
@@ -681,6 +685,11 @@ class OpenCoachSession:
                     self.draft_state.is_active = False
                 if self.draft_state.is_building:
                     self.draft_state.is_building = False
+                if self.draft_state.is_sealed:
+                    self.draft_state.is_sealed = False
+                with self._lock:
+                    self._was_draft_active = False
+                    self._last_draft_pack_key = None
                 self._clear_limited_build_state()
                 self._clear_overlay(only_modes=("draft", "deckbuild", "match"))
             self.game_state.match_id = str(match_id)
@@ -755,9 +764,20 @@ class OpenCoachSession:
         if turn_num <= 0 and not pending:
             return
 
-        # Entering live gameplay clears any lingering draft/deckbuild overlay,
+        # Entering live gameplay clears any lingering or in-flight draft/deckbuild overlay,
         # and advancing turn/phase/decision clears stale match callouts.
-        if self._last_overlay_mode in ("draft", "deckbuild"):
+        with self._lock:
+            had_limited_activity = (
+                self._was_draft_active
+                or self._was_deckbuilding
+                or self._last_draft_pack_key is not None
+                or self._active_limited_build is not None
+                or self._last_overlay_mode in ("draft", "deckbuild")
+            )
+            if had_limited_activity:
+                self._was_draft_active = False
+                self._last_draft_pack_key = None
+        if had_limited_activity:
             self._clear_limited_build_state()
             self._clear_overlay(only_modes=("draft", "deckbuild"))
         elif self._last_overlay_mode == "match":
@@ -1093,18 +1113,21 @@ class OpenCoachSession:
         if self._was_draft_active and (not ds.is_active or not ds.cards_in_pack):
             with self._lock:
                 self._was_draft_active = False
+                self._last_draft_pack_key = None
             self._clear_overlay(only_modes=("draft",))
 
         if ds.is_sealed and ds.sealed_pool and not ds.sealed_analyzed:
             ds.sealed_analyzed = True
             with self._lock:
                 self._was_deckbuilding = True
+                build_gen = self._limited_build_generation
             pool_ids = list(ds.sealed_pool)
             set_code = ds.set_code
             event_name = ds.event_name
             threading.Thread(
                 target=self._advise_sealed_pool,
                 args=(pool_ids, set_code, event_name),
+                kwargs={"build_gen": build_gen},
                 daemon=True,
                 name="open-coach-sealed",
             ).start()
@@ -1115,16 +1138,19 @@ class OpenCoachSession:
             if pool_ids:
                 pool_key = tuple(pool_ids)
                 should_build = False
+                build_gen = 0
                 with self._lock:
                     if ds.is_building:
                         self._was_deckbuilding = True
                     if pool_key != self._last_completed_pool_key:
                         self._last_completed_pool_key = pool_key
                         should_build = True
+                        build_gen = self._limited_build_generation
                 if should_build:
                     threading.Thread(
                         target=self._advise_limited_build,
                         args=(pool_ids, ds.set_code, ds.event_name),
+                        kwargs={"build_gen": build_gen},
                         daemon=True,
                         name="open-coach-limited-build",
                     ).start()
@@ -1157,8 +1183,29 @@ class OpenCoachSession:
 
     @staticmethod
     def _extract_role_tag(info: dict[str, Any]) -> str:
-        role_val = info.get("role_tag") or info.get("limited_role") or info.get("role")
+        explicit = info.get("role_tag")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()[:20]
+        role_val = info.get("limited_role") or info.get("role")
         if isinstance(role_val, dict):
+            # Reviewed limited_roles.with_role() schema:
+            # {"roles": [...], "removal": "hard"|"soft"|"none", "archetypes": [{"colors": ..., "role": ...}]}
+            roles_list = role_val.get("roles")
+            if isinstance(roles_list, (list, tuple)):
+                for item in roles_list:
+                    text = str(item or "").strip()
+                    if text:
+                        return text[:20]
+            removal = str(role_val.get("removal") or "").strip()
+            if removal and removal.lower() not in ("none", "unknown", "false", "n/a"):
+                return (removal if "removal" in removal.lower() else f"{removal} removal")[:20]
+            archetypes = role_val.get("archetypes")
+            if isinstance(archetypes, (list, tuple)):
+                for entry in archetypes:
+                    if isinstance(entry, dict):
+                        arch_role = str(entry.get("role") or "").strip()
+                        if arch_role:
+                            return arch_role[:20]
             for key in ("role", "tag", "archetype", "category"):
                 if role_val.get(key):
                     return str(role_val[key]).strip()[:20]
@@ -1195,12 +1242,18 @@ class OpenCoachSession:
             except Exception as exc:
                 logger.debug("Color pair stats unavailable: %s", exc)
 
+        def _is_current_draft_pack() -> bool:
+            if pack_key is None:
+                return True
+            with self._lock:
+                return self._was_draft_active and self._last_draft_pack_key == pack_key
+
         # Enrich pack cards in Arena's exact display order and emit instant grid badges
         # BEFORE running LLM advice so grades & GIH WR appear at t=0ms.
         pack_infos: list[dict[str, Any]] = []
         pack_stats: list[Any] = []
         for idx, gid in enumerate(pack_ids):
-            info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
+            info = with_role(card_lookup.get_card_info(gid), role_set)
             info["grp_id"] = gid
             info["pack_index"] = idx
             st = (
@@ -1229,7 +1282,7 @@ class OpenCoachSession:
         pool: list[dict[str, Any]] = []
         pool_stats: list[Any] = []
         for gid in picked_ids:
-            p_info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
+            p_info = with_role(card_lookup.get_card_info(gid), role_set)
             p_info["grp_id"] = gid
             st = (
                 draft_stats.get_draft_rating(p_info["name"], set_code)
@@ -1240,6 +1293,8 @@ class OpenCoachSession:
             pool_stats.append(st)
 
         initial_lane = self._infer_pool_lane(pool)
+        if not _is_current_draft_pack():
+            return ""
         initial_frame = build_draft_overlay_frame(
             pack_infos,
             pick_two=picks_per_pack >= 2,
@@ -1373,29 +1428,26 @@ class OpenCoachSession:
                 if isinstance(ps_wr, (int, float)) and ps_wr > 0:
                     archetype_label = f"{final_lane} ({ps_wr * 100:.1f}% WR)"
 
-        with self._lock:
-            is_current_pack = (
-                pack_key is None or self._last_draft_pack_key is None or self._last_draft_pack_key == pack_key
-            )
-        if is_current_pack:
-            grid_layout, custom_bounds = self._overlay_grid_settings()
-            recommended_frame = build_draft_overlay_frame(
-                pack_infos,
-                recommended_ids=rec_picks,
-                runner_up_id=runner_up_id,
-                pick_reasons=pick_reasons,
-                pick_two=is_pick_two,
-                lane_colors=final_lane,
-                splash_colors=final_splash,
-                archetype_label=archetype_label,
-                set_code=set_code,
-                pack_number=pack_number,
-                pick_number=pick_number,
-                layout=grid_layout,
-                custom_bounds=custom_bounds,
-                seq=self._next_overlay_seq(),
-            )
-            self._emit_overlay_frame(recommended_frame)
+        if not _is_current_draft_pack():
+            return ""
+        grid_layout, custom_bounds = self._overlay_grid_settings()
+        recommended_frame = build_draft_overlay_frame(
+            pack_infos,
+            recommended_ids=rec_picks,
+            runner_up_id=runner_up_id,
+            pick_reasons=pick_reasons,
+            pick_two=is_pick_two,
+            lane_colors=final_lane,
+            splash_colors=final_splash,
+            archetype_label=archetype_label,
+            set_code=set_code,
+            pack_number=pack_number,
+            pick_number=pick_number,
+            layout=grid_layout,
+            custom_bounds=custom_bounds,
+            seq=self._next_overlay_seq(),
+        )
+        self._emit_overlay_frame(recommended_frame)
 
         spoken = self._format_draft_advice(
             rec,
@@ -1467,7 +1519,7 @@ class OpenCoachSession:
         draft_stats = self._get_draft_stats()
         pool: list[dict[str, Any]] = []
         for gid in pool_ids:
-            info = with_role(card_lookup.enrich_with_oracle_text(gid), role_set)
+            info = with_role(card_lookup.get_card_info(gid), role_set)
             info["grp_id"] = gid
             if set_code and info.get("name"):
                 st = draft_stats.get_draft_rating(info["name"], set_code)
@@ -1546,6 +1598,7 @@ class OpenCoachSession:
         *,
         event_name: str,
         set_code: str,
+        expected_gen: int | None = None,
     ) -> dict[str, Any] | None:
         raw_main = build_result.get("main_deck")
         if not raw_main:
@@ -1624,6 +1677,8 @@ class OpenCoachSession:
             option_labels.append(label)
 
         with self._lock:
+            if expected_gen is not None and expected_gen != self._limited_build_generation:
+                return None
             self._active_limited_build = {
                 "recommended_main": dict(recommended_main),
                 "recommended_lands": dict(recommended_lands),
@@ -1640,10 +1695,15 @@ class OpenCoachSession:
             }
             self._last_deckbuild_signature = None
 
-        return self._emit_active_deckbuild_overlay(force=True)
+        return self._emit_active_deckbuild_overlay(force=True, expected_gen=expected_gen)
 
-    def _emit_active_deckbuild_overlay(self, *, force: bool = False) -> dict[str, Any] | None:
+    def _emit_active_deckbuild_overlay(
+        self, *, force: bool = False, expected_gen: int | None = None
+    ) -> dict[str, Any] | None:
         with self._lock:
+            if expected_gen is not None and expected_gen != self._limited_build_generation:
+                return None
+            gen = self._limited_build_generation
             state = self._active_limited_build
             if state is None:
                 return None
@@ -1718,10 +1778,14 @@ class OpenCoachSession:
             option_labels=option_labels,
             seq=self._next_overlay_seq(),
         )
+        with self._lock:
+            if gen != self._limited_build_generation or self._active_limited_build is None:
+                return None
         return self._emit_overlay_frame(frame)
 
     def _clear_limited_build_state(self) -> None:
         with self._lock:
+            self._limited_build_generation += 1
             self._active_limited_build = None
             self._logged_limited_main = None
             self._logged_limited_sideboard = None
@@ -1733,14 +1797,22 @@ class OpenCoachSession:
         pool_ids: list[int],
         set_code: str,
         event_name: str = "",
+        *,
+        build_gen: int | None = None,
     ) -> str:
         from arenamcp.limited_deck import fallback_deck
         from arenamcp.sealed_eval import analyze_sealed_pool, format_sealed_recommendation
+
+        with self._lock:
+            effective_gen = self._limited_build_generation if build_gen is None else build_gen
 
         draft_stats = self._get_draft_stats()
         pool_cards = self._enrich_limited_pool(pool_ids, set_code, event_name)
         analysis = analyze_sealed_pool(pool_cards, set_code, draft_stats)
         spoken = format_sealed_recommendation(analysis)
+        with self._lock:
+            if effective_gen != self._limited_build_generation:
+                return ""
         if spoken:
             self._emit_advice(f"Sealed pool: {spoken}")
 
@@ -1784,11 +1856,22 @@ class OpenCoachSession:
                 pool_cards,
                 event_name=event_name or f"Sealed_{set_code}",
                 set_code=set_code,
+                expected_gen=effective_gen,
             )
         return spoken
 
-    def _advise_limited_build(self, pool_ids: list[int], set_code: str, event_name: str) -> str:
+    def _advise_limited_build(
+        self,
+        pool_ids: list[int],
+        set_code: str,
+        event_name: str,
+        *,
+        build_gen: int | None = None,
+    ) -> str:
         from arenamcp.limited_deck import fallback_deck
+
+        with self._lock:
+            effective_gen = self._limited_build_generation if build_gen is None else build_gen
 
         draft_stats = self._get_draft_stats()
         pool = self._enrich_limited_pool(pool_ids, set_code, event_name)
@@ -1825,11 +1908,16 @@ class OpenCoachSession:
             logger.debug("Limited deck recommendation skipped: %s", exc)
             return ""
 
+        with self._lock:
+            if effective_gen != self._limited_build_generation:
+                return ""
+
         self._activate_limited_build_overlay(
             result,
             pool,
             event_name=event_name,
             set_code=set_code,
+            expected_gen=effective_gen,
         )
 
         plan = str(result.get("plan") or "").strip()

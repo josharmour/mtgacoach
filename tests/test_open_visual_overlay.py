@@ -947,3 +947,230 @@ def test_main_window_and_settings_dialog_overlay_controls(monkeypatch, tmp_path:
     assert win.visual_overlay._draft_detail == "detailed"
     assert win.visual_overlay._grid_layout == "deck_bottom"
     win.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression Tests: Colors/Lane Fit, Stale Background Races, Role Tags
+# ---------------------------------------------------------------------------
+
+
+def test_draft_and_sealed_enrichment_preserves_colors_lane_fit_and_offcolor_cuts(
+    monkeypatch, tmp_path: Path
+) -> None:
+    sm = SettingsManager(tmp_path / "settings.json")
+    monkeypatch.setattr("arenamcp.open_coach.get_settings", lambda: sm)
+
+    cards = {
+        7101: CardInfo(
+            name="Rakdos Cutthroat",
+            type_line="Creature — Human Rogue",
+            mana_cost="{1}{B}{R}",
+            oracle_text="Menace",
+            colors=["B", "R"],
+        ),
+        7102: CardInfo(
+            name="Offcolor Paladin",
+            type_line="Creature — Human Knight",
+            mana_cost="{1}{W}{W}",
+            oracle_text="First strike",
+            colors=["W"],
+        ),
+        7103: CardInfo(
+            name="Black Raider",
+            type_line="Creature — Goblin",
+            mana_cost="{1}{B}",
+            oracle_text="",
+            colors=["B"],
+        ),
+        7104: CardInfo(
+            name="Red Striker",
+            type_line="Creature — Warrior",
+            mana_cost="{1}{R}",
+            oracle_text="",
+            colors=["R"],
+        ),
+    }
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(
+        on_overlay=frames.append,
+        backend=_StaticLLM("[BACKEND ERROR] offline"),
+    )
+    session._draft_stats_cache = _DictDraftStats({})
+
+    # Draft pool already holds 4 BR picks -> _infer_pool_lane must infer "BR"
+    # and the initial grid overlay must mark Rakdos Cutthroat "on_color" and Offcolor Paladin "off_color".
+    session._advise_draft_pack(
+        {
+            "event_name": "QuickDraft_TRK_20261209",
+            "set_code": "TRK",
+            "pack_number": 2,
+            "pick_number": 1,
+            "picks_per_pack": 1,
+            "cards_in_pack": [7101, 7102],
+            "picked_cards": [7103, 7103, 7104, 7104],
+        }
+    )
+
+    assert len(frames) >= 2
+    initial = frames[0]
+    assert "BR" in initial["banner"]["subtitle"]
+    by_gid = {b["grp_id"]: b for b in initial["draft_badges"]}
+    assert by_gid[7101]["lane_fit"] == "on_color"
+    assert by_gid[7102]["lane_fit"] == "off_color"
+
+    # Sealed fallback enrichment must preserve colors so off-color cards are cut, not kept
+    pool = session._enrich_limited_pool([7101, 7102, 7103, 7104], "TRK", "Sealed_TRK_20261209")
+    assert next(c for c in pool if c["grp_id"] == 7102)["colors"] == ["W"]
+    fake_analysis = types.SimpleNamespace(
+        recommended_build=types.SimpleNamespace(colors=("B", "R")),
+    )
+    fallback_plan = session._build_sealed_fallback_plan(fake_analysis, pool)
+    assert fallback_plan is not None
+    main_ids = {entry["grp_id"] for entry in fallback_plan["main_deck"]}
+    cut_map = {entry["grp_id"]: entry["reason"] for entry in fallback_plan["cuts"]}
+    assert 7101 in main_ids
+    assert 7102 not in main_ids
+    assert cut_map[7102] == "off-color"
+
+
+def test_stale_background_draft_and_limited_threads_cannot_resurrect_overlays(
+    monkeypatch, tmp_path: Path
+) -> None:
+    sm = SettingsManager(tmp_path / "settings.json")
+    monkeypatch.setattr("arenamcp.open_coach.get_settings", lambda: sm)
+
+    cards, pool_ids = _build_synthetic_limited_pool()
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(
+        on_overlay=frames.append,
+        backend=_StaticLLM("[BACKEND ERROR] offline"),
+    )
+    session._draft_stats_cache = _DictDraftStats({})
+
+    # 1. Draft race: exit draft while LLM is running -> finished thread must NOT re-emit mode="draft"
+    pack_key = ("QuickDraft_TRK_20261209", 1, 2, (8000, 8100))
+    session.draft_state.is_active = True
+    session.draft_state.cards_in_pack = [8000, 8100]
+    session._was_draft_active = True
+    session._last_draft_pack_key = pack_key
+
+    def _exit_draft_during_recommend(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        session.draft_state.is_active = False
+        session.draft_state.cards_in_pack = []
+        session._maybe_handle_draft_updates()
+        assert frames[-1]["mode"] == "none"
+        return {"picks": [8000], "reason": "Late response after draft exit"}
+
+    monkeypatch.setattr(session._draft_advisor, "recommend", _exit_draft_during_recommend)
+    out = session._advise_draft_pack(
+        {
+            "event_name": "QuickDraft_TRK_20261209",
+            "set_code": "TRK",
+            "pack_number": 1,
+            "pick_number": 2,
+            "picks_per_pack": 1,
+            "cards_in_pack": [8000, 8100],
+            "picked_cards": [],
+            "pack_key": pack_key,
+        }
+    )
+    assert out == ""
+    assert frames[-1]["mode"] == "none"
+
+    # Pre-initial-frame draft race: already exited before thread starts -> zero emissions
+    before_count = len(frames)
+    out2 = session._advise_draft_pack(
+        {
+            "event_name": "QuickDraft_TRK_20261209",
+            "set_code": "TRK",
+            "pack_number": 1,
+            "pick_number": 2,
+            "picks_per_pack": 1,
+            "cards_in_pack": [8000, 8100],
+            "picked_cards": [],
+            "pack_key": pack_key,
+        }
+    )
+    assert out2 == ""
+    assert len(frames) == before_count
+
+    # 2. Limited-build race: enter live match while recommend_deck is running -> no stale deckbuild overlay
+    frames.clear()
+    session.draft_state.is_building = True
+    session._was_deckbuilding = True
+    start_gen = session._limited_build_generation
+
+    match_counter = [0]
+
+    def _enter_match_during_build(fallback: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        match_counter[0] += 1
+        session.apply_match_room_event(
+            {
+                "matchGameRoomStateChangedEvent": {
+                    "gameRoomInfo": {
+                        "stateType": "MatchGameRoomStateType_Playing",
+                        "gameRoomConfig": {"matchId": f"live-match-after-build-{match_counter[0]}"},
+                    }
+                }
+            }
+        )
+        return fallback
+
+    monkeypatch.setattr(session._draft_advisor, "recommend_deck", _enter_match_during_build)
+    build_spoken = session._advise_limited_build(
+        pool_ids, "TRK", "QuickDraft_TRK_20261209", build_gen=start_gen
+    )
+    assert build_spoken == ""
+    assert not any(f["mode"] == "deckbuild" for f in frames)
+    assert session._active_limited_build is None
+
+    # 3. Sealed race: match starts during recommend_deck -> no stale deckbuild overlay
+    frames.clear()
+    session.draft_state.is_sealed = True
+    sealed_gen = session._limited_build_generation
+    session._advise_sealed_pool(pool_ids, "TRK", "Sealed_TRK_20261209", build_gen=sealed_gen)
+    assert not any(f["mode"] == "deckbuild" for f in frames)
+    assert session._active_limited_build is None
+
+
+def test_extract_role_tag_handles_reviewed_limited_role_schema() -> None:
+    assert (
+        OpenCoachSession._extract_role_tag(
+            {
+                "limited_role": {
+                    "roles": ["enabler", "curve"],
+                    "removal": "none",
+                    "archetypes": [{"colors": "WU", "role": "payoff"}],
+                }
+            }
+        )
+        == "enabler"
+    )
+    assert (
+        OpenCoachSession._extract_role_tag(
+            {"limited_role": {"roles": [], "removal": "hard", "archetypes": []}}
+        )
+        == "hard removal"
+    )
+    assert (
+        OpenCoachSession._extract_role_tag(
+            {
+                "limited_role": {
+                    "roles": [],
+                    "removal": "none",
+                    "archetypes": [{"colors": "WU", "role": "payoff"}],
+                }
+            }
+        )
+        == "payoff"
+    )
+    assert (
+        OpenCoachSession._extract_role_tag(
+            {"limited_role": {"roles": [], "removal": "unknown", "archetypes": []}}
+        )
+        == ""
+    )
