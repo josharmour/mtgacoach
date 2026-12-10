@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from arenamcp import __version__
 from arenamcp.debug_report import save_debug_report
 from arenamcp.desktop.settings_dialog import SettingsDialog
+from arenamcp.desktop.theme import repolish
 from arenamcp.desktop.tts_manager import TtsManager
 from arenamcp.desktop.visual_overlay import VisualOverlaySettingsDialog, VisualOverlayWindow
 from arenamcp.llm_backend import create_backend
@@ -68,11 +69,12 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"MTGA Coach Open {__version__}")
-        self.resize(560, 700)
+        self.resize(640, 700)
 
         self._settings = get_settings()
         self._visual_overlay_action: QAction | None = None
         self._overlay_settings_dialog: VisualOverlaySettingsDialog | None = None
+        self._syncing_overlay = False
         self._tts = TtsManager(self)
         self._tts.statusLine.connect(lambda msg: self.statusBar().showMessage(msg, 5000))
         self._tts.errorLine.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
@@ -228,6 +230,19 @@ class MainWindow(QMainWindow):
         self.stop_btn.clicked.connect(self._tts.stop)
         controls.addWidget(self.stop_btn)
 
+        overlay_on = bool(self._settings.get("overlay_enabled", True))
+        mod = "Cmd" if sys.platform == "darwin" else "Ctrl"
+        self.overlay_btn = QPushButton("Overlay: ON" if overlay_on else "Overlay: OFF")
+        self.overlay_btn.setObjectName("overlayToggleButton")
+        self.overlay_btn.setCheckable(True)
+        self.overlay_btn.setChecked(overlay_on)
+        self.overlay_btn.setProperty("state", "on" if overlay_on else "off")
+        self.overlay_btn.setToolTip(
+            f"Toggle click-through Visual Coaching Overlay over MTGA (F8 or {mod}+Shift+O)"
+        )
+        self.overlay_btn.toggled.connect(self._set_visual_overlay_enabled)
+        controls.addWidget(self.overlay_btn)
+
         self.settings_btn = QPushButton("Model && Voice…")
         self.settings_btn.clicked.connect(self._open_settings)
         controls.addWidget(self.settings_btn)
@@ -356,32 +371,61 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "Arena Detailed Logs", msg)
 
-    def _set_visual_overlay_enabled(self, enabled: bool) -> None:
+    def _sync_visual_overlay_controls(self, enabled: bool) -> None:
         flag = bool(enabled)
-        self._settings.set("overlay_enabled", flag)
-        if getattr(self, "visual_overlay", None) is not None:
-            self.visual_overlay.reload_settings()
         if self._visual_overlay_action is not None and self._visual_overlay_action.isChecked() != flag:
             self._visual_overlay_action.blockSignals(True)
-            self._visual_overlay_action.setChecked(flag)
-            self._visual_overlay_action.blockSignals(False)
-        self.statusBar().showMessage(
-            "Visual Overlay enabled" if flag else "Visual Overlay disabled",
-            4000,
-        )
+            try:
+                self._visual_overlay_action.setChecked(flag)
+            finally:
+                self._visual_overlay_action.blockSignals(False)
+        btn = getattr(self, "overlay_btn", None)
+        if btn is not None:
+            if btn.isChecked() != flag:
+                btn.blockSignals(True)
+                try:
+                    btn.setChecked(flag)
+                finally:
+                    btn.blockSignals(False)
+            btn.setText("Overlay: ON" if flag else "Overlay: OFF")
+            btn.setProperty("state", "on" if flag else "off")
+            repolish(btn)
+        dlg = getattr(self, "_overlay_settings_dialog", None)
+        if dlg is not None and dlg.panel.enable_cb.isChecked() != flag:
+            dlg.panel.sync_from_settings()
+
+    def _set_visual_overlay_enabled(self, enabled: bool) -> None:
+        if self._syncing_overlay:
+            return
+        self._syncing_overlay = True
+        try:
+            flag = bool(enabled)
+            self._settings.set("overlay_enabled", flag)
+            if getattr(self, "visual_overlay", None) is not None:
+                self.visual_overlay.reload_settings()
+            self._sync_visual_overlay_controls(flag)
+            self.statusBar().showMessage(
+                "Visual Overlay enabled" if flag else "Visual Overlay disabled",
+                4000,
+            )
+        finally:
+            self._syncing_overlay = False
 
     def _toggle_visual_overlay(self) -> None:
         next_state = not bool(self._settings.get("overlay_enabled", True))
         self._set_visual_overlay_enabled(next_state)
 
     def _on_visual_overlay_settings_changed(self) -> None:
-        enabled = bool(self._settings.get("overlay_enabled", True))
-        if getattr(self, "visual_overlay", None) is not None:
-            self.visual_overlay.reload_settings()
-        if self._visual_overlay_action is not None and self._visual_overlay_action.isChecked() != enabled:
-            self._visual_overlay_action.blockSignals(True)
-            self._visual_overlay_action.setChecked(enabled)
-            self._visual_overlay_action.blockSignals(False)
+        if self._syncing_overlay:
+            return
+        self._syncing_overlay = True
+        try:
+            enabled = bool(self._settings.get("overlay_enabled", True))
+            if getattr(self, "visual_overlay", None) is not None:
+                self.visual_overlay.reload_settings()
+            self._sync_visual_overlay_controls(enabled)
+        finally:
+            self._syncing_overlay = False
 
     def _open_visual_overlay_settings(self) -> None:
         if self._overlay_settings_dialog is None:
@@ -403,6 +447,8 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self.statusBar().showMessage(str(exc), 6000)
             self._on_visual_overlay_settings_changed()
+            if self._overlay_settings_dialog is not None:
+                self._overlay_settings_dialog.panel.sync_from_settings()
             self._refresh_provider_chip()
 
     def closeEvent(self, event) -> None:  # noqa: N802

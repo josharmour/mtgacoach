@@ -1,6 +1,6 @@
 """MTGA Coach Open — Read-only MTG Arena spoken advisor."""
 
-__version__ = "4.2.0"
+__version__ = "5.0.0-alpha.1"
 
 from arenamcp.coach import CoachEngine
 from arenamcp.draftstate import DraftState

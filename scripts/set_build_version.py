@@ -6,9 +6,14 @@ import argparse
 import re
 from pathlib import Path
 
+_SEMVER_RE = re.compile(
+    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:alpha|beta|rc)\.(?:0|[1-9][0-9]*))?"
+)
+
 
 def stamp_version(path: Path, version: str) -> None:
-    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+    if not _SEMVER_RE.fullmatch(version):
         raise ValueError(f"Invalid release version: {version!r}")
     data, count = re.subn(
         rb'(?m)^__version__ = "[^"\r\n]+"',

@@ -16,11 +16,13 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
 import time
 import types
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -1174,3 +1176,257 @@ def test_extract_role_tag_handles_reviewed_limited_role_schema() -> None:
         )
         == ""
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. Main-Screen Overlay ON/OFF Toggle Button Two-Way Sync (No Recursion)
+# ---------------------------------------------------------------------------
+
+
+def test_main_window_overlay_toggle_button_two_way_sync_and_tooltips(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("MTGACOACH_SKIP_ENGINE_START", "1")
+    reset_settings()
+    sm = SettingsManager(tmp_path / "settings.json")
+    monkeypatch.setattr("arenamcp.desktop.main_window.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.desktop.settings_dialog.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.open_coach.get_settings", lambda: sm)
+    monkeypatch.setattr("arenamcp.llm_backend.get_settings", lambda: sm)
+
+    _qapp()
+
+    # Verify platform-specific shortcut hint on macOS vs Windows/Linux
+    monkeypatch.setattr("arenamcp.desktop.main_window.sys.platform", "darwin")
+    win_mac = MainWindow()
+    assert "F8" in win_mac.overlay_btn.toolTip()
+    assert "Cmd+Shift+O" in win_mac.overlay_btn.toolTip()
+    assert "5.0.0-alpha.1" in win_mac.windowTitle()
+    win_mac.close()
+
+    monkeypatch.setattr("arenamcp.desktop.main_window.sys.platform", "win32")
+    win = MainWindow()
+    assert "F8" in win.overlay_btn.toolTip()
+    assert "Ctrl+Shift+O" in win.overlay_btn.toolTip()
+    assert win.overlay_btn.isCheckable() is True
+    assert win.overlay_btn.isChecked() is True
+    assert win.overlay_btn.text() == "Overlay: ON"
+    assert win.overlay_btn.property("state") == "on"
+    assert win._visual_overlay_action is not None
+    assert win._visual_overlay_action.isChecked() is True
+    assert win.visual_overlay._enabled is True
+
+    # Instrument _set_visual_overlay_enabled to prove zero signal recursion
+    calls: list[bool] = []
+    orig_set_enabled = win._set_visual_overlay_enabled
+
+    def _tracked_set_enabled(enabled: bool) -> None:
+        calls.append(bool(enabled))
+        orig_set_enabled(enabled)
+
+    monkeypatch.setattr(win, "_set_visual_overlay_enabled", _tracked_set_enabled)
+    # Reconnect signals to tracked wrapper so button/action toggles are counted
+    win.overlay_btn.toggled.disconnect()
+    win.overlay_btn.toggled.connect(win._set_visual_overlay_enabled)
+    win._visual_overlay_action.toggled.disconnect()
+    win._visual_overlay_action.toggled.connect(win._set_visual_overlay_enabled)
+
+    # 1. Clicking main-screen Overlay button turns overlay OFF everywhere with exactly 1 call
+    win.overlay_btn.click()
+    assert calls == [False]
+    assert sm.get("overlay_enabled") is False
+    assert win.overlay_btn.isChecked() is False
+    assert win.overlay_btn.text() == "Overlay: OFF"
+    assert win.overlay_btn.property("state") == "off"
+    assert win._visual_overlay_action.isChecked() is False
+    assert win.visual_overlay._enabled is False
+
+    # 2. Toggling View -> Visual Overlay menu action turns it back ON in sync (1 call)
+    calls.clear()
+    win._visual_overlay_action.setChecked(True)
+    assert calls == [True]
+    assert sm.get("overlay_enabled") is True
+    assert win.overlay_btn.isChecked() is True
+    assert win.overlay_btn.text() == "Overlay: ON"
+    assert win.overlay_btn.property("state") == "on"
+    assert win.visual_overlay._enabled is True
+
+    # 3. F8 and Ctrl/Cmd+Shift+O shortcuts toggle in sync with button, menu, settings, and overlay
+    calls.clear()
+    win._overlay_f8_shortcut.activated.emit()
+    assert calls == [False]
+    assert sm.get("overlay_enabled") is False
+    assert win.overlay_btn.isChecked() is False
+    assert win.overlay_btn.text() == "Overlay: OFF"
+    assert win._visual_overlay_action.isChecked() is False
+    assert win.visual_overlay._enabled is False
+
+    calls.clear()
+    win._overlay_combo_shortcut.activated.emit()
+    assert calls == [True]
+    assert sm.get("overlay_enabled") is True
+    assert win.overlay_btn.isChecked() is True
+    assert win.overlay_btn.text() == "Overlay: ON"
+    assert win._visual_overlay_action.isChecked() is True
+    assert win.visual_overlay._enabled is True
+
+    # 4. Non-modal VisualOverlaySettingsDialog two-way sync in both directions
+    win._open_visual_overlay_settings()
+    assert win._overlay_settings_dialog is not None
+    assert win._overlay_settings_dialog.panel.enable_cb.isChecked() is True
+
+    win._overlay_settings_dialog.panel.enable_cb.setChecked(False)
+    assert sm.get("overlay_enabled") is False
+    assert win.overlay_btn.isChecked() is False
+    assert win.overlay_btn.text() == "Overlay: OFF"
+    assert win._visual_overlay_action.isChecked() is False
+    assert win.visual_overlay._enabled is False
+
+    calls.clear()
+    win.overlay_btn.click()
+    assert calls == [True]
+    assert sm.get("overlay_enabled") is True
+    assert win._overlay_settings_dialog.panel.enable_cb.isChecked() is True
+    assert win.overlay_btn.text() == "Overlay: ON"
+    assert win._visual_overlay_action.isChecked() is True
+    assert win.visual_overlay._enabled is True
+
+    # 5. SettingsDialog Cancel leaves button/state untouched; Save syncs button, menu, dialog, and overlay
+    def _exec_cancel(dlg_self: SettingsDialog) -> int:
+        dlg_self.overlay_settings.enable_cb.setChecked(False)
+        dlg_self.reject()
+        return int(SettingsDialog.DialogCode.Rejected)
+
+    monkeypatch.setattr(SettingsDialog, "exec", _exec_cancel)
+    win._open_settings()
+    assert sm.get("overlay_enabled") is True
+    assert win.overlay_btn.isChecked() is True
+    assert win.overlay_btn.text() == "Overlay: ON"
+
+    def _exec_save_off(dlg_self: SettingsDialog) -> int:
+        dlg_self.overlay_settings.enable_cb.setChecked(False)
+        dlg_self._save_and_close()
+        return int(SettingsDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(SettingsDialog, "exec", _exec_save_off)
+    win._open_settings()
+    assert sm.get("overlay_enabled") is False
+    assert win.overlay_btn.isChecked() is False
+    assert win.overlay_btn.text() == "Overlay: OFF"
+    assert win.overlay_btn.property("state") == "off"
+    assert win._visual_overlay_action.isChecked() is False
+    assert win._overlay_settings_dialog.panel.enable_cb.isChecked() is False
+    assert win.visual_overlay._enabled is False
+    win.close()
+
+    # 6. Fresh MainWindow started with saved overlay_enabled=False initializes OFF cleanly
+    win_off = MainWindow()
+    assert win_off.overlay_btn.isChecked() is False
+    assert win_off.overlay_btn.text() == "Overlay: OFF"
+    assert win_off.overlay_btn.property("state") == "off"
+    assert win_off._visual_overlay_action is not None
+    assert win_off._visual_overlay_action.isChecked() is False
+    assert win_off.visual_overlay._enabled is False
+    win_off.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Open 5.0.0-alpha.N SemVer2 / PEP 440 Versioning & Wheel Metadata Checks
+# ---------------------------------------------------------------------------
+
+
+def _load_script_module(rel_path: str, module_name: str):
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_open_5_0_0_alpha_versioning_and_wheel_pep440_equivalence(tmp_path: Path) -> None:
+    import arenamcp
+
+    assert arenamcp.__version__ == "5.0.0-alpha.1"
+
+    release_version = _load_script_module("scripts/release_version.py", "open_release_version")
+    set_build_version = _load_script_module("scripts/set_build_version.py", "open_set_build_version")
+    packager = _load_script_module("installer/velopack/package.py", "open_velopack_package")
+
+    # release_version.master_version
+    assert release_version.master_version(1) == "5.0.0-alpha.1"
+    assert release_version.master_version(42) == "5.0.0-alpha.42"
+    with pytest.raises(ValueError):
+        release_version.master_version(0)
+    with pytest.raises(ValueError):
+        release_version.master_version(-3)
+
+    # release_version.tag_version
+    assert release_version.tag_version("v5.0.0-alpha.1") == "5.0.0-alpha.1"
+    assert release_version.tag_version("v5.0.0-beta.2") == "5.0.0-beta.2"
+    assert release_version.tag_version("v5.0.0-rc.10") == "5.0.0-rc.10"
+    assert release_version.tag_version("v5.0.0") == "5.0.0"
+    assert release_version.tag_version("v5.0.7") == "5.0.7"
+    for bad_tag in ("v4.2.1", "v5.0.0-alpha.0", "v5.0.0-alpha", "v5.0.0-dev.1", "5.0.0-alpha.1", "v5.0.01"):
+        with pytest.raises(ValueError):
+            release_version.tag_version(bad_tag)
+
+    # release_version.promotion_version
+    manifests = {
+        rid: {"lane": "master", "platform": rid, "version": "5.0.0-alpha.5", "commit": "abc123"}
+        for rid in release_version.PLATFORMS
+    }
+    assert release_version.promotion_version("v5.0.0-alpha.5", "abc123", manifests) == "5.0.0-alpha.5"
+    bad_manifests = dict(manifests)
+    bad_manifests["win-x64"] = {
+        "lane": "master",
+        "platform": "win-x64",
+        "version": "5.0.0-alpha.4",
+        "commit": "abc123",
+    }
+    with pytest.raises(ValueError):
+        release_version.promotion_version("v5.0.0-alpha.5", "abc123", bad_manifests)
+
+    # set_build_version.stamp_version
+    init_copy = tmp_path / "__init__.py"
+    init_copy.write_text('"""doc"""\n\n__version__ = "4.2.0"\n', encoding="utf-8")
+    for valid_ver in ("5.0.0-alpha.1", "5.0.0-beta.3", "5.0.0-rc.2", "5.0.0"):
+        set_build_version.stamp_version(init_copy, valid_ver)
+        assert f'__version__ = "{valid_ver}"' in init_copy.read_text(encoding="utf-8")
+    for invalid_ver in ("5.0.0a1", "v5.0.0-alpha.1", "5.0.0-dev.1", "5.0.0-alpha.01", "not-a-version"):
+        with pytest.raises(ValueError):
+            set_build_version.stamp_version(init_copy, invalid_ver)
+
+    # package.normalize_pep440_version
+    assert packager.normalize_pep440_version("5.0.0-alpha.1") == "5.0.0a1"
+    assert packager.normalize_pep440_version("5.0.0a1") == "5.0.0a1"
+    assert packager.normalize_pep440_version("v5.0.0-alpha.12") == "5.0.0a12"
+    assert packager.normalize_pep440_version("5.0.0-beta.2") == "5.0.0b2"
+    assert packager.normalize_pep440_version("5.0.0b2") == "5.0.0b2"
+    assert packager.normalize_pep440_version("5.0.0-rc.3") == "5.0.0rc3"
+    assert packager.normalize_pep440_version("5.0.0c3") == "5.0.0rc3"
+    assert packager.normalize_pep440_version("5.0.0") == "5.0.0"
+
+    # package.verify_wheel_version (PEP 440 METADATA <-> SemVer2 release version)
+    def _make_wheel(filename: str, dist_info_ver: str, metadata_ver: str) -> Path:
+        whl = tmp_path / filename
+        with zipfile.ZipFile(whl, "w") as zf:
+            zf.writestr(
+                f"arenamcp-{dist_info_ver}.dist-info/METADATA",
+                f"Metadata-Version: 2.3\nName: arenamcp\nVersion: {metadata_ver}\n",
+            )
+        return whl
+
+    whl_pep440 = _make_wheel("arenamcp-5.0.0a1-py3-none-any.whl", "5.0.0a1", "5.0.0a1")
+    packager.verify_wheel_version(whl_pep440, "5.0.0-alpha.1")
+
+    whl_semver = _make_wheel("arenamcp-5.0.0a1-semver-py3-none-any.whl", "5.0.0a1", "5.0.0-alpha.1")
+    packager.verify_wheel_version(whl_semver, "5.0.0-alpha.1")
+
+    whl_beta = _make_wheel("arenamcp-5.0.0b2-py3-none-any.whl", "5.0.0b2", "5.0.0b2")
+    packager.verify_wheel_version(whl_beta, "5.0.0-beta.2")
+
+    with pytest.raises(RuntimeError, match="differ"):
+        packager.verify_wheel_version(whl_pep440, "5.0.0-alpha.2")
+    with pytest.raises(RuntimeError, match="differ"):
+        packager.verify_wheel_version(whl_pep440, "4.2.0")

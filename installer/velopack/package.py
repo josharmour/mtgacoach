@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -75,6 +77,37 @@ def make_per_user_mac_installer(pkg: Path) -> None:
         output.replace(pkg)
 
 
+_PRE_CANON = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "c": "rc", "rc": "rc"}
+_PEP440_EQUIV_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:[._-]?(alpha|beta|rc|a|b|c)[._-]?(\d+))?$",
+    re.IGNORECASE,
+)
+
+
+def normalize_pep440_version(raw: str | None) -> str:
+    """Canonicalize SemVer2 and PEP 440 spellings (e.g. '5.0.0-alpha.1' == '5.0.0a1')."""
+    text = str(raw or "").strip()
+    match = _PEP440_EQUIV_RE.fullmatch(text)
+    if not match:
+        return text
+    base = f"{int(match.group(1))}.{int(match.group(2))}.{int(match.group(3))}"
+    if match.group(4) is not None:
+        return f"{base}{_PRE_CANON[match.group(4).lower()]}{int(match.group(5))}"
+    return base
+
+
+def verify_wheel_version(wheel: Path, version: str) -> None:
+    """Verify the built wheel's METADATA Version matches the SemVer2 release version."""
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
+        wheel_version = BytesParser().parsebytes(archive.read(metadata))["Version"]
+    if normalize_pep440_version(wheel_version) != normalize_pep440_version(version):
+        raise RuntimeError(
+            f"App version {wheel_version!r} and package version {version!r} differ; "
+            "stamp the release version before building the wheel"
+        )
+
+
 def main() -> None:
     rid, version = sys.argv[1:3]
     channel = f"open-{rid}"
@@ -89,6 +122,7 @@ def main() -> None:
     OUTPUT.mkdir(parents=True, exist_ok=True)
 
     wheel = next((ROOT / "dist").glob("arenamcp-*.whl"))
+    verify_wheel_version(wheel, version)
     run(
         "dotnet",
         "publish",
