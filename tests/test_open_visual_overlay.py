@@ -1579,7 +1579,8 @@ def test_match_overlay_survives_benign_chunks_clears_on_play_and_supports_banner
     session._on_log_chunk(played_land_chunk)
     assert frames[-1]["mode"] == "none"
 
-    # 4. Non-card advice ("Pass the turn...") still emits a Match banner overlay instead of nothing.
+    # 4. Non-card Pass advice emits explicit Phase 5.2 PASS decision_chip (bottom_right),
+    # and generic non-card advice without a decision chip still falls back to a Match banner.
     monkeypatch.setattr(
         session.coach,
         "get_advice",
@@ -1587,8 +1588,20 @@ def test_match_overlay_survives_benign_chunks_clears_on_play_and_supports_banner
     )
     session.request_advice(force=True)
     assert frames[-1]["mode"] == "match"
+    assert frames[-1]["decision_chip"] is not None
+    assert frames[-1]["decision_chip"]["kind"] == "pass"
+    assert frames[-1]["decision_chip"]["label"] == "PASS"
+    assert frames[-1]["decision_chip"]["placement"] == "bottom_right"
+
+    monkeypatch.setattr(
+        session.coach,
+        "get_advice",
+        lambda *args, **kwargs: "Stay patient and protect your life total this turn.",
+    )
+    session.request_advice(force=True)
+    assert frames[-1]["mode"] == "match"
     assert frames[-1]["banner"] is not None
-    assert "Pass the turn" in frames[-1]["banner"]["title"]
+    assert "Stay patient" in frames[-1]["banner"]["title"]
 
 
 def test_packaging_pyobjc_deps_tls_init_and_native_win32_enum_tracking(monkeypatch) -> None:
@@ -2084,3 +2097,775 @@ def test_open_multipart_step_advancement_short_names_and_target_spells(monkeypat
         c["kind"] == "cast" and c["card"] == "Boltwave" and c["target"] == "Opponent"
         for c in face_f["match_callouts"]
     )
+
+
+# ---------------------------------------------------------------------------
+# 11. Phase 5 Open Engine Wiring: Draft Pool Pulse, BO3 Sideboard, Sealed Top-3,
+#     Match Decision/Danger Chips & Multipart Steps, and SettingsDialog Calibrator
+# ---------------------------------------------------------------------------
+
+
+def test_open_phase53_draft_pool_pulse_synergy_wheels_and_rationale(monkeypatch, tmp_path: Path) -> None:
+    sm = SettingsManager(tmp_path / "settings.json")
+    monkeypatch.setattr("arenamcp.open_coach.get_settings", lambda: sm)
+
+    cards = {
+        # Drafted pool (5 cards: 3 creatures + 2 spells incl. artifacts & 0 removal -> triggers curve + needs)
+        7301: CardInfo(
+            name="Clockwork Automaton",
+            type_line="Artifact Creature — Construct",
+            mana_cost="{2}",
+            oracle_text="Whenever another artifact enters under your control, put a +1/+1 counter on Clockwork Automaton.",
+            colors=[],
+        ),
+        7302: CardInfo(
+            name="Goblin Tinkerer",
+            type_line="Creature — Goblin Artificer",
+            mana_cost="{1}{R}",
+            oracle_text="When Goblin Tinkerer enters, create a Treasure token.",
+            colors=["R"],
+        ),
+        7303: CardInfo(
+            name="Nightblade Rogue",
+            type_line="Creature — Human Rogue",
+            mana_cost="{2}{B}",
+            oracle_text="Menace",
+            colors=["B"],
+        ),
+        7304: CardInfo(
+            name="Scrap Salvage",
+            type_line="Sorcery",
+            mana_cost="{1}{R}",
+            oracle_text="Draw two cards, then discard a card.",
+            colors=["R"],
+        ),
+        7305: CardInfo(
+            name="Dark Bargain",
+            type_line="Instant",
+            mana_cost="{3}{B}",
+            oracle_text="Look at the top three cards of your library.",
+            colors=["B"],
+        ),
+        # Current pack cards
+        7310: CardInfo(
+            name="Forged Warblade",
+            type_line="Artifact — Equipment",
+            mana_cost="{1}{R}",
+            oracle_text="Equipped creature gets +2/+0. Equip {1}.",
+            colors=["R"],
+        ),
+        7311: CardInfo(
+            name="Late Wheel Trinket",
+            type_line="Artifact",
+            mana_cost="{1}",
+            oracle_text="{T}: Add {C}.",
+            colors=[],
+        ),
+        7312: CardInfo(
+            name="Premium Bomb Dragon",
+            type_line="Creature — Dragon",
+            mana_cost="{3}{R}{R}",
+            oracle_text="Flying, haste",
+            colors=["R"],
+        ),
+    }
+    stats = {
+        "Forged Warblade": DraftStats(
+            name="Forged Warblade",
+            set_code="TRK",
+            gih_wr=0.578,
+            alsa=4.1,
+            iwd=0.03,
+            games_in_hand=5000,
+            grade="B+",
+        ),
+        "Late Wheel Trinket": DraftStats(
+            name="Late Wheel Trinket",
+            set_code="TRK",
+            gih_wr=0.515,
+            alsa=11.8,
+            iwd=-0.01,
+            games_in_hand=4000,
+            grade="C-",
+        ),
+        "Premium Bomb Dragon": DraftStats(
+            name="Premium Bomb Dragon",
+            set_code="TRK",
+            gih_wr=0.642,
+            alsa=1.6,
+            iwd=0.09,
+            games_in_hand=6000,
+            grade="A+",
+        ),
+    }
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(
+        on_overlay=frames.append,
+        backend=_StaticLLM(
+            json.dumps(
+                {
+                    "picks": [{"grp_id": 7312, "reason": "Unbeatable top-end flyer in BR."}],
+                    "plan": "Draft aggressive BR artifacts.",
+                    "lane": "BR",
+                    "needs": ["2-drops", "removal"],
+                    "alternative": {"grp_id": 7310, "reason": "Artifact synergy."},
+                }
+            )
+        ),
+    )
+    session._draft_stats_cache = _DictDraftStats(stats)
+    session.draft_state.picked_cards = [7301, 7302, 7303, 7304, 7305]
+
+    session._advise_draft_pack(
+        {
+            "event_name": "QuickDraft_TRK_20261210",
+            "set_code": "TRK",
+            "pack_number": 1,
+            "pick_number": 2,
+            "picks_per_pack": 1,
+            "cards_in_pack": [7310, 7311, 7312],
+        }
+    )
+
+    assert len(frames) >= 2
+    phase1 = frames[0]
+    phase2 = frames[-1]
+
+    # Both Phase-1 initial and Phase-2 recommended frames carry enriched DraftPoolPulse + synergy + wheels
+    for fr in (phase1, phase2):
+        pulse = fr["draft_pool_pulse"]
+        assert pulse is not None
+        assert pulse["total_picked"] == 5
+        assert pulse["creatures"] == 3
+        assert pulse["spells"] == 2
+        assert pulse["lands"] == 0
+        assert dict(pulse["curve"])["2"] == 3  # Automaton (2), Tinkerer (2), Salvage (2)
+        by_id = {b["grp_id"]: b for b in fr["draft_badges"]}
+        assert by_id[7310]["synergy_tag"]  # Artifact synergy with Clockwork Automaton
+        assert by_id[7311]["likely_wheels"] is True  # pick 2, ALSA 11.8 >= 9.5
+        assert by_id[7312]["likely_wheels"] is False  # pick 2, ALSA 1.6
+
+    assert "removal" in phase2["draft_pool_pulse"]["needs"]
+    assert "Unbeatable top-end flyer" in phase2["banner"]["subtitle"]
+
+    # Control: P1P1 with empty picked_cards emits draft_pool_pulse=None
+    frames.clear()
+    session.draft_state.picked_cards = []
+    session._advise_draft_pack(
+        {
+            "event_name": "QuickDraft_TRK_20261210",
+            "set_code": "TRK",
+            "pack_number": 1,
+            "pick_number": 1,
+            "picks_per_pack": 1,
+            "cards_in_pack": [7310, 7312],
+            "picked_cards": [],
+        }
+    )
+    assert frames[-1]["draft_pool_pulse"] is None
+
+
+def test_open_phase54_bo3_sideboard_overlay_swaps_live_update_and_clear(monkeypatch) -> None:
+    import threading
+
+    cards = {
+        3001: CardInfo(
+            name="Stock Up",
+            type_line="Sorcery",
+            mana_cost="{2}{U}",
+            oracle_text="Look at the top five cards of your library.",
+            colors=["U"],
+        ),
+        3002: CardInfo(
+            name="Island",
+            type_line="Basic Land — Island",
+            mana_cost="",
+            oracle_text="{T}: Add {U}.",
+            colors=[],
+        ),
+        3003: CardInfo(
+            name="Swamp",
+            type_line="Basic Land — Swamp",
+            mana_cost="",
+            oracle_text="{T}: Add {B}.",
+            colors=[],
+        ),
+        3004: CardInfo(
+            name="Go for the Throat",
+            type_line="Instant",
+            mana_cost="{1}{B}",
+            oracle_text="Destroy target nonartifact creature.",
+            colors=["B"],
+        ),
+        3010: CardInfo(
+            name="Cut Down",
+            type_line="Instant",
+            mana_cost="{B}",
+            oracle_text="Destroy target creature with total power and toughness 5 or less.",
+            colors=["B"],
+        ),
+        3011: CardInfo(
+            name="Duress",
+            type_line="Sorcery",
+            mana_cost="{B}",
+            oracle_text="Target opponent reveals their hand.",
+            colors=["B"],
+        ),
+        3090: CardInfo(
+            name="Monastery Swiftspear",
+            type_line="Creature — Human Monk",
+            mana_cost="{R}",
+            oracle_text="Haste, prowess",
+            colors=["R"],
+        ),
+    }
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    # 60-card maindeck: 4 Stock Up, 32 Go for the Throat, 12 Island, 12 Swamp; 15-card sideboard: 4 Cut Down, 11 Duress
+    main_ids = [3001] * 4 + [3004] * 32 + [3002] * 12 + [3003] * 12
+    side_ids = [3010] * 4 + [3011] * 11
+
+    sb_emitted = threading.Event()
+    frames: list[dict[str, Any]] = []
+    advice: list[str] = []
+
+    def _on_overlay(frame: dict[str, Any]) -> None:
+        frames.append(frame)
+        if frame.get("mode") == "deckbuild":
+            sb_emitted.set()
+
+    session = OpenCoachSession(
+        on_advice=advice.append,
+        on_overlay=_on_overlay,
+        backend=_StaticLLM(""),
+    )
+    monkeypatch.setattr(session.trigger_detector, "check_triggers", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        session.coach,
+        "recommend_sideboard",
+        lambda main, side, opp, **_kw: (
+            "**IN**:\n"
+            "- 2x Cut Down — answers early aggro\n"
+            "**OUT**:\n"
+            "- 2x Stock Up — too slow on the draw\n"
+            "**PLAN**:\n"
+            "Lower your curve against Mono Red aggro."
+        ),
+    )
+
+    from arenamcp.gamestate import Player
+
+    session.game_state.match_id = "bo3-match-1"
+    session.game_state.game_number = 1
+    session.game_state.set_local_seat_id(1, source=2)
+    session.game_state.players[1] = Player(seat_id=1, life_total=20)
+    session.game_state.players[2] = Player(seat_id=2, life_total=20)
+    session.game_state.deck_cards = list(main_ids)
+    session.game_state.sideboard_cards = list(side_ids)
+    session.game_state.last_game_result = {"winner_seat_id": 2}
+    session.game_state.played_cards[2] = [3090]
+    session.game_state.pending_decision = "Sideboard"
+    session.game_state.decision_context = {"type": "sideboard"}
+    session.game_state.publish_snapshot()
+
+    # Trigger sideboarding via _on_log_chunk
+    session._on_log_chunk("[UnityCrossThreadLogger]ClientUIEvent {}\n")
+    assert sb_emitted.wait(timeout=3.0), "Expected BO3 sideboard overlay frame to be emitted"
+
+    sb_frame = frames[-1]
+    assert sb_frame["mode"] == "deckbuild"
+    summary = sb_frame["deckbuild_summary"]
+    assert summary["variant"] == "sideboard"
+    assert summary["target_total"] == 60
+    assert summary["current_total"] == 60
+    assert summary["to_add"] == 2
+    assert summary["to_cut"] == 2
+    assert "Game 2 vs Mono Red (On Play)" in summary["matchup_label"]
+    assert "+2 Cut Down" in summary["swap_summary"]
+    assert "−2 Stock Up" in summary["swap_summary"]
+    add_badge = next(b for b in sb_frame["deckbuild_badges"] if b["action"] == "add")
+    cut_badge = next(b for b in sb_frame["deckbuild_badges"] if b["action"] == "cut")
+    assert add_badge["name"] == "Cut Down" and add_badge["delta"] == 2
+    assert "early aggro" in add_badge["reason"]
+    assert cut_badge["name"] == "Stock Up" and cut_badge["delta"] == -2
+    assert "too slow" in cut_badge["reason"]
+
+    # Another log chunk while still sideboarding must NOT clear the sideboard overlay
+    session._on_log_chunk("[UnityCrossThreadLogger]ClientUIEvent {}\n")
+    assert frames[-1]["mode"] == "deckbuild"
+
+    # Live DeckSubmit applying the 2 swaps updates sideboard overlay to Ready
+    swapped_main = [
+        {"cardId": 3001, "quantity": 2},
+        {"cardId": 3010, "quantity": 2},
+        {"cardId": 3004, "quantity": 32},
+        {"cardId": 3002, "quantity": 12},
+        {"cardId": 3003, "quantity": 12},
+    ]
+    swapped_side = [
+        {"cardId": 3010, "quantity": 2},
+        {"cardId": 3001, "quantity": 2},
+        {"cardId": 3011, "quantity": 11},
+    ]
+    session._on_log_chunk(
+        "[UnityCrossThreadLogger]DeckSubmit\n"
+        + json.dumps({"Deck": {"MainDeck": swapped_main, "Sideboard": swapped_side}})
+        + "\n"
+    )
+    assert frames[-1]["mode"] == "deckbuild"
+    assert frames[-1]["deckbuild_summary"]["to_add"] == 0
+    assert frames[-1]["deckbuild_summary"]["to_cut"] == 0
+    assert "Ready" in frames[-1]["banner"]["title"]
+
+    # Entering Game 2 (leaving sideboarding) automatically clears the "deckbuild" overlay
+    session.game_state.pending_decision = None
+    session.game_state.decision_context = None
+    session._on_log_chunk(_gre_turn_chunk(1, "Phase_Main1"))
+    assert frames[-1]["mode"] == "none"
+
+    # Parser unit checks: inline "+2/-2", verb clauses, and unchanged control
+    main_dicts = [{"grp_id": 3001, "name": "Stock Up", "type_line": "Sorcery"}] * 4
+    side_dicts = [{"grp_id": 3010, "name": "Cut Down", "type_line": "Instant"}] * 4
+    parsed_signed = OpenCoachSession._parse_sideboard_swaps(
+        "+2 Cut Down, -2 Stock Up against aggro.", main_dicts, side_dicts
+    )
+    assert parsed_signed["recommended_main"] == {3001: 2, 3010: 2}
+
+    parsed_verbs = OpenCoachSession._parse_sideboard_swaps(
+        "Bring in 2 Cut Down and cut 2 Stock Up.", main_dicts, side_dicts
+    )
+    assert parsed_verbs["recommended_main"] == {3001: 2, 3010: 2}
+
+    parsed_unchanged = OpenCoachSession._parse_sideboard_swaps(
+        "No changes needed — keep the same 60.", main_dicts, side_dicts
+    )
+    assert parsed_unchanged["recommended_main"] == {3001: 4}
+
+
+def test_open_phase55_sealed_archetype_options_and_bomb_removal_priority(monkeypatch) -> None:
+    cards: dict[int, CardInfo] = {
+        9901: CardInfo(
+            name="Mountain", type_line="Basic Land — Mountain", mana_cost="", oracle_text="{T}: Add {R}."
+        ),
+        9902: CardInfo(
+            name="Swamp", type_line="Basic Land — Swamp", mana_cost="", oracle_text="{T}: Add {B}."
+        ),
+        9903: CardInfo(
+            name="Island", type_line="Basic Land — Island", mana_cost="", oracle_text="{T}: Add {U}."
+        ),
+        9904: CardInfo(
+            name="Forest", type_line="Basic Land — Forest", mana_cost="", oracle_text="{T}: Add {G}."
+        ),
+        9905: CardInfo(
+            name="Plains", type_line="Basic Land — Plains", mana_cost="", oracle_text="{T}: Add {W}."
+        ),
+    }
+    stats: dict[str, DraftStats] = {}
+    pool_ids: list[int] = []
+
+    # Build a rich 3-color Sealed pool (R, B, G) so fallback_deck generates >= 2 distinct archetype options:
+    # Red: 1 A+ Bomb + 3 Removal + 10 Creatures
+    cards[8500] = CardInfo(
+        name="Inferno Sovereign",
+        type_line="Creature — Dragon",
+        mana_cost="{3}{R}{R}",
+        oracle_text="Flying, haste",
+        colors=["R"],
+    )
+    stats["Inferno Sovereign"] = DraftStats(
+        name="Inferno Sovereign",
+        set_code="TRK",
+        gih_wr=0.655,
+        alsa=1.3,
+        iwd=0.09,
+        games_in_hand=5000,
+        grade="A+",
+    )
+    pool_ids.append(8500)
+    for i in range(3):
+        gid = 8510 + i
+        nm = f"Scorching Bolt {i + 1}"
+        cards[gid] = CardInfo(
+            name=nm,
+            type_line="Instant",
+            mana_cost="{1}{R}",
+            oracle_text="Deal 4 damage to target creature.",
+            colors=["R"],
+        )
+        stats[nm] = DraftStats(
+            name=nm, set_code="TRK", gih_wr=0.582, alsa=3.1, iwd=0.04, games_in_hand=5000, grade="B+"
+        )
+        pool_ids.append(gid)
+    for i in range(10):
+        gid = 8520 + i
+        nm = f"Red Raider {i + 1}"
+        cards[gid] = CardInfo(
+            name=nm,
+            type_line="Creature — Goblin",
+            mana_cost="{1}{R}" if i < 5 else "{2}{R}",
+            oracle_text="Haste",
+            colors=["R"],
+        )
+        stats[nm] = DraftStats(
+            name=nm, set_code="TRK", gih_wr=0.545, alsa=6.2, iwd=0.01, games_in_hand=5000, grade="C+"
+        )
+        pool_ids.append(gid)
+
+    # Black: 1 A Bomb + 3 Removal + 10 Creatures
+    cards[8600] = CardInfo(
+        name="Abyssal Overlord",
+        type_line="Creature — Demon",
+        mana_cost="{3}{B}{B}",
+        oracle_text="Flying, lifelink",
+        colors=["B"],
+    )
+    stats["Abyssal Overlord"] = DraftStats(
+        name="Abyssal Overlord",
+        set_code="TRK",
+        gih_wr=0.640,
+        alsa=1.5,
+        iwd=0.08,
+        games_in_hand=5000,
+        grade="A",
+    )
+    pool_ids.append(8600)
+    for i in range(3):
+        gid = 8610 + i
+        nm = f"Clean Murder {i + 1}"
+        cards[gid] = CardInfo(
+            name=nm,
+            type_line="Instant",
+            mana_cost="{1}{B}{B}",
+            oracle_text="Destroy target creature.",
+            colors=["B"],
+        )
+        stats[nm] = DraftStats(
+            name=nm, set_code="TRK", gih_wr=0.575, alsa=3.5, iwd=0.03, games_in_hand=5000, grade="B"
+        )
+        pool_ids.append(gid)
+    for i in range(10):
+        gid = 8620 + i
+        nm = f"Black Stalker {i + 1}"
+        cards[gid] = CardInfo(
+            name=nm,
+            type_line="Creature — Rogue",
+            mana_cost="{1}{B}" if i < 5 else "{2}{B}",
+            oracle_text="Menace",
+            colors=["B"],
+        )
+        stats[nm] = DraftStats(
+            name=nm, set_code="TRK", gih_wr=0.540, alsa=6.5, iwd=0.0, games_in_hand=5000, grade="C"
+        )
+        pool_ids.append(gid)
+
+    # Green: 1 A- Bomb + 11 Creatures (creates viable RG / BG alternatives for Top-3 strip)
+    cards[8700] = CardInfo(
+        name="Primeval Behemoth",
+        type_line="Creature — Beast",
+        mana_cost="{4}{G}{G}",
+        oracle_text="Trample, reach",
+        colors=["G"],
+    )
+    stats["Primeval Behemoth"] = DraftStats(
+        name="Primeval Behemoth",
+        set_code="TRK",
+        gih_wr=0.620,
+        alsa=2.0,
+        iwd=0.06,
+        games_in_hand=5000,
+        grade="A-",
+    )
+    pool_ids.append(8700)
+    for i in range(11):
+        gid = 8710 + i
+        nm = f"Forest Tracker {i + 1}"
+        cards[gid] = CardInfo(
+            name=nm,
+            type_line="Creature — Elf",
+            mana_cost="{1}{G}" if i < 5 else "{2}{G}",
+            oracle_text="Vigilance",
+            colors=["G"],
+        )
+        stats[nm] = DraftStats(
+            name=nm, set_code="TRK", gih_wr=0.538, alsa=6.8, iwd=0.0, games_in_hand=5000, grade="C"
+        )
+        pool_ids.append(gid)
+
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(
+        on_overlay=frames.append,
+        backend=_StaticLLM("[BACKEND ERROR] offline"),
+    )
+    session._draft_stats_cache = _DictDraftStats(stats)
+    session.draft_state.is_sealed = True
+
+    session._advise_sealed_pool(pool_ids, "TRK", "Sealed_TRK_20261210")
+
+    deck_frames = [f for f in frames if f["mode"] == "deckbuild"]
+    assert deck_frames
+    frame = deck_frames[-1]
+    summary = frame["deckbuild_summary"]
+    assert summary["variant"] == "limited"
+    assert summary["target_spells"] > 0
+    assert summary["target_lands"] > 0
+
+    # Top-3 Archetype Comparison populated with WR, bombs, removal, lands, and selected flag
+    arch_opts = summary["archetype_options"]
+    assert len(arch_opts) >= 2
+    assert arch_opts[0]["selected"] is True
+    assert all(opt["selected"] is False for opt in arch_opts[1:])
+    assert arch_opts[0]["avg_gih_wr"] is not None and 0.45 < arch_opts[0]["avg_gih_wr"] < 0.80
+    assert arch_opts[0]["bombs"] >= 1
+    assert arch_opts[0]["lands"] > 0
+
+    # Add badges sorted Bombs -> Removal -> other cards
+    add_badges = [b for b in frame["deckbuild_badges"] if b["action"] == "add"]
+    assert add_badges
+    role_ranks = [
+        0 if b["role_tag"] == "Bomb" else (1 if b["role_tag"] == "Removal" else 2) for b in add_badges
+    ]
+    assert role_ranks == sorted(role_ranks)
+    assert add_badges[0]["role_tag"] == "Bomb"
+    assert any(b["role_tag"] == "Removal" for b in add_badges)
+
+
+def test_open_phase52_match_decision_chips_crackback_danger_and_multipart_steps(monkeypatch) -> None:
+    cards = {
+        1001: CardInfo(
+            name="Mountain", type_line="Basic Land — Mountain", mana_cost="", oracle_text="{T}: Add {R}."
+        ),
+        1002: CardInfo(
+            name="Lightning Strike",
+            type_line="Instant",
+            mana_cost="{1}{R}",
+            oracle_text="Lightning Strike deals 3 damage to any target.",
+        ),
+        1003: CardInfo(
+            name="Sheoldred, the Apocalypse",
+            type_line="Legendary Creature — Phyrexian Praetor",
+            mana_cost="{2}{B}{B}",
+            oracle_text="Deathtouch",
+        ),
+        1004: CardInfo(
+            name="Monastery Swiftspear",
+            type_line="Creature — Human Monk",
+            mana_cost="{R}",
+            oracle_text="Haste, prowess",
+        ),
+    }
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _DictCardDB(cards))
+
+    frames: list[dict[str, Any]] = []
+    session = OpenCoachSession(on_overlay=frames.append, backend=_StaticLLM(""))
+    monkeypatch.setattr(session.trigger_detector, "check_triggers", lambda *_a, **_kw: [])
+
+    def _chunk(
+        gs_id: int,
+        *,
+        local_life: int,
+        hand_ids: list[int],
+        bf_ids: list[int],
+        objs: list[dict[str, Any]],
+        pending_mulligan: bool = False,
+    ) -> str:
+        msgs: list[dict[str, Any]] = [
+            {
+                "type": "GREMessageType_GameStateMessage",
+                "systemSeatIds": [1],
+                "gameStateMessage": {
+                    "gameStateId": gs_id,
+                    "players": [
+                        {"systemSeatNumber": 1, "lifeTotal": local_life},
+                        {"systemSeatNumber": 2, "lifeTotal": 12},
+                    ],
+                    "turnInfo": {
+                        "turnNumber": 4,
+                        "activePlayer": 1,
+                        "priorityPlayer": 1,
+                        "phase": "Phase_Main1",
+                    },
+                    "zones": [
+                        {
+                            "zoneId": 10,
+                            "type": "ZoneType_Hand",
+                            "ownerSeatId": 1,
+                            "objectInstanceIds": hand_ids,
+                        },
+                        {"zoneId": 20, "type": "ZoneType_Battlefield", "objectInstanceIds": bf_ids},
+                    ],
+                    "gameObjects": objs,
+                },
+            }
+        ]
+        if pending_mulligan:
+            msgs.append(
+                {
+                    "type": "GREMessageType_MulliganReq",
+                    "systemSeatIds": [1],
+                    "mulliganReq": {"mulliganCount": 0},
+                }
+            )
+        return (
+            "[UnityCrossThreadLogger]GreToClientEvent\n"
+            + json.dumps({"greToClientEvent": {"greToClientMessages": msgs}})
+            + "\n"
+        )
+
+    base_objs = [
+        {"instanceId": 101, "grpId": 1001, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {"instanceId": 102, "grpId": 1002, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 10},
+        {
+            "instanceId": 201,
+            "grpId": 1004,
+            "ownerSeatId": 1,
+            "controllerSeatId": 1,
+            "zoneId": 20,
+            "power": {"value": 1},
+            "toughness": {"value": 2},
+        },
+        {
+            "instanceId": 301,
+            "grpId": 1003,
+            "ownerSeatId": 2,
+            "controllerSeatId": 2,
+            "zoneId": 20,
+            "power": {"value": 4},
+            "toughness": {"value": 5},
+        },
+    ]
+
+    # 1. Decision chips: PASS, MODE 2, ENTER TAPPED, and KEEP/MULLIGAN
+    session._on_log_chunk(_chunk(10, local_life=18, hand_ids=[101, 102], bf_ids=[201, 301], objs=base_objs))
+    for advice_str, expected_kind, expected_label in (
+        ("Pass priority and hold Lightning Strike for end step.", "pass", "PASS"),
+        ("Choose mode 2: Deal 4 damage to target creature.", "modal", "MODE 2"),
+        ("Have Blood Crypt enter tapped to save 2 life.", "land_entry", "ENTER TAPPED"),
+    ):
+        monkeypatch.setattr(session.coach, "get_advice", lambda *_a, _t=advice_str, **_kw: _t)
+        session.request_advice(force=True)
+        chip = frames[-1]["decision_chip"]
+        assert chip is not None
+        assert chip["kind"] == expected_kind
+        assert chip["label"] == expected_label
+
+    # Mulligan decision chip
+    session._on_log_chunk(
+        _chunk(11, local_life=20, hand_ids=[101, 102], bf_ids=[], objs=base_objs[:2], pending_mulligan=True)
+    )
+    monkeypatch.setattr(session.coach, "get_advice", lambda *_a, **_kw: "Keep this hand — smooth curve.")
+    session.request_advice(force=True)
+    assert frames[-1]["decision_chip"] is not None
+    assert frames[-1]["decision_chip"]["kind"] == "mulligan"
+    assert "KEEP" in frames[-1]["decision_chip"]["label"]
+
+    # 2. Danger chip: opponent 4/5 on board at local_life=4 (lethal crackback) vs safe local_life=18 control
+    session._on_log_chunk(_chunk(12, local_life=4, hand_ids=[101, 102], bf_ids=[201, 301], objs=base_objs))
+    monkeypatch.setattr(
+        session.coach,
+        "get_advice",
+        lambda *_a, **_kw: "Attack with Monastery Swiftspear — watch out for lethal on crackback.",
+    )
+    session.request_advice(force=True)
+    assert frames[-1]["danger_chip"] is not None
+    assert frames[-1]["danger_chip"]["accent"] == "crimson"
+
+    session._on_log_chunk(_chunk(13, local_life=18, hand_ids=[101, 102], bf_ids=[201, 301], objs=base_objs))
+    monkeypatch.setattr(session.coach, "get_advice", lambda *_a, **_kw: "Attack with Monastery Swiftspear.")
+    session.request_advice(force=True)
+    assert frames[-1]["danger_chip"] is None
+
+    # 3. Multipart 1->2->3 sequence numbering and step promotion via advance_match_overlay_frame
+    monkeypatch.setattr(
+        session.coach,
+        "get_advice",
+        lambda *_a, **_kw: (
+            "Play Mountain, then cast Lightning Strike on Sheoldred, the Apocalypse, "
+            "then attack with Monastery Swiftspear."
+        ),
+    )
+    session.request_advice(force=True)
+    seq_frame = frames[-1]
+    assert seq_frame["mode"] == "match"
+    hl_by_name = {h["name"]: h for h in seq_frame["match_highlights"]}
+    assert hl_by_name["Mountain"]["step_index"] == 1 and hl_by_name["Mountain"]["is_active_step"] is True
+    assert (
+        hl_by_name["Lightning Strike"]["step_index"] == 2
+        and hl_by_name["Lightning Strike"]["is_active_step"] is False
+    )
+    assert (
+        hl_by_name["Monastery Swiftspear"]["step_index"] == 3
+        and hl_by_name["Monastery Swiftspear"]["is_active_step"] is False
+    )
+
+    # Step 1 completes (Mountain moves Hand -> Battlefield): Step 2 promotes to 1 (active), Step 3 -> 2
+    objs_after_land = [
+        {"instanceId": 101, "grpId": 1001, "ownerSeatId": 1, "controllerSeatId": 1, "zoneId": 20},
+        *base_objs[1:],
+    ]
+    session._on_log_chunk(
+        _chunk(14, local_life=18, hand_ids=[102], bf_ids=[101, 201, 301], objs=objs_after_land)
+    )
+    step2_frame = frames[-1]
+    assert step2_frame["mode"] == "match"
+    hl2 = {h["name"]: h for h in step2_frame["match_highlights"]}
+    assert "Mountain" not in hl2
+    assert hl2["Lightning Strike"]["step_index"] == 1 and hl2["Lightning Strike"]["is_active_step"] is True
+    assert (
+        hl2["Monastery Swiftspear"]["step_index"] == 2
+        and hl2["Monastery Swiftspear"]["is_active_step"] is False
+    )
+
+    # Step 2 completes (Lightning Strike leaves hand): Step 3 becomes sole active unnumbered step (step_index=0)
+    objs_after_strike = [objs_after_land[0], *base_objs[2:]]
+    session._on_log_chunk(
+        _chunk(15, local_life=18, hand_ids=[], bf_ids=[101, 201, 301], objs=objs_after_strike)
+    )
+    step3_frame = frames[-1]
+    assert step3_frame["mode"] == "match"
+    assert [h["name"] for h in step3_frame["match_highlights"]] == ["Monastery Swiftspear"]
+    assert step3_frame["match_highlights"][0]["step_index"] == 0
+    assert step3_frame["match_highlights"][0]["is_active_step"] is True
+
+
+def test_open_settings_dialog_calibrator_and_constructed_diff_cancel_vs_save(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    reset_settings()
+    sm = SettingsManager(tmp_path / "settings.json")
+    monkeypatch.setattr("arenamcp.desktop.settings_dialog.get_settings", lambda: sm)
+    _qapp()
+
+    # Cancel discards calibrated custom grid and constructed_diff toggle
+    dlg_cancel = SettingsDialog()
+    osw = dlg_cancel.overlay_settings
+    osw.constructed_diff_cb.setChecked(True)
+    osw._on_grid_calibrated([0.12, 0.18, 0.62, 0.64])
+    assert osw.grid_status_label.text() == "Custom calibrated"
+    dlg_cancel.reject()
+    assert sm.get("overlay_constructed_diff") is False
+    assert sm.get("overlay_grid_custom_rect") is None
+
+    # Save persists both calibrated custom grid and constructed_diff toggle
+    dlg_save = SettingsDialog()
+    osw2 = dlg_save.overlay_settings
+    osw2.constructed_diff_cb.setChecked(True)
+    osw2._on_grid_calibrated([0.12, 0.18, 0.62, 0.64])
+    dlg_save._save_and_close()
+    assert sm.get("overlay_constructed_diff") is True
+    assert sm.get("overlay_grid_custom_rect") == [0.12, 0.18, 0.62, 0.64]
+
+    # Reset + Save clears overlay_grid_custom_rect back to None on disk
+    dlg_reset = SettingsDialog()
+    osw3 = dlg_reset.overlay_settings
+    assert osw3.grid_status_label.text() == "Custom calibrated"
+    osw3._reset_grid_calibration()
+    assert osw3.grid_status_label.text() == "Preset default"
+    dlg_reset._save_and_close()
+    reloaded = SettingsManager(tmp_path / "settings.json")
+    assert reloaded.get("overlay_grid_custom_rect") is None
+    assert reloaded.get("overlay_constructed_diff") is True

@@ -18,9 +18,11 @@ from arenamcp.overlay_models import (
     MatchCallout,
     MatchHighlight,
     OverlayBanner,
+    OverlayDecisionChip,
     OverlayFrame,
     OverlayPoint,
     OverlayRect,
+    OverlayStatusPill,
     empty_overlay_frame,
     normalize_cue_source,
 )
@@ -134,6 +136,104 @@ _OBJECT_FIRST_TARGET_VERB_RE = re.compile(
 )
 
 _FACE_TARGET_RE = re.compile(r"\b(?:opponent(?:'s)?|opp(?:'s)?|face|their\s+face|them)\b", re.IGNORECASE)
+
+_DECISION_CHIP_PRIORITY: dict[str, int] = {
+    "pass": 1,
+    "decision": 1,
+    "land_entry": 2,
+    "modal": 3,
+    "mulligan": 4,
+    "warning": 4,
+}
+
+_ORDINAL_MODE_MAP: dict[str, int] = {
+    "first": 1,
+    "1st": 1,
+    "second": 2,
+    "2nd": 2,
+    "third": 3,
+    "3rd": 3,
+    "fourth": 4,
+    "4th": 4,
+    "fifth": 5,
+    "5th": 5,
+}
+
+_MODAL_NUM_RE = re.compile(
+    r"(?:(?:\b(?:choose|pick|select|use|take)\s+(?:the\s+)?)|^\s*)mode\s*#?(\d+)\b"
+    r"(?:\s*[:\-–—]\s*(.+)|\s+(to\s+.+))?",
+    re.IGNORECASE,
+)
+
+_MODAL_ORDINAL_RE = re.compile(
+    r"\b(?:choose|pick|select|use|take)\s+(?:the\s+)?"
+    r"(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\s+(?:mode|option)\b"
+    r"(?:\s*[:\-–—]\s*(.+)|\s+(to\s+.+))?",
+    re.IGNORECASE,
+)
+
+_MODAL_OPTION_NUM_RE = re.compile(
+    r"\b(?:choose|pick|select)\s+(?:the\s+)?option\s*#?(\d+)\b"
+    r"(?:\s*[:\-–—]\s*(.+)|\s+(to\s+.+))?",
+    re.IGNORECASE,
+)
+
+_LAND_ENTER_TAPPED_RE = re.compile(
+    r"\b(?:"
+    r"enter(?:s|ing)?\s+tapped"
+    r"|come(?:s|ing)?\s+in\s+tapped"
+    r"|play(?:s|ing)?\s+(?:it|this(?:\s+land)?|the\s+land)\s+tapped"
+    r"|(?:don['’]?t|do\s+not|decline\s+to|avoid)\s+pay(?:ing)?\s+(?:\d+\s+)?life"
+    r"|save\s+\d+\s+life\b.*\btapped"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_LAND_PAY_LIFE_RE = re.compile(
+    r"\b(?:"
+    r"pay\s+(\d+)\s+life"
+    r"|enter(?:s|ing)?\s+untapped"
+    r"|come(?:s|ing)?\s+in\s+untapped"
+    r"|shock\s+(?:it\s+in|in|yourself)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PASS_EXPLICIT_RE = re.compile(
+    r"\bpass(?:\s+priority|\s+(?:the\s+)?turn|\s+here|\s+for\s+now|\s+with\b|\s+and\b|\s+to\b|\s*$)",
+    re.IGNORECASE,
+)
+_PASS_NEGATED_RE = re.compile(r"\b(?:don['’]?t|do\s+not|never)\s+pass\b", re.IGNORECASE)
+_HOLD_PRIORITY_RE = re.compile(
+    r"(?:^\s*hold(?:\s+up)?(?:\s+|$))"
+    r"|\bhold\s+(?:priority|up\s+mana|mana\s+up|open\s+mana)\b"
+    r"|\b(?:keep|leave)\s+(?:your\s+|the\s+)?mana\s+(?:up|open)\b"
+    r"|\bleave\s+(?:up|open)\s+(?:mana|[a-z]+\s+mana)\b",
+    re.IGNORECASE,
+)
+_HOLD_CARD_FALLBACK_RE = re.compile(
+    r"\b[Hh]old(?:\s+[Uu]p)?\s+([A-Z][A-Za-z0-9' -]{1,36}?)(?:\s+(?:for|until|to|open|up|in|on)\b|[.,;!?]|$)"
+)
+_DEFER_LATER_RE = re.compile(r"\b(?:next\s+turn|for\s+later|yet)\b", re.IGNORECASE)
+_CRACKBACK_LETHAL_RE = re.compile(
+    r"\b(?:"
+    r"(?:lethal|dead|die[sd]?|kill(?:s|ed)?)\s+(?:you\s+|us\s+)?on\s+(?:the\s+)?(?:crackback|backswing|swingback|counterattack)"
+    r"|(?:opponent|opp|they)\s+(?:has|have|threatens?|will\s+have)\s+lethal\s+(?:on\s+(?:the\s+)?)?(?:crackback|backswing|swingback|next\s+turn)"
+    r"|(?:crackback|backswing|swingback)\s+(?:is\s+)?lethal"
+    r"|lethal\s+(?:on\s+)?(?:crackback|backswing|swingback)"
+    r")\b",
+    re.IGNORECASE,
+)
+_CRACKBACK_NEGATED_RE = re.compile(
+    r"\b(?:no|not|never|doesn['’]?t\s+have|don['’]?t\s+have|won['’]?t\s+(?:die|be\s+lethal)|cannot|can['’]?t)\b"
+    r"[^.!?;]{0,30}\b(?:lethal|die[sd]?|crackback|backswing|swingback)\b",
+    re.IGNORECASE,
+)
+_HOLD_BLOCKERS_NUM_RE = re.compile(
+    r"\b(?:hold|keep|leave)\s+(?:back\s+)?(\d+|one|two|three|a|an)\s+blockers?\b",
+    re.IGNORECASE,
+)
+_WORD_NUM_MAP: dict[str, int] = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}
 
 _SHORT_NAME_STOPWORDS = frozenset(
     {
@@ -371,6 +471,7 @@ class _CardRef:
     is_attacking: bool
     hand_index: int | None
     hand_total: int | None
+    is_tapped: bool = False
 
     @property
     def is_land(self) -> bool:
@@ -386,6 +487,21 @@ class _CardRef:
             if not has_non_land_type:
                 return True
         return False
+
+    @property
+    def is_creature(self) -> bool:
+        front_tl = self.type_line.split("//", 1)[0].lower()
+        if "creature" in front_tl:
+            return True
+        if any("creature" in ct.lower() for ct in self.card_types):
+            return True
+        return (
+            not front_tl
+            and not self.card_types
+            and self.power is not None
+            and self.toughness is not None
+            and not self.is_land
+        )
 
     @property
     def is_planeswalker_or_battle(self) -> bool:
@@ -409,6 +525,37 @@ class _CardRef:
     def has_first_strike(self) -> bool:
         return any("first strike" in kw or "double strike" in kw for kw in self.keywords)
 
+    @property
+    def has_defender(self) -> bool:
+        return any("defender" in kw for kw in self.keywords)
+
+    @property
+    def has_flying(self) -> bool:
+        return any("flying" in kw for kw in self.keywords)
+
+    @property
+    def has_reach(self) -> bool:
+        return any("reach" in kw for kw in self.keywords)
+
+    @property
+    def has_vigilance(self) -> bool:
+        return any("vigilance" in kw for kw in self.keywords)
+
+    @property
+    def has_trample(self) -> bool:
+        return any("trample" in kw for kw in self.keywords)
+
+    @property
+    def is_unblockable(self) -> bool:
+        return any(
+            "unblockable" in kw or "can't be blocked" in kw or "cannot be blocked" in kw
+            for kw in self.keywords
+        )
+
+    @property
+    def cant_block(self) -> bool:
+        return any("can't block" in kw or "cannot block" in kw for kw in self.keywords)
+
 
 class _BoardIndex:
     """Indexed snapshot of visible match objects for fast ID & name lookup."""
@@ -420,6 +567,7 @@ class _BoardIndex:
         self.by_grp: dict[int, list[_CardRef]] = {}
         self.local_seat_id: int | None = None
         self.opponent_seat_id: int | None = None
+        self.local_life: int | None = None
         self.opponent_life: int | None = None
         self.pending_decision: str = ""
         self.decision_source_id: int = 0
@@ -461,14 +609,19 @@ class _BoardIndex:
                 is_local = bool(player.get("is_local") or player.get("is_self")) or (
                     self.local_seat_id is not None and seat == self.local_seat_id
                 )
-                if not is_local:
+                life = _opt_int(player.get("life_total") if "life_total" in player else player.get("life"))
+                if is_local:
+                    if life is not None and self.local_life is None:
+                        self.local_life = life
+                else:
                     if seat is not None and self.opponent_seat_id is None:
                         self.opponent_seat_id = seat
-                    life = _opt_int(
-                        player.get("life_total") if "life_total" in player else player.get("life")
-                    )
                     if life is not None:
                         self.opponent_life = life
+        if self.local_life is None:
+            self.local_life = _opt_int(
+                game_state.get("local_life") if "local_life" in game_state else game_state.get("my_life")
+            )
 
         zones_map = game_state.get("zones") if isinstance(game_state.get("zones"), Mapping) else game_state
         hand_objs = zones_map.get("my_hand") or zones_map.get("hand") or []
@@ -560,11 +713,16 @@ class _BoardIndex:
             toughness = _opt_int(obj.get("toughness"))
         damage = max(0, _safe_int(obj.get("damage"), 0))
         raw_kws = obj.get("keywords") or ()
-        keywords = (
-            tuple(str(k).strip().lower() for k in raw_kws if str(k).strip())
+        kw_list = (
+            [str(k).strip().lower() for k in raw_kws if str(k).strip()]
             if isinstance(raw_kws, Sequence) and not isinstance(raw_kws, str)
-            else ()
+            else []
         )
+        if obj.get("unblockable") is True and "unblockable" not in kw_list:
+            kw_list.append("unblockable")
+        if obj.get("cant_block") is True and "can't block" not in kw_list:
+            kw_list.append("can't block")
+        keywords = tuple(kw_list)
         merged_types: list[str] = []
         for field_name in ("card_types", "types", "modified_types"):
             raw_types = obj.get(field_name)
@@ -597,6 +755,7 @@ class _BoardIndex:
             is_attacking=bool(obj.get("is_attacking", False)),
             hand_index=hand_index,
             hand_total=hand_total,
+            is_tapped=bool(obj.get("is_tapped", False) or obj.get("tapped", False)),
         )
         self.refs.append(ref)
         if iid > 0 and iid not in self.by_instance:
@@ -810,8 +969,381 @@ def _is_local_face_target(value: Any, index: _BoardIndex) -> bool:
     return low in _LOCAL_FACE_WORDS
 
 
+def _shorten_detail(text: str, *, max_len: int = 48, abbrev_damage: bool = False) -> str:
+    clean = " ".join(str(text or "").split()).strip(" .,:;—–-")
+    if not clean:
+        return ""
+    if abbrev_damage:
+        clean = re.sub(r"\bdamage\b", "dmg", clean, flags=re.IGNORECASE)
+    if clean and clean[0].islower():
+        clean = clean[0].upper() + clean[1:]
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[: max_len - 1]
+    last_space = cut.rfind(" ")
+    if last_space >= max_len // 2:
+        cut = cut[:last_space]
+    return cut.rstrip(" ,;:-·") + "…"
+
+
+def _extract_pass_detail(
+    clause: str,
+    mentions: Sequence[_TextMention],
+    verbs_low: str,
+    index: _BoardIndex,
+) -> str:
+    """Extract a concise hold hint for a PASS decision chip."""
+    if mentions:
+        for mention in mentions:
+            ref = index.find(
+                name=mention.name,
+                prefer_zones=("Hand", "Battlefield", "Command", "Exile"),
+                prefer_local=True,
+            )
+            if ref is not None and ref.is_local:
+                return _shorten_detail(f"Hold {ref.name}")
+        return _shorten_detail(f"Hold {mentions[0].name}")
+
+    m_card = _HOLD_CARD_FALLBACK_RE.search(clause)
+    if m_card:
+        candidate = m_card.group(1).strip()
+        if candidate.lower() not in (
+            "priority",
+            "up",
+            "mana",
+            "open",
+            "back",
+            "it",
+            "this",
+            "that",
+            "them",
+        ):
+            return _shorten_detail(f"Hold {candidate}")
+
+    if re.search(r"\bkeep\s+(?:your\s+|the\s+)?mana\s+(?:up|open)\b", verbs_low):
+        return "Keep mana up"
+    if re.search(
+        r"\b(?:hold\s+(?:up\s+)?mana|hold\s+mana\s+up|leave\s+(?:your\s+|the\s+)?mana\s+(?:up|open)|leave\s+(?:up|open)\s+mana|open\s+mana)\b",
+        verbs_low,
+    ):
+        return "Keep mana up"
+    if re.search(r"\bend\s+step\b", verbs_low):
+        return "Hold for end step"
+    if re.search(r"\b(?:opponent(?:'s)?|opp(?:'s)?|their)\s+turn\b", verbs_low):
+        return "Hold for opp turn"
+    return ""
+
+
+def _extract_modal_chip_from_clause(clause: str) -> OverlayDecisionChip | None:
+    """Detect explicit modal choice instructions in a single advice clause."""
+    mode_num = 0
+    raw_detail = ""
+
+    m_num = _MODAL_NUM_RE.search(clause)
+    if m_num:
+        mode_num = _safe_int(m_num.group(1), 0)
+        raw_detail = (m_num.group(2) or m_num.group(3) or "").strip()
+    else:
+        m_ord = _MODAL_ORDINAL_RE.search(clause)
+        if m_ord:
+            mode_num = _ORDINAL_MODE_MAP.get(m_ord.group(1).lower(), 0)
+            raw_detail = (m_ord.group(2) or m_ord.group(3) or "").strip()
+        else:
+            m_opt = _MODAL_OPTION_NUM_RE.search(clause)
+            if m_opt:
+                mode_num = _safe_int(m_opt.group(1), 0)
+                raw_detail = (m_opt.group(2) or m_opt.group(3) or "").strip()
+
+    if mode_num <= 0:
+        return None
+
+    if raw_detail.lower().startswith("to "):
+        raw_detail = raw_detail[3:].strip()
+    detail = _shorten_detail(raw_detail, abbrev_damage=True)
+    return OverlayDecisionChip(
+        kind="modal",
+        label=f"MODE {mode_num}",
+        detail=detail,
+        accent="gold",
+        placement="top_center",
+    )
+
+
+def _extract_land_entry_chip_from_clause(
+    clause: str,
+    low: str,
+    mentions: Sequence[_TextMention],
+) -> tuple[OverlayDecisionChip, bool] | None:
+    """Detect shockland / tapped-vs-untapped land entry advice.
+
+    Returns ``(chip, is_pay)`` or ``None``.
+    """
+    m_tapped = _LAND_ENTER_TAPPED_RE.search(low)
+    if not m_tapped and re.search(r"\b(?:have|let|play)\s+.+?\s+tapped\b", low):
+        m_tapped = re.search(r"\btapped\b", low)
+
+    if m_tapped:
+        purpose_m = re.search(r"\bto\s+([^.,;!?]+)", clause, re.IGNORECASE)
+        detail = _shorten_detail(purpose_m.group(1)) if purpose_m else ""
+        if not detail and re.search(r"\b(?:life|shock)\b", low):
+            detail = "Save 2 life"
+        elif not detail and mentions:
+            detail = _shorten_detail(f"{mentions[0].name} tapped")
+        return (
+            OverlayDecisionChip(
+                kind="land_entry",
+                label="ENTER TAPPED",
+                detail=detail,
+                accent="green",
+                placement="top_center",
+            ),
+            False,
+        )
+
+    m_pay = _LAND_PAY_LIFE_RE.search(low)
+    if m_pay:
+        life_amt = _safe_int(m_pay.group(1), 2) if m_pay.group(1) else 2
+        if life_amt <= 0:
+            life_amt = 2
+        purpose_m = re.search(r"\bto\s+([^.,;!?]+)", clause, re.IGNORECASE)
+        detail = _shorten_detail(purpose_m.group(1)) if purpose_m else ""
+        if not detail and mentions:
+            detail = _shorten_detail(f"{mentions[0].name} untapped")
+        elif not detail:
+            detail = "Enter untapped"
+        return (
+            OverlayDecisionChip(
+                kind="land_entry",
+                label=f"PAY {life_amt} LIFE",
+                detail=detail,
+                accent="amber",
+                placement="top_center",
+            ),
+            True,
+        )
+
+    return None
+
+
+def _min_unblocked_crackback_damage(
+    opp_creatures: Sequence[_CardRef],
+    our_blockers: Sequence[_CardRef],
+) -> int:
+    """Compute minimum unblocked opponent crackback damage with optimal single blocks."""
+    unblockable_dmg = 0
+    blockable: list[_CardRef] = []
+    for opp in opp_creatures:
+        pwr = opp.power or 0
+        if pwr <= 0:
+            continue
+        if opp.is_unblockable:
+            unblockable_dmg += pwr
+        else:
+            blockable.append(opp)
+
+    # Sort largest threats first; on nested ground/air eligibility this maximizes blocked power.
+    blockable.sort(key=lambda c: (-(c.power or 0), 0 if c.has_flying else 1, 1 if c.has_trample else 0))
+
+    ground_blockers = sorted(
+        (b for b in our_blockers if not (b.has_flying or b.has_reach)),
+        key=lambda b: -(max(0, (b.toughness or 0) - b.damage)),
+    )
+    air_blockers = sorted(
+        (b for b in our_blockers if (b.has_flying or b.has_reach)),
+        key=lambda b: -(max(0, (b.toughness or 0) - b.damage)),
+    )
+
+    total_dmg = unblockable_dmg
+    for opp in blockable:
+        pwr = opp.power or 0
+        chosen: _CardRef | None = None
+        if opp.has_flying:
+            if air_blockers:
+                chosen = air_blockers.pop(0)
+        else:
+            if ground_blockers:
+                chosen = ground_blockers.pop(0)
+            elif air_blockers:
+                chosen = air_blockers.pop(0)
+
+        if chosen is None:
+            total_dmg += pwr
+        elif opp.has_trample and chosen.toughness is not None:
+            rem_t = max(0, chosen.toughness - chosen.damage)
+            total_dmg += max(0, pwr - rem_t)
+
+    return total_dmg
+
+
+def _min_blockers_to_survive(
+    opp_creatures: Sequence[_CardRef],
+    base_blockers: Sequence[_CardRef],
+    holdable_attackers: Sequence[_CardRef],
+    local_life: int,
+) -> int | None:
+    """Return smallest number of planned attackers to hold back to drop crackback below lethal."""
+    if not holdable_attackers:
+        return None
+    has_opp_fliers = any(c.has_flying and not c.is_unblockable for c in opp_creatures)
+    ranked = sorted(
+        holdable_attackers,
+        key=lambda c: (
+            1 if (has_opp_fliers and (c.has_flying or c.has_reach)) else 0,
+            max(0, (c.toughness or 0) - c.damage),
+        ),
+        reverse=True,
+    )
+    for k in range(1, len(ranked) + 1):
+        dmg = _min_unblocked_crackback_damage(opp_creatures, [*base_blockers, *ranked[:k]])
+        if dmg < local_life:
+            return k
+    return None
+
+
+def detect_opponent_crackback_danger(
+    game_state: Mapping[str, Any] | None,
+    *,
+    advice_text: str = "",
+    planned_attacker_ids: Sequence[int] = (),
+) -> OverlayDecisionChip | None:
+    """Detect whether attacking exposes the local player to lethal opponent crackback.
+
+    Checks explicit state metadata and lethal crackback advice phrasing first,
+    then runs deterministic board math when attackers are planned or declared.
+    """
+    index = _BoardIndex(game_state)
+
+    # 1a. Explicit warning metadata on game_state.
+    if isinstance(game_state, Mapping):
+        raw_lethal = game_state.get("opponent_crackback_lethal")
+        if raw_lethal:
+            detail = ""
+            if isinstance(raw_lethal, Mapping):
+                detail = _shorten_detail(str(raw_lethal.get("detail") or raw_lethal.get("message") or ""))
+                if not detail:
+                    hold_n = _opt_int(raw_lethal.get("hold_blockers") or raw_lethal.get("blockers_needed"))
+                    if hold_n is not None and hold_n > 0:
+                        detail = f"Hold {hold_n} blocker" + ("s" if hold_n != 1 else "")
+            elif isinstance(raw_lethal, str):
+                detail = _shorten_detail(raw_lethal)
+            return OverlayDecisionChip(
+                kind="warning",
+                label="⚠ OPP LETHAL ON CRACKBACK",
+                detail=detail or "Hold blockers",
+                accent="crimson",
+                placement="top_center",
+            )
+
+        combat_warn = game_state.get("combat_warning")
+        if combat_warn:
+            if isinstance(combat_warn, Mapping):
+                lbl = str(combat_warn.get("label") or "⚠ OPP LETHAL ON CRACKBACK").strip()
+                det = _shorten_detail(str(combat_warn.get("detail") or combat_warn.get("message") or ""))
+                return OverlayDecisionChip(
+                    kind="warning",
+                    label=lbl,
+                    detail=det,
+                    accent="crimson",
+                    placement="top_center",
+                )
+            if isinstance(combat_warn, str) and combat_warn.strip():
+                return OverlayDecisionChip(
+                    kind="warning",
+                    label="⚠ OPP LETHAL ON CRACKBACK",
+                    detail=_shorten_detail(combat_warn),
+                    accent="crimson",
+                    placement="top_center",
+                )
+
+    # 1b. Explicit lethal crackback / backswing text in coaching advice.
+    clean_advice = str(advice_text or "").strip()
+    if (
+        clean_advice
+        and _CRACKBACK_LETHAL_RE.search(clean_advice)
+        and not _CRACKBACK_NEGATED_RE.search(clean_advice)
+    ):
+        detail = ""
+        m_hold = _HOLD_BLOCKERS_NUM_RE.search(clean_advice)
+        if m_hold:
+            tok = m_hold.group(1).lower()
+            n_hold = _WORD_NUM_MAP.get(tok, _safe_int(tok, 0))
+            if n_hold > 0:
+                detail = f"Hold {n_hold} blocker" + ("s" if n_hold != 1 else "")
+        return OverlayDecisionChip(
+            kind="warning",
+            label="⚠ OPP LETHAL ON CRACKBACK",
+            detail=detail or "Hold blockers",
+            accent="crimson",
+            placement="top_center",
+        )
+
+    # 2. Deterministic board math when local player is attacking / planning attacks.
+    if not isinstance(game_state, Mapping) or index.local_life is None or index.local_life <= 0:
+        return None
+
+    planned_set = {
+        int(aid)
+        for aid in (planned_attacker_ids or ())
+        if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0
+    }
+    local_creatures = [
+        ref for ref in index.refs if ref.is_local and ref.zone == "Battlefield" and ref.is_creature
+    ]
+    active_attackers = [
+        ref
+        for ref in local_creatures
+        if (ref.instance_id > 0 and ref.instance_id in planned_set) or ref.is_attacking
+    ]
+    if not active_attackers:
+        return None
+
+    opp_crackback = [
+        ref
+        for ref in index.refs
+        if (
+            not ref.is_local
+            and ref.zone == "Battlefield"
+            and ref.is_creature
+            and not ref.is_tapped
+            and not ref.has_defender
+            and ref.power is not None
+            and ref.power > 0
+        )
+    ]
+    if not opp_crackback:
+        return None
+
+    active_ids = {id(ref) for ref in active_attackers}
+    base_blockers = [
+        ref
+        for ref in local_creatures
+        if (not ref.is_tapped and not ref.cant_block and (id(ref) not in active_ids or ref.has_vigilance))
+    ]
+    holdable_attackers = [
+        ref for ref in active_attackers if not ref.is_tapped and not ref.cant_block and not ref.has_vigilance
+    ]
+
+    unblocked_dmg = _min_unblocked_crackback_damage(opp_crackback, base_blockers)
+    if unblocked_dmg < index.local_life:
+        return None
+
+    needed = _min_blockers_to_survive(opp_crackback, base_blockers, holdable_attackers, index.local_life)
+    if needed is not None and needed > 0:
+        detail = f"Hold {needed} blocker" + ("s" if needed != 1 else "")
+    else:
+        detail = f"Opp has {unblocked_dmg} dmg crackback"
+
+    return OverlayDecisionChip(
+        kind="warning",
+        label="⚠ OPP LETHAL ON CRACKBACK",
+        detail=detail,
+        accent="crimson",
+        placement="top_center",
+    )
+
+
 class _CueAccumulator:
-    """Collects highlights, arrows, and callouts with deduplication and rect attachment."""
+    """Collects highlights, arrows, callouts, and decision chips with deduplication."""
 
     def __init__(
         self,
@@ -829,7 +1361,34 @@ class _CueAccumulator:
         self.highlights: list[MatchHighlight] = []
         self.arrows: list[BoardArrow] = []
         self.callouts: list[MatchCallout] = []
+        self.decision_chip: OverlayDecisionChip | None = None
         self.matched_any_rect = False
+        self._next_step_group = 0
+        self._active_step_group = 0
+
+    def start_step(self) -> int:
+        """Start a new sequential execution step group for subsequent cues."""
+        self._next_step_group += 1
+        self._active_step_group = self._next_step_group
+        return self._active_step_group
+
+    def set_decision_chip(self, chip: OverlayDecisionChip) -> None:
+        """Record a non-card decision chip, preserving higher-priority or richer hints."""
+        if self.decision_chip is None:
+            self.decision_chip = chip
+            return
+        if chip.kind == "pass" and self.decision_chip.kind == "pass":
+            cur_det = self.decision_chip.detail
+            new_det = chip.detail
+            if new_det and (
+                not cur_det or (cur_det.lower() == "keep mana up" and new_det.lower().startswith("hold "))
+            ):
+                self.decision_chip = chip
+            return
+        if _DECISION_CHIP_PRIORITY.get(chip.kind, 0) > _DECISION_CHIP_PRIORITY.get(
+            self.decision_chip.kind, 0
+        ):
+            self.decision_chip = chip
 
     def _lookup_rect(self, instance_id: int, grp_id: int = 0, zone: str = "") -> OverlayRect | None:
         if instance_id > 0 and instance_id in self.pos_by_instance:
@@ -864,6 +1423,7 @@ class _CueAccumulator:
         fallback_zone: str = "Battlefield",
         fallback_instance_id: int = 0,
         fallback_grp_id: int = 0,
+        step_index: int | None = None,
     ) -> None:
         iid = ref.instance_id if ref is not None else max(0, fallback_instance_id)
         gid = ref.grp_id if ref is not None else max(0, fallback_grp_id)
@@ -872,6 +1432,11 @@ class _CueAccumulator:
         if not name and iid <= 0:
             return
         rect = self._lookup_rect(iid, gid, zone)
+        eff_step = (
+            max(0, step_index)
+            if step_index is not None
+            else (0 if role == "mention" else self._active_step_group)
+        )
         self.highlights.append(
             MatchHighlight(
                 instance_id=iid,
@@ -884,6 +1449,8 @@ class _CueAccumulator:
                 hand_index=ref.hand_index if ref is not None else None,
                 hand_total=ref.hand_total if ref is not None else None,
                 rect=rect,
+                step_index=eff_step,
+                is_active_step=True,
             )
         )
 
@@ -897,6 +1464,7 @@ class _CueAccumulator:
         to_instance_id: int = 0,
         to_anchor: str = "",
         label: str = "",
+        step_index: int | None = None,
     ) -> None:
         f_id = from_ref.instance_id if from_ref is not None else max(0, from_instance_id)
         t_id = to_ref.instance_id if to_ref is not None else max(0, to_instance_id)
@@ -917,6 +1485,7 @@ class _CueAccumulator:
             else None
         )
         to_point = self._resolve_anchor_point(to_anchor, from_rect is not None) if to_anchor else None
+        eff_step = max(0, step_index) if step_index is not None else self._active_step_group
         self.arrows.append(
             BoardArrow(
                 kind=kind,
@@ -928,6 +1497,8 @@ class _CueAccumulator:
                 from_rect=from_rect,
                 to_rect=to_rect,
                 to_point=to_point,
+                step_index=eff_step,
+                is_active_step=True,
             )
         )
 
@@ -969,19 +1540,99 @@ class _CueAccumulator:
             elif _ROLE_PRIORITY.get(hl.role, 0) > _ROLE_PRIORITY.get(existing.role, 0):
                 best_hl[key] = hl
 
-        dedup_hl = tuple(best_hl[k] for k in order_hl[: max(0, max_highlights)])
+        raw_hl = [best_hl[k] for k in order_hl[: max(0, max_highlights)]]
 
         # Deduplicate arrows cleanly.
         seen_arrows: set[tuple[str, int, int, str]] = set()
-        dedup_arrows: list[BoardArrow] = []
+        raw_arrows: list[BoardArrow] = []
         for arrow in self.arrows:
             akey = (arrow.kind, arrow.from_instance_id, arrow.to_instance_id, arrow.to_anchor)
             if akey in seen_arrows:
                 continue
             seen_arrows.add(akey)
-            dedup_arrows.append(arrow)
-            if len(dedup_arrows) >= max(0, max_arrows):
+            raw_arrows.append(arrow)
+            if len(raw_arrows) >= max(0, max_arrows):
                 break
+
+        # Compact sequential step numbering: >= 2 distinct steps -> 1, 2, 3... with active step 1;
+        # single-step cues keep step_index=0, is_active_step=True to avoid unnecessary "1 ·" clutter.
+        distinct_steps = sorted(
+            {hl.step_index for hl in raw_hl if hl.step_index > 0}
+            | {arr.step_index for arr in raw_arrows if arr.step_index > 0}
+        )
+        if len(distinct_steps) >= 2:
+            step_map = {raw_step: idx for idx, raw_step in enumerate(distinct_steps, 1)}
+            dedup_hl = tuple(
+                MatchHighlight(
+                    instance_id=hl.instance_id,
+                    grp_id=hl.grp_id,
+                    name=hl.name,
+                    zone=hl.zone,
+                    role=hl.role,
+                    label=hl.label,
+                    source=hl.source,
+                    hand_index=hl.hand_index,
+                    hand_total=hl.hand_total,
+                    rect=hl.rect,
+                    step_index=step_map.get(hl.step_index, 0),
+                    is_active_step=(step_map.get(hl.step_index, 0) == 1)
+                    if hl.step_index in step_map
+                    else True,
+                )
+                for hl in raw_hl
+            )
+            dedup_arrows = tuple(
+                BoardArrow(
+                    kind=arr.kind,
+                    from_instance_id=arr.from_instance_id,
+                    to_instance_id=arr.to_instance_id,
+                    to_anchor=arr.to_anchor,
+                    label=arr.label,
+                    source=arr.source,
+                    from_rect=arr.from_rect,
+                    to_rect=arr.to_rect,
+                    to_point=arr.to_point,
+                    step_index=step_map.get(arr.step_index, 0),
+                    is_active_step=(step_map.get(arr.step_index, 0) == 1)
+                    if arr.step_index in step_map
+                    else True,
+                )
+                for arr in raw_arrows
+            )
+        else:
+            dedup_hl = tuple(
+                MatchHighlight(
+                    instance_id=hl.instance_id,
+                    grp_id=hl.grp_id,
+                    name=hl.name,
+                    zone=hl.zone,
+                    role=hl.role,
+                    label=hl.label,
+                    source=hl.source,
+                    hand_index=hl.hand_index,
+                    hand_total=hl.hand_total,
+                    rect=hl.rect,
+                    step_index=0,
+                    is_active_step=True,
+                )
+                for hl in raw_hl
+            )
+            dedup_arrows = tuple(
+                BoardArrow(
+                    kind=arr.kind,
+                    from_instance_id=arr.from_instance_id,
+                    to_instance_id=arr.to_instance_id,
+                    to_anchor=arr.to_anchor,
+                    label=arr.label,
+                    source=arr.source,
+                    from_rect=arr.from_rect,
+                    to_rect=arr.to_rect,
+                    to_point=arr.to_point,
+                    step_index=0,
+                    is_active_step=True,
+                )
+                for arr in raw_arrows
+            )
 
         # Deduplicate callouts cleanly, dropping passive "mention" chips when actions exist.
         seen_callouts: set[tuple[str, str, str]] = set()
@@ -997,15 +1648,115 @@ class _CueAccumulator:
             if len(dedup_callouts) >= max(0, max_callouts):
                 break
 
-        return dedup_hl, tuple(dedup_arrows), tuple(dedup_callouts)
+        return dedup_hl, dedup_arrows, tuple(dedup_callouts)
+
+
+def _extract_modal_chip_from_action(
+    action: Any,
+    *,
+    short_detail: str,
+    card_name: str,
+) -> OverlayDecisionChip:
+    raw_mode = _get_field(action, "mode", "mode_number", "modal_index", "mode_index", default=None)
+    mode_text = str(
+        _get_field(action, "mode_text", "mode_label", "option_label", "choice", default="") or ""
+    ).strip()
+
+    if isinstance(raw_mode, int) and not isinstance(raw_mode, bool) and raw_mode > 0:
+        label = f"MODE {raw_mode}"
+    elif isinstance(raw_mode, str) and raw_mode.strip():
+        rm = raw_mode.strip()
+        if rm.isdigit() and int(rm) > 0:
+            label = f"MODE {int(rm)}"
+        elif rm.lower() in _ORDINAL_MODE_MAP:
+            label = f"MODE {_ORDINAL_MODE_MAP[rm.lower()]}"
+        elif re.match(r"^mode\s*#?\d+$", rm, re.IGNORECASE):
+            m_d = re.search(r"(\d+)", rm)
+            label = f"MODE {m_d.group(1)}" if m_d else "MODE"
+        elif len(rm) <= 18 and ":" not in rm:
+            label = rm.upper()
+        else:
+            label = "MODE"
+            if not mode_text:
+                mode_text = rm
+    else:
+        label = "MODE"
+
+    detail = _shorten_detail(mode_text or short_detail or card_name, abbrev_damage=True)
+    return OverlayDecisionChip(
+        kind="modal",
+        label=label,
+        detail=detail,
+        accent="gold",
+        placement="top_center",
+    )
+
+
+def _extract_land_entry_chip_from_action(
+    action: Any,
+    *,
+    raw_type: str,
+    short_detail: str,
+    reasoning: str,
+    card_name: str,
+) -> OverlayDecisionChip | None:
+    raw_pay = _get_field(action, "pay_life", default=None)
+    raw_tapped = _get_field(action, "enter_tapped", "tapped", default=None)
+    dec = _enum_str(_get_field(action, "decision", "choice", default=""))
+    num_val = _safe_int(_get_field(action, "numeric_value", "life_cost", "life", default=0), 0)
+
+    pay: bool | None = None
+    if raw_tapped is True or raw_pay is False or dec in ("tapped", "enter_tapped", "decline", "no", "false"):
+        pay = False
+    elif (
+        raw_tapped is False
+        or raw_pay is True
+        or (isinstance(raw_pay, int) and not isinstance(raw_pay, bool) and raw_pay > 0)
+        or dec in ("pay", "pay_life", "untapped", "enter_untapped", "yes", "true")
+        or (raw_type in ("pay_life", "pay_costs") and num_val > 0)
+    ):
+        pay = True
+    elif raw_type in ("land_entry", "shockland", "pay_life", "select_replacement") and reasoning:
+        parsed = _extract_land_entry_chip_from_clause(reasoning, reasoning.lower(), ())
+        if parsed is not None:
+            return parsed[0]
+
+    if pay is None:
+        return None
+    if pay:
+        life_amt = (
+            num_val
+            if num_val > 0
+            else (
+                raw_pay if isinstance(raw_pay, int) and not isinstance(raw_pay, bool) and raw_pay > 0 else 2
+            )
+        )
+        detail = _shorten_detail(short_detail) or (
+            _shorten_detail(f"{card_name} untapped") if card_name else "Enter untapped"
+        )
+        return OverlayDecisionChip(
+            kind="land_entry",
+            label=f"PAY {life_amt} LIFE",
+            detail=detail,
+            accent="amber",
+            placement="top_center",
+        )
+    detail = _shorten_detail(short_detail) or "Save 2 life"
+    return OverlayDecisionChip(
+        kind="land_entry",
+        label="ENTER TAPPED",
+        detail=detail,
+        accent="green",
+        placement="top_center",
+    )
 
 
 def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
     """Convert one structured action dict or object into overlay cues."""
     index = acc.index
     raw_type = _enum_str(_get_field(action, "action_type", "type", "kind", "action", default=""))
-    if not raw_type:
-        return
+    raw_mode = _get_field(action, "mode", "mode_number", "modal_index", "mode_index", default=None)
+    has_explicit_mode = raw_mode not in (None, 0, "") and not isinstance(raw_mode, bool)
 
     card_name = str(_get_field(action, "card_name", "card", "source_name", "name", default="") or "").strip()
     instance_id = _safe_int(
@@ -1015,6 +1766,62 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
     short_detail = reasoning.split(".", 1)[0][:64].strip() if reasoning else ""
     dmg_match = _DAMAGE_NUM_RE.search(reasoning) if reasoning else None
     dmg_tag = f"{dmg_match.group(1)} dmg" if dmg_match else ""
+
+    if not raw_type:
+        if has_explicit_mode:
+            acc.set_decision_chip(
+                _extract_modal_chip_from_action(action, short_detail=short_detail, card_name=card_name)
+            )
+        return
+
+    if raw_type in ("pass_priority", "pass", "resolve", "hold_priority"):
+        hold_card = str(_get_field(action, "hold_card", "hold_spell", default="") or "").strip() or card_name
+        detail_raw = str(_get_field(action, "hold_detail", default="") or "").strip() or reasoning
+        if (
+            acc.source == "auto"
+            and raw_type in ("pass_priority", "pass", "resolve")
+            and not hold_card
+            and not detail_raw
+        ):
+            return
+        if hold_card:
+            detail = _shorten_detail(f"Hold {hold_card}")
+        elif detail_raw:
+            vis = index.visible_match_names()
+            mentions_d = _find_mentions_in_clause(detail_raw, vis)
+            detail = _extract_pass_detail(
+                detail_raw, mentions_d, _mask_mentions(detail_raw.lower(), mentions_d), index
+            ) or _shorten_detail(detail_raw.split(".", 1)[0])
+        else:
+            detail = ""
+        acc.set_decision_chip(
+            OverlayDecisionChip(
+                kind="pass",
+                label="PASS",
+                detail=detail,
+                accent="cyan",
+                placement="bottom_right",
+            )
+        )
+        return
+
+    if raw_type in ("modal_choice", "choose_mode", "select_mode", "modal"):
+        acc.set_decision_chip(
+            _extract_modal_chip_from_action(action, short_detail=short_detail, card_name=card_name)
+        )
+        return
+
+    if raw_type in ("land_entry", "shockland", "pay_life", "pay_costs", "select_replacement"):
+        chip = _extract_land_entry_chip_from_action(
+            action,
+            raw_type=raw_type,
+            short_detail=short_detail,
+            reasoning=reasoning,
+            card_name=card_name,
+        )
+        if chip is not None:
+            acc.set_decision_chip(chip)
+        return
 
     if raw_type in ("play_land", "play"):
         ref = index.find(
@@ -1036,6 +1843,16 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
         acc.add_callout(
             "play_land" if is_land else "cast", ref.name if ref else card_name, detail=short_detail
         )
+        if is_land:
+            entry_chip = _extract_land_entry_chip_from_action(
+                action,
+                raw_type=raw_type,
+                short_detail=short_detail,
+                reasoning=reasoning,
+                card_name=ref.name if ref else card_name,
+            )
+            if entry_chip is not None:
+                acc.set_decision_chip(entry_chip)
         return
 
     if raw_type in ("cast_spell", "cast", "activate_ability", "activate", "equip", "cycle", "crew", "saddle"):
@@ -1162,6 +1979,12 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
             target=", ".join(target_labels[:2]),
             detail=dmg_tag or short_detail,
         )
+        if has_explicit_mode:
+            acc.set_decision_chip(
+                _extract_modal_chip_from_action(
+                    action, short_detail=short_detail, card_name=ref.name if ref else card_name
+                )
+            )
         return
 
     if raw_type in ("declare_attackers", "attack"):
@@ -1439,23 +2262,56 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
         if raw_type == "mulligan_mull" or decision in ("mulligan", "mull", "false", "0"):
             keep = False
         bottom_names = _get_field(action, "bottom_cards", "select_card_names", default=None) or ()
+        bottom_list = (
+            [str(b).strip() for b in bottom_names if str(b or "").strip()]
+            if isinstance(bottom_names, Sequence) and not isinstance(bottom_names, str)
+            else []
+        )
+        hand_count = sum(1 for ref in index.refs if ref.zone == "Hand")
+        explicit_size = _opt_int(_get_field(action, "hand_size", "cards_kept", "keep_count"))
         if keep:
-            for bname in (
-                bottom_names
-                if isinstance(bottom_names, Sequence) and not isinstance(bottom_names, str)
-                else ()
-            ):
-                b_ref = index.find(name=str(bname), prefer_zones=("Hand", "Selection"), prefer_local=True)
+            for bname in bottom_list:
+                b_ref = index.find(name=bname, prefer_zones=("Hand", "Selection"), prefer_local=True)
                 acc.add_highlight(
-                    b_ref, role="cut", label="BOTTOM", fallback_name=str(bname), fallback_zone="Hand"
+                    b_ref, role="cut", label="BOTTOM", fallback_name=bname, fallback_zone="Hand"
                 )
-            if not bottom_names:
+            if not bottom_list:
                 for ref in index.refs:
                     if ref.zone == "Hand":
                         acc.add_highlight(ref, role="keep", label="KEEP")
             acc.add_callout("mulligan", "Keep Hand", detail=short_detail)
+            if explicit_size is not None and explicit_size > 0:
+                kept_n = explicit_size
+            elif hand_count > 0:
+                kept_n = max(1, hand_count - len(bottom_list)) if bottom_list else hand_count
+            else:
+                kept_n = 0
+            chip_label = f"KEEP ({kept_n})" if kept_n > 0 else "KEEP"
+            chip_detail = (
+                _shorten_detail(short_detail)
+                if short_detail
+                else (f"Bottom {', '.join(bottom_list[:2])}" if bottom_list else "")
+            )
+            acc.set_decision_chip(
+                OverlayDecisionChip(
+                    kind="mulligan",
+                    label=chip_label,
+                    detail=chip_detail,
+                    accent="green",
+                    placement="top_center",
+                )
+            )
         else:
             acc.add_callout("mulligan", "Mulligan", detail=short_detail)
+            acc.set_decision_chip(
+                OverlayDecisionChip(
+                    kind="mulligan",
+                    label="MULLIGAN",
+                    detail=_shorten_detail(short_detail),
+                    accent="amber",
+                    placement="top_center",
+                )
+            )
         return
 
     if raw_type in ("scry", "surveil", "discard", "select_n"):
@@ -1589,6 +2445,18 @@ def _mask_mentions(low: str, mentions: list[_TextMention]) -> str:
     return "".join(mask_chars)
 
 
+def _extract_mulligan_reason(clause: str) -> str:
+    for sep in (";", "—", "–", ":", " - ", ", "):
+        if sep in clause:
+            tail = clause.split(sep, 1)[1].strip()
+            if tail:
+                return _shorten_detail(tail)
+    m_because = re.search(r"\b(?:because|since|with)\s+([^.,;!?]+)", clause, re.IGNORECASE)
+    if m_because:
+        return _shorten_detail(m_because.group(1))
+    return ""
+
+
 def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
     """Parse free-form advice text against visible cards in ``game_state``."""
     text = str(advice_text or "").strip()
@@ -1600,44 +2468,163 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
     clauses = _split_advice_clauses(text, visible_names)
 
     pending_low = index.pending_decision.lower()
+    has_bottom_anywhere = bool(re.search(r"\bbottom\b", text, re.IGNORECASE))
+    hand_count = sum(1 for ref in index.refs if ref.zone == "Hand")
 
     for clause in clauses:
         low = clause.lower()
         mentions = _find_mentions_in_clause(clause, visible_names)
+        verbs_low = _mask_mentions(low, mentions)
 
         # Standalone Mulligan advice (guarded so normal mid-game advice like
         # "Keep Lightning Strike in hand for their threat" never fires Mulligan).
+        m_keep_num = re.search(r"\bkeep\s+(?:this\s+|the\s+|a\s+)?([4-7])\b", low)
         is_mulligan_context = (
             "mulligan" in pending_low
             or "mulligan" in low
+            or bool(m_keep_num)
             or bool(re.search(r"\b(?:keep|mulligan)\s+(?:this|the)\s+hand\b", low))
             or (not mentions and "hand" in low and bool(re.search(r"^keep\b", low)))
+            or ("mulligan" in pending_low and bool(re.search(r"^(?:keep|mull|ship)\b", low)))
         )
         if is_mulligan_context:
             if re.search(
-                r"\b(?:should\s+mulligan|mulligan\s+(?:this|the|it)|take\s+a\s+mulligan|^mulligan\b)", low
+                r"\b(?:should\s+mulligan|mulligan\s+(?:this|the|it|to\s+\d)|take\s+a\s+mulligan|^mulligan\b|^mull\b)",
+                low,
             ):
                 acc.add_callout("mulligan", "Mulligan", detail=clause[:64])
+                acc.set_decision_chip(
+                    OverlayDecisionChip(
+                        kind="mulligan",
+                        label="MULLIGAN",
+                        detail=_extract_mulligan_reason(clause),
+                        accent="amber",
+                        placement="top_center",
+                    )
+                )
                 continue
-            if "bottom" not in low and (
-                re.search(r"\bkeep\s+(?:this|the)\s+hand\b", low)
+            is_keep_decision = (
+                bool(m_keep_num)
+                or bool(re.search(r"\bkeep\s+(?:this|the)\s+hand\b", low))
                 or (
                     ("mulligan" in pending_low or "mulligan" in low)
-                    and re.search(r"\b(?:should\s+keep|^keep\b)", low)
+                    and bool(re.search(r"\b(?:should\s+keep|^keep\b)", low))
                 )
-                or (not mentions and re.search(r"^keep\b", low))
-            ):
-                for ref in index.refs:
-                    if ref.zone == "Hand":
-                        acc.add_highlight(ref, role="keep", label="KEEP")
-                acc.add_callout("mulligan", "Keep Hand", detail=clause[:64])
-                if not mentions:
-                    continue
+                or (not mentions and bool(re.search(r"^keep\b", low)))
+            )
+            if is_keep_decision:
+                explicit_n = int(m_keep_num.group(1)) if m_keep_num else 0
+                if "bottom" in low or has_bottom_anywhere:
+                    kept_n = (
+                        explicit_n
+                        if explicit_n > 0
+                        else (
+                            max(1, hand_count - len(mentions))
+                            if ("bottom" in low and hand_count > len(mentions) > 0)
+                            else (hand_count if 4 <= hand_count <= 7 else 0)
+                        )
+                    )
+                    chip_label = f"KEEP ({kept_n})" if kept_n > 0 else "KEEP"
+                    chip_detail = (
+                        f"Bottom {', '.join(m.name for m in mentions[:2])}"
+                        if ("bottom" in low and mentions)
+                        else _extract_mulligan_reason(clause)
+                    )
+                    acc.set_decision_chip(
+                        OverlayDecisionChip(
+                            kind="mulligan",
+                            label=chip_label,
+                            detail=chip_detail,
+                            accent="green",
+                            placement="top_center",
+                        )
+                    )
+                    if not mentions:
+                        continue
+                else:
+                    kept_n = explicit_n if explicit_n > 0 else (hand_count if 4 <= hand_count <= 7 else 0)
+                    chip_label = f"KEEP ({kept_n})" if kept_n > 0 else "KEEP"
+                    acc.set_decision_chip(
+                        OverlayDecisionChip(
+                            kind="mulligan",
+                            label=chip_label,
+                            detail=_extract_mulligan_reason(clause),
+                            accent="green",
+                            placement="top_center",
+                        )
+                    )
+                    acc.start_step()
+                    for ref in index.refs:
+                        if ref.zone == "Hand":
+                            acc.add_highlight(ref, role="keep", label="KEEP")
+                    acc.add_callout("mulligan", "Keep Hand", detail=clause[:64])
+                    if not mentions:
+                        continue
+
+        # Modal choice decision chip ("Choose mode 2: Deal 4 damage", "Pick the second mode: ...").
+        modal_chip = _extract_modal_chip_from_clause(clause)
+        if modal_chip is not None:
+            acc.set_decision_chip(modal_chip)
+            if not mentions:
+                continue
+
+        # Shockland / land-entry payment decision chip ("Have Blood Crypt enter tapped...", "Pay 2 life for Steam Vents...").
+        land_entry_res = _extract_land_entry_chip_from_clause(clause, low, mentions)
+        if land_entry_res is not None:
+            entry_chip, _is_pay = land_entry_res
+            acc.set_decision_chip(entry_chip)
+            if mentions and re.search(r"^\s*(?:play|drop)\b", verbs_low[: mentions[0].start]):
+                lead_land = index.find(
+                    name=mentions[0].name,
+                    prefer_zones=("Hand", "Graveyard", "Exile", "Battlefield"),
+                    prefer_local=True,
+                )
+                if _is_land_card(lead_land, mentions[0].name):
+                    acc.start_step()
+                    acc.add_highlight(
+                        lead_land,
+                        role="play",
+                        label="PLAY LAND",
+                        fallback_name=mentions[0].name,
+                        fallback_zone="Hand",
+                    )
+                    acc.add_callout("play_land", lead_land.name if lead_land else mentions[0].name)
+            continue
+
+        # Pass / Hold priority decision chip (distinct from deferred "hold X for next turn" / "save X for later").
+        if _PASS_EXPLICIT_RE.search(verbs_low) and not _PASS_NEGATED_RE.search(verbs_low):
+            pass_detail = _extract_pass_detail(clause, mentions, verbs_low, index)
+            acc.set_decision_chip(
+                OverlayDecisionChip(
+                    kind="pass",
+                    label="PASS",
+                    detail=pass_detail,
+                    accent="cyan",
+                    placement="bottom_right",
+                )
+            )
+            continue
+
+        if (
+            _HOLD_PRIORITY_RE.search(verbs_low)
+            and not _DEFER_LATER_RE.search(verbs_low)
+            and not re.search(r"\b(?:back|block(?:er|ers|ing)?)\b", verbs_low)
+            and not re.search(r"\b(?:cast|play|drop|slam|attack|activate|equip|cycle)\b", verbs_low)
+        ):
+            hold_detail = _extract_pass_detail(clause, mentions, verbs_low, index)
+            acc.set_decision_chip(
+                OverlayDecisionChip(
+                    kind="pass",
+                    label="PASS",
+                    detail=hold_detail,
+                    accent="cyan",
+                    placement="bottom_right",
+                )
+            )
+            continue
 
         if not mentions:
             continue
-
-        verbs_low = _mask_mentions(low, mentions)
 
         # Skip clauses that explicitly defer or negate a play so cards mentioned as
         # "don't cast", "hold for next turn", "save for later", or "instead of casting"
@@ -1650,6 +2637,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
 
         # 1. Block context: "block <attacker> with <blocker>" or "<blocker> blocks <attacker>"
         if re.search(r"\bblocks?\b|\bblocking\b", low):
+            acc.start_step()
             if len(mentions) >= 2:
                 between = low[mentions[0].end : mentions[1].start]
                 if re.search(r"\b(?:with|using)\b", between):
@@ -1684,6 +2672,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
 
         # 2. Attack context: "attack with X and Y", "swing with X", "send X at <pw/opponent>"
         if re.search(r"\b(?:attacks?|attacking|swing|send)\b", low):
+            acc.start_step()
             attackers: list[_CardRef] = []
             defender_ref: _CardRef | None = None
             used: set[int] = set()
@@ -1741,6 +2730,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
 
         # 3. Counterspell context: "counter <stack_spell> with <counterspell>" or "counter <stack_spell>"
         if re.search(r"\bcounter\b", low):
+            acc.start_step()
             if len(mentions) >= 2:
                 between = low[mentions[0].end : mentions[1].start]
                 if re.search(r"\b(?:with|using)\b", between):
@@ -1777,6 +2767,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
 
         # 4. Equip context: "equip <equipment> to <creature>"
         if re.search(r"\bequip\b", low):
+            acc.start_step()
             eq_ref = index.find(name=mentions[0].name, prefer_zones=("Battlefield",), prefer_local=True)
             acc.add_highlight(
                 eq_ref,
@@ -1807,6 +2798,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
 
         # 5. Cycle context
         if re.search(r"\bcycl(?:e|ing)\b", low):
+            acc.start_step()
             c_ref = index.find(name=mentions[0].name, prefer_zones=("Hand",), prefer_local=True)
             acc.add_highlight(
                 c_ref, role="activate", label="CYCLE", fallback_name=mentions[0].name, fallback_zone="Hand"
@@ -1905,6 +2897,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                         and lead_ref.is_local
                         and lead_ref.zone in ("Hand", "Graveyard", "Exile")
                     ):
+                        acc.start_step()
                         acc.add_highlight(
                             lead_ref,
                             role="play",
@@ -1916,6 +2909,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                         mentions = mentions[1:]
 
             if len(mentions) >= 2:
+                acc.start_step()
                 before_first = verbs_low[: mentions[0].start]
                 between = verbs_low[mentions[0].end : mentions[1].start]
                 if _OBJECT_FIRST_TARGET_VERB_RE.search(before_first) and re.search(
@@ -1973,6 +2967,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                 prefer_zones=("Hand", "Command", "Exile", "Graveyard", "Battlefield", "Stack"),
             )
             if _FACE_TARGET_RE.search(verbs_low) and s_ref is not None and s_ref.is_local:
+                acc.start_step()
                 if _is_land_card(s_ref, mentions[0].name):
                     acc.add_highlight(s_ref, role="play", label="PLAY LAND")
                     acc.add_callout("play_land", s_ref.name, detail=dmg_tag)
@@ -1995,6 +2990,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                 prefer_local=False,
             )
             if t_ref is None or t_ref.zone != "Hand":
+                acc.start_step()
                 acc.add_highlight(t_ref, role="target", label="TARGET", fallback_name=mentions[0].name)
                 dec_src = index.find_decision_source()
                 eff_src_id = (
@@ -2016,6 +3012,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
 
         # 7. Surveil / Scry / Bottom / Discard selection verbs
         if re.search(r"\bsurveil\b", low):
+            acc.start_step()
             to_gy = bool(re.search(r"\b(?:graveyard|gy|bin|yard|mill)\b", low))
             label = "SURVEIL GY" if to_gy else "SURVEIL TOP"
             role = "cut" if to_gy else "keep"
@@ -2028,6 +3025,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
             continue
 
         if re.search(r"\b(?:bottom|put\b.*\bon\s+(?:the\s+)?bottom)\b", low):
+            acc.start_step()
             for mention in mentions:
                 ref = index.find(name=mention.name, prefer_zones=("Selection", "Hand"))
                 acc.add_highlight(
@@ -2037,6 +3035,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
             continue
 
         if re.search(r"\bdiscard\b", low):
+            acc.start_step()
             for mention in mentions:
                 ref = index.find(name=mention.name, prefer_zones=("Hand", "Selection"), prefer_local=True)
                 acc.add_highlight(
@@ -2046,6 +3045,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
             continue
 
         if re.search(r"\bkeep\b", low) and ("top" in low or "scry" in low or "mulligan" in pending_low):
+            acc.start_step()
             for mention in mentions:
                 ref = index.find(name=mention.name, prefer_zones=("Selection", "Hand"))
                 acc.add_highlight(
@@ -2057,6 +3057,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
         # 8. Cast / Play / Activate / Respond verbs
         if re.search(r"\bactivate\b", low):
             for mention in mentions:
+                acc.start_step()
                 ref = index.find(
                     name=mention.name, prefer_zones=("Battlefield", "Hand", "Graveyard"), prefer_local=True
                 )
@@ -2073,6 +3074,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
         if re.search(r"\b(?:cast|play|drop|slam|respond)\b", low):
             is_respond = "respond" in low and index.stack_nonempty
             for mention in mentions:
+                acc.start_step()
                 ref = index.find(
                     name=mention.name,
                     prefer_zones=("Hand", "Command", "Exile", "Graveyard", "Battlefield"),
@@ -2113,6 +3115,10 @@ def build_match_overlay_frame(
     max_highlights: int = 8,
     max_arrows: int = 6,
     max_callouts: int = 6,
+    cue_opacity: float = 1.0,
+    status_pill: OverlayStatusPill | Mapping[str, Any] | None = None,
+    decision_chip: OverlayDecisionChip | Mapping[str, Any] | None = None,
+    danger_chip: OverlayDecisionChip | Mapping[str, Any] | None = None,
 ) -> OverlayFrame:
     """Build a clutter-capped ``OverlayFrame(mode="match")`` from actions or advice text.
 
@@ -2126,7 +3132,7 @@ def build_match_overlay_frame(
     )
     acc = _CueAccumulator(index, norm_source, pos_by_instance, pos_by_grp_zone, anchor_points)
 
-    # 1. Structured-first cue extraction
+    # 1. Structured-first cue extraction (each structured action begins a new step group).
     if structured_actions is not None:
         if (
             isinstance(structured_actions, Mapping)
@@ -2138,11 +3144,39 @@ def build_match_overlay_frame(
             action_items = structured_actions
         for action in action_items:
             if action is not None:
+                acc.start_step()
                 _extract_structured_action(action, acc)
 
-    # 2. Free-form advice fallback when structured actions produced no cues
-    if not acc.highlights and not acc.arrows and not acc.callouts and advice_text:
+    # 2. Free-form advice fallback when structured actions produced no cues.
+    if (
+        not acc.highlights
+        and not acc.arrows
+        and not acc.callouts
+        and acc.decision_chip is None
+        and advice_text
+    ):
         _extract_from_advice_text(advice_text, acc)
+    elif (
+        acc.decision_chip is not None
+        and acc.decision_chip.kind == "pass"
+        and not acc.decision_chip.detail
+        and advice_text
+    ):
+        vis = index.visible_match_names()
+        mentions_a = _find_mentions_in_clause(advice_text, vis)
+        extra_detail = _extract_pass_detail(
+            advice_text, mentions_a, _mask_mentions(advice_text.lower(), mentions_a), index
+        )
+        if extra_detail:
+            acc.set_decision_chip(
+                OverlayDecisionChip(
+                    kind="pass",
+                    label="PASS",
+                    detail=extra_detail,
+                    accent="cyan",
+                    placement="bottom_right",
+                )
+            )
 
     highlights, arrows, callouts = acc.finalize(
         max_highlights=max_highlights,
@@ -2155,7 +3189,31 @@ def build_match_overlay_frame(
         accent = "cyan" if norm_source == "auto" else "gold"
         banner = OverlayBanner(title=banner_title, subtitle=banner_subtitle, accent=accent)
 
-    if not highlights and not arrows and not callouts and banner is None:
+    resolved_status_pill = OverlayStatusPill.from_dict(status_pill) if status_pill is not None else None
+    resolved_decision_chip = (
+        OverlayDecisionChip.from_dict(decision_chip) if decision_chip is not None else acc.decision_chip
+    )
+    if danger_chip is not None:
+        resolved_danger_chip = OverlayDecisionChip.from_dict(danger_chip)
+    else:
+        planned_attacker_ids = tuple(
+            hl.instance_id for hl in highlights if hl.role == "attack" and hl.instance_id > 0
+        )
+        resolved_danger_chip = detect_opponent_crackback_danger(
+            game_state,
+            advice_text=advice_text,
+            planned_attacker_ids=planned_attacker_ids,
+        )
+
+    if (
+        not highlights
+        and not arrows
+        and not callouts
+        and banner is None
+        and resolved_decision_chip is None
+        and resolved_danger_chip is None
+        and resolved_status_pill is None
+    ):
         return empty_overlay_frame(seq=seq)
 
     geometry_source = "bridge" if acc.matched_any_rect else "callout"
@@ -2169,12 +3227,16 @@ def build_match_overlay_frame(
         match_highlights=highlights,
         match_arrows=arrows,
         match_callouts=callouts,
+        cue_opacity=cue_opacity,
+        status_pill=resolved_status_pill,
+        decision_chip=resolved_decision_chip,
+        danger_chip=resolved_danger_chip,
     )
 
 
 # ── Multipart Turn Step-Advancement & Position Re-attachment ──────────
 
-_PRIMARY_STEP_ROLES = frozenset({"play", "activate"})
+_PRIMARY_STEP_ROLES = frozenset({"play", "activate", "attack"})
 _GENERIC_PRIORITY_PROMPTS = frozenset({"", "action required", "actions available"})
 
 
@@ -2312,7 +3374,7 @@ def _label_to_callout_kind(label: str) -> str:
     low = str(label or "").strip().lower()
     if low == "play land":
         return "play_land"
-    if low in ("cast", "respond", "counter", "activate", "equip", "cycle"):
+    if low in ("cast", "respond", "counter", "activate", "equip", "cycle", "attack"):
         return low
     return "cast"
 
@@ -2384,6 +3446,7 @@ def advance_match_overlay_frame(
 
     kept_keys: set[tuple[str, str]] = set()
     kept_primaries: list[tuple[MatchHighlight, _CardRef | None, list[str]]] = []
+    step_group_by_orig: dict[int, int] = {}
 
     for hl in remaining_primaries:
         cur_ref = cur_index.find(
@@ -2412,6 +3475,13 @@ def advance_match_overlay_frame(
         if perm_arrows and not resolved_perm_targets and not any(arr.to_anchor for arr in step_arrows):
             continue
 
+        if hl.step_index > 0:
+            if hl.step_index not in step_group_by_orig:
+                step_group_by_orig[hl.step_index] = acc.start_step()
+            step_grp = step_group_by_orig[hl.step_index]
+        else:
+            step_grp = acc.start_step()
+
         acc.add_highlight(
             cur_ref,
             role=hl.role,
@@ -2420,6 +3490,7 @@ def advance_match_overlay_frame(
             fallback_zone=hl.zone,
             fallback_instance_id=hl.instance_id,
             fallback_grp_id=hl.grp_id,
+            step_index=step_grp,
         )
         target_names: list[str] = []
         for arr in step_arrows:
@@ -2430,16 +3501,18 @@ def advance_match_overlay_frame(
                     from_instance_id=cur_ref.instance_id,
                     to_anchor=arr.to_anchor,
                     label=arr.label,
+                    step_index=step_grp,
                 )
                 target_names.append("Opponent" if arr.to_anchor == "opponent_face" else "You")
         for arr, t_ref in resolved_perm_targets:
-            acc.add_highlight(t_ref, role="target", label="TARGET")
+            acc.add_highlight(t_ref, role="target", label="TARGET", step_index=step_grp)
             acc.add_arrow(
                 kind=arr.kind,
                 from_ref=cur_ref,
                 from_instance_id=cur_ref.instance_id,
                 to_ref=t_ref,
                 label=arr.label,
+                step_index=step_grp,
             )
             target_names.append(t_ref.name)
 
@@ -2482,6 +3555,10 @@ def advance_match_overlay_frame(
         match_highlights=highlights,
         match_arrows=arrows,
         match_callouts=callouts,
+        cue_opacity=frame.cue_opacity,
+        status_pill=frame.status_pill,
+        decision_chip=frame.decision_chip,
+        danger_chip=frame.danger_chip,
     )
 
 
@@ -2522,6 +3599,8 @@ def reattach_match_overlay_positions(
                 hand_index=hl.hand_index,
                 hand_total=hl.hand_total,
                 rect=rect,
+                step_index=hl.step_index,
+                is_active_step=hl.is_active_step,
             )
         )
     new_arrows: list[BoardArrow] = []
@@ -2554,6 +3633,8 @@ def reattach_match_overlay_positions(
                 from_rect=from_rect,
                 to_rect=to_rect,
                 to_point=to_point,
+                step_index=arr.step_index,
+                is_active_step=arr.is_active_step,
             )
         )
     geometry_source = "bridge" if acc.matched_any_rect else "callout"
@@ -2567,4 +3648,8 @@ def reattach_match_overlay_positions(
         match_highlights=tuple(new_highlights),
         match_arrows=tuple(new_arrows),
         match_callouts=frame.match_callouts,
+        cue_opacity=frame.cue_opacity,
+        status_pill=frame.status_pill,
+        decision_chip=frame.decision_chip,
+        danger_chip=frame.danger_chip,
     )

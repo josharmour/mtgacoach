@@ -45,12 +45,17 @@ _DARWIN_MIN_DIMENSION = 200
 _DARWIN_TITLEBAR_HEIGHT = 28
 _WIN32_TITLEBAR_HEIGHT = 31
 
-# Windows extended style constants for click-through overlays.
+# Windows extended style & SetWindowPos constants for click-through overlays.
 _GWL_EXSTYLE = -20
 _WS_EX_TRANSPARENT = 0x00000020
 _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_LAYERED = 0x00080000
 _WS_EX_NOACTIVATE = 0x08000000
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
 
 # macOS NSWindowCollectionBehavior / style-mask flags (fallbacks if AppKit constants differ).
 _NS_COLLECTION_CAN_JOIN_ALL_SPACES = 1 << 0
@@ -165,7 +170,6 @@ def _normalize_screen_size(
 # -- win32 --------------------------------------------------------------------
 
 
-_configured_user32_ids: set[int] = set()
 _WNDENUMPROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
     ctypes.c_int,
     ctypes.c_void_p,
@@ -200,10 +204,6 @@ def _configure_win32_user32(user32: Any) -> Any:
     """Ensure 64-bit-safe HWND / LONG_PTR signatures on ctypes.windll.user32."""
     if user32 is None:
         return None
-    uid = id(user32)
-    if uid in _configured_user32_ids:
-        return user32
-    _configured_user32_ids.add(uid)
     _set_cfunc_sig(getattr(user32, "EnumWindows", None), [_WNDENUMPROC, ctypes.c_void_p], ctypes.c_int)
     _set_cfunc_sig(getattr(user32, "IsWindowVisible", None), [ctypes.c_void_p], ctypes.c_int)
     _set_cfunc_sig(getattr(user32, "IsIconic", None), [ctypes.c_void_p], ctypes.c_int)
@@ -253,6 +253,19 @@ def _configure_win32_user32(user32: Any) -> Any:
         getattr(user32, "SetWindowLongW", None),
         [ctypes.c_void_p, ctypes.c_int, ctypes.c_long],
         ctypes.c_long,
+    )
+    _set_cfunc_sig(
+        getattr(user32, "SetWindowPos", None),
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ],
+        ctypes.c_int,
     )
     return user32
 
@@ -472,7 +485,7 @@ def _win32_client_rect(
         bw, bh = screen_size
         if abs(w - bw) <= 2 and abs(h - bh) <= 2:
             return outer
-        if w > bw and h > bh and (w - bw) <= 24 and (h - bh) <= 64:
+        if w >= bw and h >= bh and (w - bw) <= 48 and (h - bh) <= 120:
             side = (w - bw) // 2
             top = (h - bh) - side
             if top >= 0:
@@ -483,20 +496,22 @@ def _win32_client_rect(
 
 
 def _win32_is_foreground(title: str) -> bool:
-    user32 = _win32_user32()
+    user32 = _configure_win32_user32(_win32_user32())
     own_pid = os.getpid()
+    target_pid = _configured_target_arena_pid(title)
     if user32 is not None:
         try:
-            hwnd = int(user32.GetForegroundWindow() or 0)
+            raw_hwnd = user32.GetForegroundWindow()
+            hwnd = int(raw_hwnd.value if hasattr(raw_hwnd, "value") else (raw_hwnd or 0))
             if not hwnd:
                 return False
             pid = _win32_window_pid(hwnd)
-            if pid == own_pid:
+            if pid == own_pid or (target_pid is not None and pid == target_pid):
                 return True
             buf = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(ctypes.c_void_p(hwnd), buf, 512)
             fg_title = buf.value or ""
-            return _match_window_priority(fg_title, title) > 0 or _is_coach_name(fg_title)
+            return _match_window_priority(fg_title, title) > 0 or _is_strict_coach_window_title(fg_title)
         except Exception:
             pass
     if gw is not None and hasattr(gw, "getActiveWindow"):
@@ -505,7 +520,7 @@ def _win32_is_foreground(title: str) -> bool:
             if active is None:
                 return False
             fg_title = str(getattr(active, "title", "") or "")
-            return _match_window_priority(fg_title, title) > 0 or _is_coach_name(fg_title)
+            return _match_window_priority(fg_title, title) > 0 or _is_strict_coach_window_title(fg_title)
         except Exception:
             pass
     return True
@@ -577,6 +592,8 @@ def _linux_query_xwininfo_rect(xwininfo: str, wid: str) -> Rect | None:
 
 def _linux_find_prefixed_rect(title: str) -> Rect | None:
     """X11 tree scan supporting exact title and multi-account ``MTGA - Account 2``."""
+    if _is_pure_wayland_without_x11():
+        return None
     xwininfo = shutil.which("xwininfo")
     if not xwininfo:
         return None
@@ -635,6 +652,8 @@ def _linux_find_prefixed_rect(title: str) -> Rect | None:
 
 
 def _linux_rect(title: str) -> Rect | None:
+    if _is_pure_wayland_without_x11():
+        return None
     if _configured_target_arena_pid(title) is not None or _configured_instance_label(title):
         return _linux_find_prefixed_rect(title)
     xwininfo = shutil.which("xwininfo")
@@ -661,9 +680,14 @@ def _linux_is_foreground(title: str) -> bool:
     """Check X11 active window via xprop/xdotool.
 
     Fail-closed (``False``) whenever another app is clearly active; fail-open
-    (``True``) only when X11 query tools are unavailable (e.g. pure Wayland).
+    (``True``) on pure Wayland (when ``DISPLAY`` is absent, without spawning
+    X11 tools) or when X11 query tools are unavailable.
     """
+    if _is_pure_wayland_without_x11():
+        return True
+
     own_pid = os.getpid()
+    target_pid = _configured_target_arena_pid(title)
 
     xprop = shutil.which("xprop")
     if xprop:
@@ -677,7 +701,7 @@ def _linux_is_foreground(title: str) -> bool:
             )
             if root_res.returncode == 0:
                 m = re.search(r"0x[0-9a-fA-F]+", root_res.stdout)
-                if m and m.group(0) != "0x0":
+                if m and int(m.group(0), 16) != 0:
                     wid = m.group(0)
                     win_res = subprocess.run(
                         [xprop, "-id", wid, "_NET_WM_PID", "_NET_WM_NAME", "WM_NAME"],
@@ -689,12 +713,15 @@ def _linux_is_foreground(title: str) -> bool:
                     if win_res.returncode == 0:
                         out = win_res.stdout
                         pid_match = re.search(r"_NET_WM_PID\([^)]*\)\s*=\s*(\d+)", out)
-                        if pid_match and int(pid_match.group(1)) == own_pid:
-                            return True
+                        if pid_match:
+                            active_pid = int(pid_match.group(1))
+                            if active_pid == own_pid or (target_pid is not None and active_pid == target_pid):
+                                return True
                         names = re.findall(r'(?:_NET_WM_NAME|WM_NAME)\([^)]*\)\s*=\s*"([^"]*)"', out)
                         if names:
                             return any(
-                                _match_window_priority(n, title) > 0 or _is_coach_name(n) for n in names
+                                _match_window_priority(n, title) > 0 or _is_strict_coach_window_title(n)
+                                for n in names
                             )
         except Exception:
             pass
@@ -710,7 +737,8 @@ def _linux_is_foreground(title: str) -> bool:
                 check=False,
             )
             if pid_res.returncode == 0 and pid_res.stdout.strip().isdigit():
-                if int(pid_res.stdout.strip()) == own_pid:
+                active_pid = int(pid_res.stdout.strip())
+                if active_pid == own_pid or (target_pid is not None and active_pid == target_pid):
                     return True
             name_res = subprocess.run(
                 [xdotool, "getactivewindow", "getwindowname"],
@@ -722,7 +750,9 @@ def _linux_is_foreground(title: str) -> bool:
             if name_res.returncode == 0:
                 active_name = name_res.stdout.strip()
                 if active_name:
-                    return _match_window_priority(active_name, title) > 0 or _is_coach_name(active_name)
+                    return _match_window_priority(active_name, title) > 0 or _is_strict_coach_window_title(
+                        active_name
+                    )
         except Exception:
             pass
 
@@ -1016,13 +1046,37 @@ def _darwin_is_foreground(title: str) -> bool:
 
 
 def _qt_platform_name() -> str:
-    """Return active Qt platform plugin name (e.g. ``cocoa``, ``windows``, ``xcb``, ``offscreen``)."""
+    """Return active Qt platform plugin name (e.g. ``cocoa``, ``windows``, ``xcb``, ``wayland``, ``offscreen``)."""
     try:
         from PySide6.QtGui import QGuiApplication
 
         return str(QGuiApplication.platformName() or "").strip().lower()
     except Exception:
         return ""
+
+
+def is_wayland_session() -> bool:
+    """True when running under a Wayland compositor on Linux/Unix.
+
+    Prefers the active Qt platform plugin name when available so an explicit
+    ``xcb`` Qt backend is treated as X11 even inside a Wayland desktop, and
+    falls back to ``XDG_SESSION_TYPE`` / ``WAYLAND_DISPLAY`` when headless.
+    """
+    if _platform() in ("win32", "darwin"):
+        return False
+    qpa = _qt_platform_name()
+    if qpa.startswith("wayland"):
+        return True
+    if qpa == "xcb":
+        return False
+    if os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland":
+        return True
+    return bool(os.environ.get("WAYLAND_DISPLAY", "").strip())
+
+
+def _is_pure_wayland_without_x11() -> bool:
+    """True on Wayland when no X11/XWayland ``DISPLAY`` server is available."""
+    return is_wayland_session() and not os.environ.get("DISPLAY", "").strip()
 
 
 def _apply_darwin_click_through(widget: Any) -> bool:
@@ -1093,7 +1147,7 @@ def _apply_win32_click_through(widget: Any) -> bool:
     qpa = _qt_platform_name()
     if qpa and qpa != "windows":
         return False
-    user32 = _win32_user32()
+    user32 = _configure_win32_user32(_win32_user32())
     if user32 is None:
         return False
     try:
@@ -1112,6 +1166,22 @@ def _apply_win32_click_through(widget: Any) -> bool:
             set_long(ctypes.c_void_p(hwnd), ctypes.c_int(_GWL_EXSTYLE), ctypes.c_ssize_t(target_style))
         else:
             set_long(ctypes.c_void_p(hwnd), _GWL_EXSTYLE, target_style)
+        set_pos = getattr(user32, "SetWindowPos", None)
+        if set_pos is not None:
+            swp_flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED
+            with contextlib.suppress(Exception):
+                if func_ptr is not None and isinstance(set_pos, func_ptr):
+                    set_pos(
+                        ctypes.c_void_p(hwnd),
+                        ctypes.c_void_p(0),
+                        ctypes.c_int(0),
+                        ctypes.c_int(0),
+                        ctypes.c_int(0),
+                        ctypes.c_int(0),
+                        ctypes.c_uint(swp_flags),
+                    )
+                else:
+                    set_pos(ctypes.c_void_p(hwnd), 0, 0, 0, 0, 0, swp_flags)
         return True
     except Exception as exc:
         logger.debug("Win32 native click-through unavailable: %s", exc)
@@ -1119,7 +1189,13 @@ def _apply_win32_click_through(widget: Any) -> bool:
 
 
 def _apply_linux_click_through(widget: Any) -> bool:
-    """Apply empty X11 XShape input region under ``xcb``; degrade cleanly on Wayland."""
+    """Apply empty X11 XShape input region under ``xcb``; degrade cleanly on Wayland.
+
+    Under Wayland (``wayland`` / ``wayland-egl`` QPA), returns ``False`` without
+    loading X11 libraries; Qt's ``WindowTransparentForInput`` and
+    ``WA_TransparentForMouseEvents`` flags set in :func:`apply_click_through`
+    keep the overlay non-blocking.
+    """
     if _qt_platform_name() != "xcb":
         return False
     try:
@@ -1128,21 +1204,33 @@ def _apply_linux_click_through(widget: Any) -> bool:
             return False
         x11 = ctypes.CDLL("libX11.so.6")
         xext = ctypes.CDLL("libXext.so.6")
-        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        x11.XOpenDisplay.restype = ctypes.c_void_p
-        x11.XFlush.argtypes = [ctypes.c_void_p]
-        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        xext.XShapeCombineRectangles.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-        ]
+        func_ptr = getattr(ctypes, "_CFuncPtr", None)
+
+        def _xproto(lib: Any, name: str, argtypes: list[Any], restype: Any = ctypes.c_int) -> None:
+            fn = getattr(lib, name, None)
+            if fn is not None and (func_ptr is None or isinstance(fn, func_ptr)):
+                fn.argtypes = argtypes
+                fn.restype = restype
+
+        _xproto(x11, "XOpenDisplay", [ctypes.c_char_p], ctypes.c_void_p)
+        _xproto(x11, "XFlush", [ctypes.c_void_p], ctypes.c_int)
+        _xproto(x11, "XCloseDisplay", [ctypes.c_void_p], ctypes.c_int)
+        _xproto(
+            xext,
+            "XShapeCombineRectangles",
+            [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ],
+            None,
+        )
         display = x11.XOpenDisplay(None)
         if not display:
             return False
@@ -1291,16 +1379,120 @@ def is_mtga_or_coach_foreground(title: str = "MTGA") -> bool:
     return _linux_is_foreground(title)
 
 
+def _layout_overlap_and_gap(boxes: list[tuple[float, float, float, float]]) -> tuple[float, float]:
+    """Score a candidate physical screen layout by pairwise overlap and inter-screen gap.
+
+    Each entry is ``(x0, y0, x1, y1)`` in physical pixels. Slivers <= 4 px along
+    either axis (integer rounding of logical ``QRect`` widths at 150%/175% DPI)
+    are treated as zero overlap/gap.
+    """
+    n = len(boxes)
+    if n <= 1:
+        return (0.0, 0.0)
+
+    overlap = 0.0
+    for i in range(n):
+        ax0, ay0, ax1, ay1 = boxes[i]
+        for j in range(i + 1, n):
+            bx0, by0, bx1, by1 = boxes[j]
+            # Ignore mirrored/cloned displays sharing the same rect.
+            if (
+                abs(ax0 - bx0) <= 4.0
+                and abs(ay0 - by0) <= 4.0
+                and abs(ax1 - bx1) <= 4.0
+                and abs(ay1 - by1) <= 4.0
+            ):
+                continue
+            ow = min(ax1, bx1) - max(ax0, bx0)
+            oh = min(ay1, by1) - max(ay0, by0)
+            if ow > 4.0 and oh > 4.0:
+                overlap += ow * oh
+
+    total_gap = 0.0
+    for i in range(n):
+        ax0, ay0, ax1, ay1 = boxes[i]
+        min_gap: float | None = None
+        for j in range(n):
+            if i == j:
+                continue
+            bx0, by0, bx1, by1 = boxes[j]
+            dx = max(0.0, max(ax0 - bx1, bx0 - ax1))
+            dy = max(0.0, max(ay0 - by1, by0 - ay1))
+            gap = dx + dy
+            if min_gap is None or gap < min_gap:
+                min_gap = gap
+        if min_gap is not None and min_gap > 4.0:
+            total_gap += min_gap
+
+    return (overlap, total_gap)
+
+
+def _select_physical_screen_layout(
+    parsed: list[tuple[Any, float, float, float, float, float, float, float]],
+    cx: float,
+    cy: float,
+) -> list[tuple[Any, float, float, float, float, float, float, float, float, float]]:
+    """Resolve physical screen origins across native-origin (Windows Qt6) and logical-origin layouts.
+
+    Returns ``[(scr, gx, gy, gw, gh, dpr, ox, oy, pw, ph), ...]``.
+    """
+    primary_dpr = parsed[0][5]
+    for entry in parsed:
+        if abs(entry[1]) <= 1e-3 and abs(entry[2]) <= 1e-3:
+            primary_dpr = entry[5]
+            break
+
+    candidates: list[list[tuple[Any, float, float, float, float, float, float, float, float, float]]] = [
+        # 1. Native-origin (Qt6 Per-Monitor DPI on Windows: QScreen.geometry() keeps native top-left).
+        [(scr, gx, gy, gw, gh, dpr, gx, gy, pw, ph) for scr, gx, gy, gw, gh, dpr, pw, ph in parsed],
+        # 2. Self-scaled logical-origin (uniform DPI / X11 QT_SCALE_FACTOR).
+        [
+            (scr, gx, gy, gw, gh, dpr, gx * dpr, gy * dpr, pw, ph)
+            for scr, gx, gy, gw, gh, dpr, pw, ph in parsed
+        ],
+        # 3. Primary-scaled logical-origin (mixed-DPI logical-adjacent monitors).
+        [
+            (scr, gx, gy, gw, gh, dpr, gx * primary_dpr, gy * primary_dpr, pw, ph)
+            for scr, gx, gy, gw, gh, dpr, pw, ph in parsed
+        ],
+    ]
+
+    if len(parsed) == 1:
+        for layout in candidates[:2]:
+            _, _, _, _, _, _, ox, oy, pw, ph = layout[0]
+            if ox <= cx <= ox + pw and oy <= cy <= oy + ph:
+                return layout
+        return candidates[0]
+
+    best_layout = candidates[0]
+    best_score: tuple[float, float, int] | None = None
+    for idx, layout in enumerate(candidates):
+        boxes = [(ox, oy, ox + pw, oy + ph) for _, _, _, _, _, _, ox, oy, pw, ph in layout]
+        overlap, gap = _layout_overlap_and_gap(boxes)
+        score = (round(overlap, 2), round(gap, 2), idx)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_layout = layout
+    return best_layout
+
+
 def physical_rect_to_logical(
     rect: Rect,
     *,
     platform: str | None = None,
     screens: list[Any] | None = None,
 ) -> Rect:
-    """Convert physical screen pixels to Qt logical DIPs on Windows/Linux HiDPI displays.
+    """Convert an OS client rect into Qt logical coordinates for ``QWidget.setGeometry``.
 
-    On macOS (``darwin``), Quartz ``kCGWindowBounds`` is already in logical points,
-    so ``rect`` is returned unchanged.
+    - **macOS (``darwin``):** Quartz ``kCGWindowBounds`` is already in logical
+      points, so ``rect`` is returned unchanged.
+    - **Windows (``win32``) & Linux (``x11``):** Win32 ``GetClientRect`` +
+      ``ClientToScreen`` and ``xwininfo`` return physical screen pixels. Under
+      Qt6 Per-Monitor DPI Awareness (125%–200% scaling), resolve multi-monitor
+      physical origins cleanly (handling both native-origin and logical-origin
+      virtual desktops as well as negative secondary coordinates) and divide by
+      the matching ``QScreen``'s ``devicePixelRatio()`` so the overlay aligns
+      1:1 with Arena.
     """
     plat = _platform() if platform is None else platform
     x, y, w, h = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
@@ -1318,40 +1510,64 @@ def physical_rect_to_logical(
         if not screens:
             return (x, y, w, h)
 
+        parsed: list[tuple[Any, float, float, float, float, float, float, float]] = []
+        for scr in screens:
+            try:
+                geom = scr.geometry()
+                dpr = float(scr.devicePixelRatio() or 1.0)
+                if dpr <= 0.0:
+                    dpr = 1.0
+                gx, gy, gw_log, gh_log = (
+                    float(geom.x()),
+                    float(geom.y()),
+                    float(geom.width()),
+                    float(geom.height()),
+                )
+                if gw_log <= 0.0 or gh_log <= 0.0:
+                    continue
+                parsed.append((scr, gx, gy, gw_log, gh_log, dpr, gw_log * dpr, gh_log * dpr))
+            except Exception:
+                continue
+
+        if not parsed:
+            return (x, y, w, h)
+
         cx = x + w * 0.5
         cy = y + h * 0.5
-        matched_screen = None
-        matched_origin = (0.0, 0.0)
-        matched_dpr = 1.0
-        for screen in screens:
-            geo = screen.geometry()
-            dpr = float(screen.devicePixelRatio() or 1.0)
-            if dpr <= 0.0:
-                dpr = 1.0
-            gx, gy = float(geo.x()), float(geo.y())
-            phys_w = float(geo.width()) * dpr
-            phys_h = float(geo.height()) * dpr
-            for ox, oy in ((gx * dpr, gy * dpr), (gx, gy)):
-                if ox <= cx <= ox + phys_w and oy <= cy <= oy + phys_h:
-                    matched_screen = screen
-                    matched_origin = (ox, oy)
-                    matched_dpr = dpr
-                    break
-            if matched_screen is not None:
-                break
-        if matched_screen is None:
-            matched_screen = screens[0]
-            geo = matched_screen.geometry()
-            matched_dpr = float(matched_screen.devicePixelRatio() or 1.0)
-            if matched_dpr <= 0.0:
-                matched_dpr = 1.0
-            matched_origin = (float(geo.x()) * matched_dpr, float(geo.y()) * matched_dpr)
+        layout = _select_physical_screen_layout(parsed, cx, cy)
 
-        if abs(matched_dpr - 1.0) <= 1e-3 or matched_dpr <= 0.0:
+        matched: tuple[Any, float, float, float, float, float, float, float, float, float] | None = None
+        for entry in layout:
+            _, _, _, _, _, _, ox, oy, pw, ph = entry
+            if ox <= cx < ox + pw and oy <= cy < oy + ph:
+                matched = entry
+                break
+        if matched is None:
+            for entry in layout:
+                _, _, _, _, _, _, ox, oy, pw, ph = entry
+                if ox <= cx <= ox + pw and oy <= cy <= oy + ph:
+                    matched = entry
+                    break
+        if matched is None:
+            best_dist: float | None = None
+            for entry in layout:
+                _, _, _, _, _, _, ox, oy, pw, ph = entry
+                dx = max(0.0, ox - cx, cx - (ox + pw))
+                dy = max(0.0, oy - cy, cy - (oy + ph))
+                dist = dx * dx + dy * dy
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    matched = entry
+
+        if matched is None:
             return (x, y, w, h)
-        geo = matched_screen.geometry()
-        lx = int(round(float(geo.x()) + (x - matched_origin[0]) / matched_dpr))
-        ly = int(round(float(geo.y()) + (y - matched_origin[1]) / matched_dpr))
+
+        _scr, gx, gy, _gw, _gh, matched_dpr, ox, oy, _pw, _ph = matched
+        if abs(matched_dpr - 1.0) <= 1e-3 and abs(gx - ox) <= 1e-3 and abs(gy - oy) <= 1e-3:
+            return (x, y, w, h)
+
+        lx = int(round(gx + (x - ox) / matched_dpr))
+        ly = int(round(gy + (y - oy) / matched_dpr))
         lw = max(1, int(round(w / matched_dpr)))
         lh = max(1, int(round(h / matched_dpr)))
         return (lx, ly, lw, lh)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import threading
 import time
 from collections import Counter, deque
@@ -25,14 +26,23 @@ from arenamcp.board_assessment import assess as assess_board
 from arenamcp.coach import CoachEngine
 from arenamcp.coach_triggers import GameStateTrigger
 from arenamcp.draft_advisor import DraftAdvisor
-from arenamcp.draft_grades import format_grade_wr, resolve_card_grade
+from arenamcp.draft_grades import format_grade_wr, normalize_grade, resolve_card_grade
 from arenamcp.draftstate import DraftState, create_draft_handler
 from arenamcp.gamestate import GameState, create_game_state_handler
 from arenamcp.llm_backend import LLMBackend, create_backend
 from arenamcp.outlook import outlook as compute_outlook
 from arenamcp.overlay_cues import advance_match_overlay_frame, build_match_overlay_frame
-from arenamcp.overlay_deck_diff import build_deckbuild_overlay_frame, normalize_basic_land_name
-from arenamcp.overlay_models import OverlayFrame, build_draft_overlay_frame, empty_overlay_frame
+from arenamcp.overlay_deck_diff import (
+    build_deckbuild_overlay_frame,
+    build_sideboard_overlay_frame,
+    normalize_basic_land_name,
+)
+from arenamcp.overlay_models import (
+    OverlayFrame,
+    build_draft_overlay_frame,
+    build_draft_pool_pulse,
+    empty_overlay_frame,
+)
 from arenamcp.parser import LogParser
 from arenamcp.player_names import clean_name
 from arenamcp.settings import (
@@ -447,6 +457,9 @@ class OpenCoachSession:
         self._logged_limited_main: Counter[int] | None = None
         self._logged_limited_sideboard: Counter[int] | None = None
         self._last_deckbuild_signature: tuple[Any, ...] | None = None
+        self._sideboard_overlay_gen: int = 0
+        self._active_sideboard_overlay: dict[str, Any] | None = None
+        self._was_sideboarding: bool = False
         self._running = False
 
         self.game_state = GameState()
@@ -532,6 +545,7 @@ class OpenCoachSession:
         if active_cancel is not None:
             active_cancel.set()
         self._clear_limited_build_state()
+        self._clear_sideboard_overlay_state()
         self._clear_overlay()
         try:
             self.watcher.stop()
@@ -620,9 +634,10 @@ class OpenCoachSession:
                     self.game_state.commander_grp_ids = list(dict.fromkeys(cmd))
                 self.game_state._published_snapshot = self.game_state._build_raw_snapshot_locked()
 
-            # Live Limited deckbuilder sync from DeckSubmit / EventSetDeckV3
+            # Live Limited deckbuilder or BO3 sideboard sync from DeckSubmit / EventSetDeckV3
             if raw_main is not None or raw_side is not None:
                 should_refresh = False
+                should_refresh_sb = False
                 with self._lock:
                     in_limited_build = (
                         self._active_limited_build is not None
@@ -637,8 +652,12 @@ class OpenCoachSession:
                         if raw_side is not None:
                             self._logged_limited_sideboard = Counter(side)
                         should_refresh = self._active_limited_build is not None
+                    elif self._active_sideboard_overlay is not None:
+                        should_refresh_sb = True
                 if should_refresh:
                     self._emit_active_deckbuild_overlay()
+                elif should_refresh_sb:
+                    self._refresh_active_sideboard_overlay()
 
     def _handle_match_room_event(self, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
@@ -694,7 +713,8 @@ class OpenCoachSession:
                         self.game_state.commander_grp_ids = list(dict.fromkeys(cmd))
 
         if state_type == "MatchGameRoomStateType_MatchCompleted":
-            self._clear_overlay(only_modes=("match",))
+            self._clear_sideboard_overlay_state()
+            self._clear_overlay(only_modes=("match", "deckbuild"))
 
         if match_id and self.game_state.match_id != match_id:
             if state_type != "MatchGameRoomStateType_MatchCompleted":
@@ -713,6 +733,7 @@ class OpenCoachSession:
                     self._was_draft_active = False
                     self._last_draft_pack_key = None
                 self._clear_limited_build_state()
+                self._clear_sideboard_overlay_state()
                 self._clear_overlay(only_modes=("draft", "deckbuild", "match"))
             self.game_state.match_id = str(match_id)
 
@@ -774,7 +795,8 @@ class OpenCoachSession:
                 self.coach._game_plan_mgr.reset()
         if active_cancel is not None:
             active_cancel.set()
-        self._clear_overlay(only_modes=("match",))
+        self._clear_sideboard_overlay_state()
+        self._clear_overlay(only_modes=("match", "deckbuild"))
 
     def _on_log_chunk(self, chunk: str) -> None:
         try:
@@ -802,23 +824,37 @@ class OpenCoachSession:
             if self._is_advice_window_stale(active_win, coach_snap):
                 active_cancel.set()
 
-        # Entering live gameplay clears any lingering or in-flight draft/deckbuild overlay,
+        is_sideboard = self._is_sideboard_decision(coach_snap)
+
+        # Entering live gameplay clears any lingering or in-flight draft/deckbuild overlay
+        # (preserving an active BO3 sideboard overlay while still sideboarding),
         # and advancing turn/phase/decision clears stale match callouts.
         with self._lock:
+            had_sideboard_to_clear = (not is_sideboard) and (
+                self._was_sideboarding or self._active_sideboard_overlay is not None
+            )
             had_limited_activity = (
                 self._was_draft_active
                 or self._was_deckbuilding
                 or self._last_draft_pack_key is not None
                 or self._active_limited_build is not None
-                or self._last_overlay_mode in ("draft", "deckbuild")
+                or (not is_sideboard and self._last_overlay_mode in ("draft", "deckbuild"))
+                or (is_sideboard and self._last_overlay_mode == "draft")
             )
             if had_limited_activity:
                 self._was_draft_active = False
                 self._last_draft_pack_key = None
+            if is_sideboard:
+                self._was_sideboarding = True
+        if had_sideboard_to_clear:
+            self._clear_sideboard_overlay_state()
+            self._clear_overlay(only_modes=("deckbuild",))
         if had_limited_activity:
             self._clear_limited_build_state()
-            self._clear_overlay(only_modes=("draft", "deckbuild"))
-        elif self._last_overlay_mode == "match":
+            self._clear_overlay(only_modes=("draft",) if is_sideboard else ("draft", "deckbuild"))
+        if is_sideboard and self._last_overlay_mode == "match":
+            self._clear_overlay(only_modes=("match",))
+        elif not is_sideboard and self._last_overlay_mode == "match":
             cur_ctx = self._match_context_key(coach_snap)
             with self._lock:
                 prev_ctx = self._match_overlay_context
@@ -857,7 +893,7 @@ class OpenCoachSession:
         self._maybe_refresh_game_plan(coach_snap)
 
         # Bo3 Sideboarding advice
-        if self._is_sideboard_decision(coach_snap):
+        if is_sideboard:
             self._maybe_advise_sideboard(coach_snap)
             self._prev_coach_snap = coach_snap
             return
@@ -1522,12 +1558,36 @@ class OpenCoachSession:
         pick_number = int(pack_snapshot.get("pick_number") or 1)
         picks_per_pack = int(pack_snapshot.get("picks_per_pack") or 1)
         pack_ids = list(pack_snapshot.get("cards_in_pack") or [])
-        picked_ids = list(pack_snapshot.get("picked_cards") or [])
+        raw_picked = pack_snapshot.get("picked_cards")
+        picked_ids = list(raw_picked if raw_picked is not None else self.draft_state.picked_cards)
         pack_key = pack_snapshot.get("pack_key")
 
         role_set = reviewed_event_set(event_name, set_code)
         draft_stats = self._get_draft_stats()
         grid_layout, custom_bounds = self._overlay_grid_settings()
+
+        def _enrich_draft_card(gid: int) -> dict[str, Any]:
+            base = dict(card_lookup.get_card_info(gid) or {})
+            if not base.get("type_line") or not base.get("oracle_text"):
+                oracle_info = card_lookup.enrich_with_oracle_text(gid) or {}
+                for field in (
+                    "name",
+                    "type_line",
+                    "mana_cost",
+                    "oracle_text",
+                    "colors",
+                    "cmc",
+                    "related_faces",
+                ):
+                    if oracle_info.get(field) and not base.get(field):
+                        base[field] = oracle_info[field]
+            # Avoid a default cmc=0 shadowing an explicit non-zero mana_cost during curve computation.
+            raw_cost = str(base.get("mana_cost") or "").strip()
+            if base.get("cmc") in (0, 0.0) and raw_cost and raw_cost not in ("{0}", "{X}", "{X}{X}"):
+                base.pop("cmc", None)
+            enriched = with_role(base, role_set)
+            enriched["grp_id"] = gid
+            return enriched
 
         pair_stats: Any = None
         fmt_context: Any = None
@@ -1545,12 +1605,11 @@ class OpenCoachSession:
                 return self._was_draft_active and self._last_draft_pack_key == pack_key
 
         # Enrich pack cards in Arena's exact display order and emit instant grid badges
-        # BEFORE running LLM advice so grades & GIH WR appear at t=0ms.
+        # BEFORE running LLM advice so grades, GIH WR, synergy, wheels & pool pulse appear at t=0ms.
         pack_infos: list[dict[str, Any]] = []
         pack_stats: list[Any] = []
         for idx, gid in enumerate(pack_ids):
-            info = with_role(card_lookup.get_card_info(gid), role_set)
-            info["grp_id"] = gid
+            info = _enrich_draft_card(gid)
             info["pack_index"] = idx
             st = (
                 draft_stats.get_draft_rating(info["name"], set_code)
@@ -1578,13 +1637,13 @@ class OpenCoachSession:
         pool: list[dict[str, Any]] = []
         pool_stats: list[Any] = []
         for gid in picked_ids:
-            p_info = with_role(card_lookup.get_card_info(gid), role_set)
-            p_info["grp_id"] = gid
+            p_info = _enrich_draft_card(gid)
             st = (
                 draft_stats.get_draft_rating(p_info["name"], set_code)
                 if set_code and p_info.get("name")
                 else None
             )
+            p_info["role_tag"] = self._extract_role_tag(p_info)
             pool.append(p_info)
             pool_stats.append(st)
 
@@ -1600,6 +1659,7 @@ class OpenCoachSession:
             pick_number=pick_number,
             layout=grid_layout,
             custom_bounds=custom_bounds,
+            picked_cards=pool,
             seq=self._next_overlay_seq(),
         )
         self._emit_overlay_frame(initial_frame)
@@ -1706,8 +1766,16 @@ class OpenCoachSession:
             runner_up_id = next((c["grp_id"] for c in cards if c["grp_id"] != primary_id), None)
 
         pick_reasons: dict[int, str] = {}
+        for item in [*(rec.get("recommendations") or ()), *(rec.get("picks") or ())]:
+            if isinstance(item, dict) and item.get("grp_id") and item.get("reason"):
+                try:
+                    gid_r = int(item["grp_id"])
+                    if gid_r > 0 and gid_r not in pick_reasons:
+                        pick_reasons[gid_r] = str(item["reason"]).strip()[:80]
+                except (TypeError, ValueError):
+                    pass
         rec_reason = str(rec.get("reason") or rec.get("summary") or "").strip()
-        if rec_picks and rec_reason:
+        if rec_picks and rec_reason and rec_picks[0] not in pick_reasons:
             pick_reasons[rec_picks[0]] = rec_reason[:80]
         for c in pack_infos:
             if c["grp_id"] not in pick_reasons and c.get("pick_reason"):
@@ -1726,6 +1794,13 @@ class OpenCoachSession:
 
         if not _is_current_draft_pack():
             return ""
+        rec_needs_raw = rec.get("needs") if isinstance(rec.get("needs"), (list, tuple)) else None
+        clean_rec_needs = [str(n).strip() for n in (rec_needs_raw or ()) if str(n or "").strip()]
+        phase2_pulse = (
+            build_draft_pool_pulse(pool, lane=final_lane, needs=clean_rec_needs)
+            if pool and clean_rec_needs
+            else None
+        )
         grid_layout, custom_bounds = self._overlay_grid_settings()
         recommended_frame = build_draft_overlay_frame(
             pack_infos,
@@ -1741,6 +1816,8 @@ class OpenCoachSession:
             pick_number=pick_number,
             layout=grid_layout,
             custom_bounds=custom_bounds,
+            picked_cards=pool,
+            pool_pulse=phase2_pulse,
             seq=self._next_overlay_seq(),
         )
         self._emit_overlay_frame(recommended_frame)
@@ -1879,13 +1956,220 @@ class OpenCoachSession:
             gid = int(extra.get("grp_id") or 0)
             if gid > 0:
                 cuts.append({"grp_id": gid, "reason": "lower priority"})
+        fallback_options: list[dict[str, Any]] = []
+        for ca in (getattr(analysis, "color_analyses", None) or ())[:3]:
+            ca_cols = tuple(getattr(ca, "colors", ()) or ())
+            if not ca_cols:
+                continue
+            ca_set = set(ca_cols)
+            ca_on_color = [
+                c
+                for c in pool_cards
+                if "basic land" not in str(c.get("type_line") or "").lower()
+                and (
+                    not {str(col).upper() for col in (c.get("colors") or ()) if str(col).upper() in "WUBRG"}
+                    or {str(col).upper() for col in (c.get("colors") or ()) if str(col).upper() in "WUBRG"}
+                    <= ca_set
+                )
+            ]
+            ca_on_color.sort(key=lambda c: float(c.get("gih_wr") or 0.0), reverse=True)
+            ca_chosen = ca_on_color[:23]
+            ca_lands = max(0, 40 - len(ca_chosen))
+            ca_basics: dict[str, int] = {}
+            if len(ca_cols) == 1:
+                ca_basics[ca_cols[0]] = ca_lands
+            else:
+                half = (ca_lands + 1) // 2
+                ca_basics[ca_cols[0]] = half
+                ca_basics[ca_cols[1]] = ca_lands - half
+            ca_counts = Counter(int(c["grp_id"]) for c in ca_chosen if int(c.get("grp_id") or 0) > 0)
+            avg_wr = float(getattr(ca, "avg_win_rate", 0.0) or 0.0)
+            fallback_options.append(
+                {
+                    "main_deck": [{"grp_id": gid, "count": cnt} for gid, cnt in ca_counts.items()],
+                    "basic_lands": {col: cnt for col, cnt in ca_basics.items() if cnt > 0},
+                    "quality": {
+                        "colors": "".join(ca_cols),
+                        "archetype": "".join(ca_cols),
+                        "avg_gih_wr": avg_wr if avg_wr > 0 else None,
+                    },
+                }
+            )
         return {
             "main_deck": [{"grp_id": gid, "count": cnt} for gid, cnt in main_counts.items()],
             "basic_lands": {col: cnt for col, cnt in basics.items() if cnt > 0},
             "cuts": cuts,
             "quality": {"colors": "".join(colors), "archetype": "".join(colors)},
+            "deck_options": fallback_options,
             "plan": f"Play {''.join(colors)} with your highest-impact cards.",
         }
+
+    @classmethod
+    def _classify_deckbuild_role(
+        cls,
+        card: dict[str, Any],
+        *,
+        grade: str = "",
+        gih_wr: float | None = None,
+    ) -> str:
+        """Return concise ``"Bomb"`` / ``"Removal"`` / ``""`` role tag for deckbuilder sorting."""
+        tl = str(card.get("type_line") or "").lower()
+        if "land" in tl:
+            return ""
+        explicit = str(card.get("role_tag") or "").strip()
+        if explicit.lower() == "bomb":
+            return "Bomb"
+        if card.get("bomb") is True or card.get("is_bomb") is True:
+            return "Bomb"
+        norm_grade = normalize_grade(grade or card.get("grade", ""))
+        if norm_grade in ("A+", "A", "A-"):
+            return "Bomb"
+        wr_val = gih_wr if gih_wr is not None else card.get("gih_wr")
+        if isinstance(wr_val, (int, float)) and not isinstance(wr_val, bool):
+            wr_norm = float(wr_val) / 100.0 if float(wr_val) > 1.5 else float(wr_val)
+            if wr_norm >= 0.60:
+                return "Bomb"
+        if explicit.lower() == "removal":
+            return "Removal"
+        extracted = cls._extract_role_tag(card)
+        if "removal" in extracted.lower():
+            return "Removal"
+        try:
+            from arenamcp.limited_deck import _role_removal
+
+            if _role_removal(card):
+                return "Removal"
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _normalize_option_wr(raw_wr: Any) -> float | None:
+        if raw_wr is None or isinstance(raw_wr, bool):
+            return None
+        try:
+            val = float(raw_wr)
+        except (TypeError, ValueError):
+            return None
+        if val <= 0.0:
+            return None
+        if val > 1.5:
+            val /= 100.0
+        return round(val, 4)
+
+    @classmethod
+    def _build_archetype_options(
+        cls,
+        build_result: dict[str, Any],
+        *,
+        card_roles: dict[int, str],
+        card_gih_wr: dict[int, float | None],
+        basic_land_grp_ids: dict[int, str],
+        pool_type_lines: dict[int, str],
+        selected_option: int = 0,
+    ) -> tuple[dict[str, Any], ...]:
+        """Build up to 3 normalized archetype comparison entries for Sealed/Limited overlays."""
+        raw_options = build_result.get("deck_options") or build_result.get("candidates") or []
+        if not isinstance(raw_options, (list, tuple)):
+            return ()
+        options: list[dict[str, Any]] = []
+        for idx, opt in enumerate(raw_options[:3]):
+            if not isinstance(opt, dict):
+                continue
+            oq = opt.get("quality") if isinstance(opt.get("quality"), dict) else opt
+            o_cols = oq.get("colors")
+            o_code = (
+                "".join(str(c) for c in o_cols)
+                if isinstance(o_cols, (list, tuple))
+                else str(o_cols or "").strip()
+            )
+            o_splash = oq.get("splash")
+            splash_code = (
+                "".join(str(c) for c in o_splash)
+                if isinstance(o_splash, (list, tuple))
+                else str(o_splash or "").strip()
+            )
+            o_arch = str(oq.get("archetype") or "").strip()
+            if splash_code and o_code:
+                label = f"{o_code} + {splash_code.lower()} Splash"
+            elif o_arch and o_code and o_code.lower() not in o_arch.lower():
+                label = f"{o_code} {o_arch}"
+            else:
+                label = o_arch or o_code or f"Build {idx + 1}"
+
+            # Expand option main_deck counts to compute fallback WR/bombs/removal/lands cleanly.
+            opt_main_counts: Counter[int] = Counter()
+            for entry in opt.get("main_deck") or ():
+                if isinstance(entry, dict):
+                    gid = int(entry.get("grp_id") or entry.get("id") or 0)
+                    cnt = int(entry.get("count") or entry.get("quantity") or 1)
+                    if gid > 0 and cnt > 0:
+                        opt_main_counts[gid] += cnt
+                elif isinstance(entry, int) and entry > 0:
+                    opt_main_counts[entry] += 1
+
+            avg_wr = None
+            for wr_key in ("avg_gih_wr", "avg_gih"):
+                avg_wr = cls._normalize_option_wr(oq.get(wr_key))
+                if avg_wr is not None:
+                    break
+                avg_wr = cls._normalize_option_wr(opt.get(wr_key))
+                if avg_wr is not None:
+                    break
+            if avg_wr is None and opt_main_counts:
+                wrs: list[float] = []
+                for gid, cnt in opt_main_counts.items():
+                    w = cls._normalize_option_wr(card_gih_wr.get(gid))
+                    if w is not None:
+                        wrs.extend([w] * cnt)
+                if wrs:
+                    avg_wr = round(sum(wrs) / len(wrs), 4)
+
+            raw_bombs = oq.get("bombs")
+            if raw_bombs is None:
+                raw_bombs = oq.get("bomb_count", opt.get("bomb_count", opt.get("bombs")))
+            if isinstance(raw_bombs, int) and not isinstance(raw_bombs, bool):
+                bombs = max(0, raw_bombs)
+            else:
+                bombs = sum(cnt for gid, cnt in opt_main_counts.items() if card_roles.get(gid) == "Bomb")
+
+            raw_rem = oq.get("removal")
+            if raw_rem is None:
+                raw_rem = oq.get("removal_count", opt.get("removal_count", opt.get("removal")))
+            if isinstance(raw_rem, int) and not isinstance(raw_rem, bool):
+                removal = max(0, raw_rem)
+            else:
+                removal = sum(cnt for gid, cnt in opt_main_counts.items() if card_roles.get(gid) == "Removal")
+
+            basics_sum = sum(
+                max(0, int(v or 0))
+                for v in (opt.get("basic_lands") or {}).values()
+                if not isinstance(v, bool)
+            )
+            nonbasic_lands = sum(
+                cnt
+                for gid, cnt in opt_main_counts.items()
+                if gid not in basic_land_grp_ids and "land" in pool_type_lines.get(gid, "").lower()
+            )
+            raw_lands = opt.get("lands", oq.get("lands"))
+            if isinstance(raw_lands, int) and not isinstance(raw_lands, bool) and raw_lands > 0:
+                lands_total = raw_lands
+            else:
+                lands_total = basics_sum + nonbasic_lands
+                if lands_total == 0 and opt_main_counts:
+                    lands_total = max(0, 40 - sum(opt_main_counts.values()))
+
+            options.append(
+                {
+                    "label": label,
+                    "avg_gih_wr": avg_wr,
+                    "bombs": bombs,
+                    "removal": removal,
+                    "lands": lands_total,
+                    "selected": idx == selected_option,
+                }
+            )
+        return tuple(options)
 
     def _activate_limited_build_overlay(
         self,
@@ -1926,7 +2210,9 @@ class OpenCoachSession:
         card_names: dict[int, str] = {}
         card_grades: dict[int, str] = {}
         card_gih_wr: dict[int, float | None] = {}
+        card_roles: dict[int, str] = {}
         basic_land_grp_ids: dict[int, str] = {}
+        pool_type_lines: dict[int, str] = {}
         pool_counts: Counter[int] = Counter()
 
         for card in pool_cards:
@@ -1935,15 +2221,26 @@ class OpenCoachSession:
                 continue
             pool_counts[gid] += 1
             cname = str(card.get("name") or "").strip()
+            tl = str(card.get("type_line") or "")
+            if tl and gid not in pool_type_lines:
+                pool_type_lines[gid] = tl
             if cname:
                 card_names[gid] = cname
                 bname = normalize_basic_land_name(cname)
-                if bname and "basic" in str(card.get("type_line") or "").lower():
+                if bname and "basic" in tl.lower():
                     basic_land_grp_ids[gid] = bname
             if card.get("grade"):
                 card_grades[gid] = str(card["grade"])
             if card.get("gih_wr") is not None:
                 card_gih_wr[gid] = card["gih_wr"]
+            if gid not in card_roles:
+                role = self._classify_deckbuild_role(
+                    card,
+                    grade=card_grades.get(gid, ""),
+                    gih_wr=card_gih_wr.get(gid),
+                )
+                if role:
+                    card_roles[gid] = role
 
         quality = build_result.get("quality") if isinstance(build_result.get("quality"), dict) else {}
         raw_arch = str(quality.get("archetype") or "").strip()
@@ -1972,6 +2269,15 @@ class OpenCoachSession:
             label = f"{prefix}: {o_code} ({lands_n} basics)" if o_code else f"{prefix} ({lands_n} basics)"
             option_labels.append(label)
 
+        archetype_options = self._build_archetype_options(
+            build_result,
+            card_roles=card_roles,
+            card_gih_wr=card_gih_wr,
+            basic_land_grp_ids=basic_land_grp_ids,
+            pool_type_lines=pool_type_lines,
+            selected_option=0,
+        )
+
         with self._lock:
             if expected_gen is not None and expected_gen != self._limited_build_generation:
                 return None
@@ -1982,11 +2288,13 @@ class OpenCoachSession:
                 "card_names": card_names,
                 "card_grades": card_grades,
                 "card_gih_wr": card_gih_wr,
+                "card_roles": card_roles,
                 "cut_reasons": cut_reasons,
                 "basic_land_grp_ids": basic_land_grp_ids,
                 "event": event_name or set_code,
                 "archetype": archetype,
                 "option_labels": tuple(option_labels),
+                "archetype_options": archetype_options,
                 "selected_option": 0,
             }
             self._last_deckbuild_signature = None
@@ -2037,10 +2345,12 @@ class OpenCoachSession:
             rec_lands = dict(state["recommended_lands"])
             card_grades = dict(state["card_grades"])
             card_gih_wr = dict(state["card_gih_wr"])
+            card_roles = dict(state.get("card_roles") or {})
             cut_reasons = dict(state["cut_reasons"])
             event = state["event"]
             archetype = state["archetype"]
             option_labels = state["option_labels"]
+            archetype_options = tuple(state.get("archetype_options") or ())
             selected_option = state["selected_option"]
 
         # Resolve any newly-added cards in current_main (especially Arena basic lands)
@@ -2065,6 +2375,7 @@ class OpenCoachSession:
             card_names=card_names,
             card_grades=card_grades,
             card_gih_wr=card_gih_wr,
+            card_roles=card_roles,
             cut_reasons=cut_reasons,
             basic_land_grp_ids=basic_land_grp_ids,
             event=event,
@@ -2072,6 +2383,7 @@ class OpenCoachSession:
             target_total=40,
             selected_option=selected_option,
             option_labels=option_labels,
+            archetype_options=archetype_options,
             seq=self._next_overlay_seq(),
         )
         with self._lock:
@@ -2138,6 +2450,12 @@ class OpenCoachSession:
                 }
                 try:
                     build_result = self._draft_advisor.recommend_deck(enriched_fallback)
+                    if (
+                        isinstance(build_result, dict)
+                        and fallback.get("deck_options")
+                        and not build_result.get("deck_options")
+                    ):
+                        build_result = {**build_result, "deck_options": fallback["deck_options"]}
                 except Exception as exc:
                     logger.debug("Sealed LLM deck review unavailable; keeping fallback build: %s", exc)
                     build_result = fallback
@@ -2197,6 +2515,12 @@ class OpenCoachSession:
             }
             try:
                 result = self._draft_advisor.recommend_deck(enriched_fallback)
+                if (
+                    isinstance(result, dict)
+                    and fallback.get("deck_options")
+                    and not result.get("deck_options")
+                ):
+                    result = {**result, "deck_options": fallback["deck_options"]}
             except Exception as exc:
                 logger.debug("Limited deck LLM review unavailable; keeping fallback build: %s", exc)
                 result = fallback
@@ -2235,6 +2559,327 @@ class OpenCoachSession:
         dec_type = str((coach_snap.get("decision_context") or {}).get("type") or "").lower()
         return "sideboard" in pending or dec_type in ("sideboard", "submit_deck")
 
+    def _clear_sideboard_overlay_state(self) -> None:
+        with self._lock:
+            self._sideboard_overlay_gen += 1
+            self._active_sideboard_overlay = None
+            self._was_sideboarding = False
+
+    @staticmethod
+    def _infer_opponent_archetype(opp_cards: list[dict[str, Any]]) -> str:
+        """Infer a concise opponent color label (e.g. ``Mono Red`` or ``BR``) from seen cards."""
+        color_counts: Counter[str] = Counter()
+        for card in opp_cards:
+            raw_cols = card.get("colors") or ()
+            if not raw_cols and card.get("mana_cost"):
+                raw_cols = re.findall(r"\{([WUBRG])", str(card["mana_cost"]).upper())
+            for col in raw_cols:
+                c = str(col).strip().upper()
+                if c in "WUBRG":
+                    color_counts[c] += 1
+        if not color_counts:
+            return ""
+        mono_names = {
+            "W": "Mono White",
+            "U": "Mono Blue",
+            "B": "Mono Black",
+            "R": "Mono Red",
+            "G": "Mono Green",
+        }
+        top = [c for c, _ in color_counts.most_common(3)]
+        if len(top) == 1:
+            return mono_names[top[0]]
+        return "".join(c for c in "WUBRG" if c in top)
+
+    @staticmethod
+    def _parse_sideboard_swaps(
+        rec_text: str,
+        main_cards: list[dict[str, Any]],
+        side_cards: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Extract ``+IN`` / ``−OUT`` swaps, reasons, and target maindeck from sideboard advice."""
+        main_counts: Counter[int] = Counter()
+        side_counts: Counter[int] = Counter()
+        card_names: dict[int, str] = {}
+        basic_land_grp_ids: dict[int, str] = {}
+        main_by_name: dict[str, int] = {}
+        side_by_name: dict[str, int] = {}
+
+        def _index_pile(
+            pile: list[dict[str, Any]],
+            counts: Counter[int],
+            by_name: dict[str, int],
+        ) -> None:
+            short_hits: dict[str, list[int]] = {}
+            for card in pile:
+                gid = int(card.get("grp_id") or 0)
+                if gid <= 0:
+                    continue
+                counts[gid] += 1
+                cname = str(card.get("name") or "").strip()
+                if not cname:
+                    continue
+                card_names[gid] = cname
+                tl = str(card.get("type_line") or "").lower()
+                bname = normalize_basic_land_name(cname)
+                if bname and ("basic" in tl or not tl):
+                    basic_land_grp_ids[gid] = bname
+                low = cname.lower()
+                by_name.setdefault(low, gid)
+                if " // " in low:
+                    for face in low.split(" // "):
+                        face = face.strip()
+                        if len(face) >= 3:
+                            by_name.setdefault(face, gid)
+                if "," in low:
+                    prefix = low.split(",", 1)[0].strip()
+                    if len(prefix) >= 4:
+                        short_hits.setdefault(prefix, []).append(gid)
+            for prefix, gids in short_hits.items():
+                unique_gids = set(gids)
+                if len(unique_gids) == 1:
+                    by_name.setdefault(prefix, next(iter(unique_gids)))
+
+        _index_pile(main_cards, main_counts, main_by_name)
+        _index_pile(side_cards, side_counts, side_by_name)
+
+        main_keys = sorted(main_by_name, key=len, reverse=True)
+        side_keys = sorted(side_by_name, key=len, reverse=True)
+
+        in_swaps: Counter[int] = Counter()
+        out_swaps: Counter[int] = Counter()
+        add_reasons: dict[int, str] = {}
+        cut_reasons: dict[int, str] = {}
+        plan_lines: list[str] = []
+
+        def _extract_reason_after(text: str, end_pos: int) -> str:
+            tail = text[end_pos:].strip()
+            m_sep = re.match(r"^(?:—|–|--|-|:)\s*(.+)$", tail)
+            if m_sep:
+                return m_sep.group(1).strip().rstrip(".")[:48].strip()
+            m_par = re.match(r"^\(([^)]{2,60})\)", tail)
+            if m_par:
+                return m_par.group(1).strip()[:48].strip()
+            return ""
+
+        def _extract_qty_before(text: str, start_pos: int) -> int:
+            prefix = text[:start_pos]
+            m = re.search(r"(?:^|[\s,•*\-(+−])(?:\+|−|-)?\s*(\d+)\s*x?\s*$", prefix, re.IGNORECASE)
+            if m:
+                return max(1, min(20, int(m.group(1))))
+            return 1
+
+        def _scan_line_for_pile(
+            line: str,
+            keys: list[str],
+            by_name: dict[str, int],
+            avail: Counter[int],
+            target_swaps: Counter[int],
+            reasons_map: dict[int, str],
+        ) -> bool:
+            matched_any = False
+            low_line = line.lower()
+            used_spans: list[tuple[int, int]] = []
+            for key in keys:
+                pat = re.compile(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])")
+                for m in pat.finditer(low_line):
+                    s, e = m.span()
+                    if any(not (e <= us or s >= ue) for us, ue in used_spans):
+                        continue
+                    used_spans.append((s, e))
+                    gid = by_name[key]
+                    qty = _extract_qty_before(line, s)
+                    cap = avail.get(gid, 0)
+                    if cap > 0:
+                        target_swaps[gid] = min(cap, target_swaps[gid] + qty)
+                        reason_txt = _extract_reason_after(line, e)
+                        if reason_txt and gid not in reasons_map:
+                            reasons_map[gid] = reason_txt
+                        matched_any = True
+            return matched_any
+
+        in_hdr_re = re.compile(
+            r"^\s*(?:[-*•#]+\s*)?(?:\*\*)?(?:cards?\s+to\s+(?:swap|bring)\s+)?(?:in|bring\s+in|add|board\s+in)(?:\*\*)?\s*:\s*(.*)$",
+            re.IGNORECASE,
+        )
+        out_hdr_re = re.compile(
+            r"^\s*(?:[-*•#]+\s*)?(?:\*\*)?(?:cards?\s+to\s+(?:swap|take|cut)\s+)?(?:out|take\s+out|cut|cuts|remove|board\s+out)(?:\*\*)?\s*:\s*(.*)$",
+            re.IGNORECASE,
+        )
+        plan_hdr_re = re.compile(
+            r"^\s*(?:[-*•#]+\s*)?(?:\*\*)?(?:plan|rationale|strategy|notes?)(?:\*\*)?\s*:\s*(.*)$",
+            re.IGNORECASE,
+        )
+
+        section = ""
+        found_section_header = False
+        for raw_line in str(rec_text or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m_in = in_hdr_re.match(line)
+            if m_in:
+                section = "in"
+                found_section_header = True
+                rest = m_in.group(1).strip()
+                if rest:
+                    _scan_line_for_pile(rest, side_keys, side_by_name, side_counts, in_swaps, add_reasons)
+                continue
+            m_out = out_hdr_re.match(line)
+            if m_out:
+                section = "out"
+                found_section_header = True
+                rest = m_out.group(1).strip()
+                if rest:
+                    _scan_line_for_pile(rest, main_keys, main_by_name, main_counts, out_swaps, cut_reasons)
+                continue
+            m_plan = plan_hdr_re.match(line)
+            if m_plan:
+                section = "plan"
+                found_section_header = True
+                rest = m_plan.group(1).strip()
+                if rest:
+                    plan_lines.append(rest)
+                continue
+
+            if section == "in":
+                _scan_line_for_pile(line, side_keys, side_by_name, side_counts, in_swaps, add_reasons)
+            elif section == "out":
+                _scan_line_for_pile(line, main_keys, main_by_name, main_counts, out_swaps, cut_reasons)
+            elif section == "plan":
+                plan_lines.append(line)
+
+        # Fallback for compact inline advice without section headers, e.g.
+        # "+2 Cut Down, -2 Stock Up" or "Bring in 2 Cut Down and cut 2 Stock Up".
+        if not found_section_header and not in_swaps and not out_swaps:
+            signed_re = re.compile(r"([+−-])\s*(\d+)\s*x?\s+([^,;.\n]+)")
+            for m in signed_re.finditer(str(rec_text or "")):
+                sign, qty_s, frag = m.group(1), m.group(2), m.group(3)
+                qty = max(1, min(20, int(qty_s)))
+                low_frag = frag.strip().lower()
+                if sign == "+":
+                    for key in side_keys:
+                        if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", low_frag):
+                            gid = side_by_name[key]
+                            in_swaps[gid] = min(side_counts[gid], in_swaps[gid] + qty)
+                            break
+                else:
+                    for key in main_keys:
+                        if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", low_frag):
+                            gid = main_by_name[key]
+                            out_swaps[gid] = min(main_counts[gid], out_swaps[gid] + qty)
+                            break
+
+            if not in_swaps and not out_swaps:
+                verb_re = re.compile(
+                    r"\b(bring\s+in|board\s+in|add|swap\s+in|take\s+out|board\s+out|cut|trim|remove|swap\s+out)\b",
+                    re.IGNORECASE,
+                )
+                text_str = str(rec_text or "")
+                low_text = text_str.lower()
+                card_spans: list[tuple[int, int]] = []
+                for key in sorted(set(main_keys) | set(side_keys), key=len, reverse=True):
+                    for cm in re.finditer(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", low_text):
+                        card_spans.append(cm.span())
+                verb_matches = [
+                    m
+                    for m in verb_re.finditer(text_str)
+                    if not any(cs <= m.start() < ce or cs < m.end() <= ce for cs, ce in card_spans)
+                ]
+                for idx, m in enumerate(verb_matches):
+                    verb = m.group(1).lower()
+                    end_idx = verb_matches[idx + 1].start() if idx + 1 < len(verb_matches) else len(text_str)
+                    body = re.split(r"[.;\n]", text_str[m.end() : end_idx], maxsplit=1)[0]
+                    if any(tok in verb for tok in ("bring", "add", "in")):
+                        _scan_line_for_pile(body, side_keys, side_by_name, side_counts, in_swaps, add_reasons)
+                    else:
+                        _scan_line_for_pile(
+                            body, main_keys, main_by_name, main_counts, out_swaps, cut_reasons
+                        )
+
+        recommended_main = Counter(main_counts)
+        for gid, qty in out_swaps.items():
+            rem = recommended_main[gid] - qty
+            if rem > 0:
+                recommended_main[gid] = rem
+            else:
+                recommended_main.pop(gid, None)
+        for gid, qty in in_swaps.items():
+            recommended_main[gid] += qty
+
+        raw_plan = " ".join(plan_lines).strip()
+        if not raw_plan and not in_swaps and not out_swaps:
+            raw_plan = " ".join(str(rec_text or "").split()).strip()
+        reason = raw_plan.split(". ")[0].strip()[:120].strip() if raw_plan else ""
+
+        return {
+            "recommended_main": dict(recommended_main),
+            "current_main": dict(main_counts),
+            "current_sideboard": dict(side_counts),
+            "add_reasons": add_reasons,
+            "cut_reasons": cut_reasons,
+            "card_names": card_names,
+            "basic_land_grp_ids": basic_land_grp_ids,
+            "reason": reason,
+        }
+
+    def _emit_sideboard_overlay_from_state(
+        self,
+        sb_state: dict[str, Any],
+        *,
+        current_main: Counter[int],
+        current_sideboard: Counter[int],
+        expected_gen: int,
+    ) -> dict[str, Any] | None:
+        card_names = dict(sb_state["card_names"])
+        basic_land_grp_ids = dict(sb_state["basic_land_grp_ids"])
+        for gid in set(current_main) | set(current_sideboard):
+            if gid not in card_names:
+                info = card_lookup.enrich_with_oracle_text(gid)
+                cname = str(info.get("name") or "").strip()
+                if cname:
+                    card_names[gid] = cname
+                bname = normalize_basic_land_name(cname)
+                if bname and (
+                    "basic" in str(info.get("type_line") or "").lower() or not info.get("type_line")
+                ):
+                    basic_land_grp_ids[gid] = bname
+
+        frame = build_sideboard_overlay_frame(
+            sb_state["recommended_main"],
+            current_main,
+            current_sideboard,
+            card_names=card_names,
+            add_reasons=sb_state.get("add_reasons"),
+            cut_reasons=sb_state.get("cut_reasons"),
+            basic_land_grp_ids=basic_land_grp_ids,
+            opponent_archetype=sb_state.get("opponent_archetype", ""),
+            game_number=int(sb_state.get("game_number") or 2),
+            play_draw=sb_state.get("play_draw", ""),
+            reason=sb_state.get("reason", ""),
+            seq=self._next_overlay_seq(),
+        )
+        with self._lock:
+            if expected_gen != self._sideboard_overlay_gen or self._active_sideboard_overlay is None:
+                return None
+        return self._emit_overlay_frame(frame)
+
+    def _refresh_active_sideboard_overlay(self) -> dict[str, Any] | None:
+        with self._lock:
+            sb_state = copy.deepcopy(self._active_sideboard_overlay)
+            gen = self._sideboard_overlay_gen
+        if sb_state is None:
+            return None
+        with self.game_state._state_lock:
+            cur_main = Counter(int(g) for g in (self.game_state.deck_cards or ()) if int(g) > 0)
+            cur_side = Counter(int(g) for g in (self.game_state.sideboard_cards or ()) if int(g) > 0)
+        return self._emit_sideboard_overlay_from_state(
+            sb_state,
+            current_main=cur_main,
+            current_sideboard=cur_side,
+            expected_gen=gen,
+        )
+
     def _maybe_advise_sideboard(self, coach_snap: dict[str, Any]) -> None:
         side_ids = list(coach_snap.get("sideboard_cards") or [])
         deck_ids = list(coach_snap.get("deck_cards") or [])
@@ -2245,22 +2890,78 @@ class OpenCoachSession:
             or self.game_state.get_last_game_opponent_played_cards()
         )
         skey = (coach_snap.get("match_id"), coach_snap.get("game_number"), tuple(sorted(opp_ids)))
+        sb_gen: int | None = None
+        has_active_sb = False
         with self._lock:
             if skey == self._last_sideboard_key:
-                return
-            self._last_sideboard_key = skey
+                has_active_sb = self._active_sideboard_overlay is not None
+            else:
+                self._last_sideboard_key = skey
+                self._was_sideboarding = True
+                sb_gen = self._sideboard_overlay_gen
+        if has_active_sb:
+            self._refresh_active_sideboard_overlay()
+            return
+        if sb_gen is None:
+            return
+
+        raw_gn = int(coach_snap.get("game_number") or 0)
+        last_res = coach_snap.get("last_game_result")
+        if raw_gn <= 1:
+            sb_game_number = 2
+        elif last_res and raw_gn == 2:
+            sb_game_number = 3
+        else:
+            sb_game_number = min(3, raw_gn)
+
+        play_draw = ""
+        if isinstance(last_res, dict):
+            winner = last_res.get("winner_seat_id")
+            local_seat = coach_snap.get("local_seat_id")
+            if winner is not None and local_seat is not None:
+                play_draw = "draw" if winner == local_seat else "play"
+
+        def _enrich_sb_card(gid: int) -> dict[str, Any]:
+            info = dict(card_lookup.enrich_with_oracle_text(gid) or {})
+            info["grp_id"] = gid
+            if not info.get("colors"):
+                extra = card_lookup.get_card_info(gid) or {}
+                if extra.get("colors"):
+                    info["colors"] = extra["colors"]
+            return info
 
         def _run_sb() -> None:
-            main = [card_lookup.enrich_with_oracle_text(gid) for gid in deck_ids]
-            side = [card_lookup.enrich_with_oracle_text(gid) for gid in side_ids]
-            opp = [card_lookup.enrich_with_oracle_text(gid) for gid in opp_ids]
+            main = [_enrich_sb_card(gid) for gid in deck_ids]
+            side = [_enrich_sb_card(gid) for gid in side_ids]
+            opp = [_enrich_sb_card(gid) for gid in opp_ids]
             try:
                 rec = self.coach.recommend_sideboard(main, side, opp)
             except Exception as exc:
                 logger.debug("Sideboard recommendation failed: %s", exc)
                 return
-            if rec and not is_backend_error_text(rec):
-                self._emit_advice(f"Sideboard: {rec.strip()}")
+            if not rec or is_backend_error_text(rec):
+                return
+            with self._lock:
+                if sb_gen != self._sideboard_overlay_gen:
+                    return
+            self._emit_advice(f"Sideboard: {rec.strip()}")
+            parsed = self._parse_sideboard_swaps(rec, main, side)
+            sb_state = {
+                **parsed,
+                "opponent_archetype": self._infer_opponent_archetype(opp),
+                "game_number": sb_game_number,
+                "play_draw": play_draw,
+            }
+            with self._lock:
+                if sb_gen != self._sideboard_overlay_gen:
+                    return
+                self._active_sideboard_overlay = sb_state
+            self._emit_sideboard_overlay_from_state(
+                sb_state,
+                current_main=Counter(parsed["current_main"]),
+                current_sideboard=Counter(parsed["current_sideboard"]),
+                expected_gen=sb_gen,
+            )
 
         threading.Thread(target=_run_sb, daemon=True, name="open-coach-sideboard").start()
 

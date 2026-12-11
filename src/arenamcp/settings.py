@@ -35,6 +35,7 @@ DEFAULTS: dict[str, Any] = {
     "overlay_draft": True,
     "overlay_match": True,
     "overlay_deckbuild": True,
+    "overlay_constructed_diff": False,
     "overlay_only_when_mtga_active": True,
     "overlay_opacity": 0.92,
     "overlay_draft_detail": "compact",
@@ -72,9 +73,20 @@ class SettingsManager:
 
     def get(self, key: str, default: Any = None) -> Any:
         with self._lock:
-            if key in self._data:
-                return self._data[key]
-            return DEFAULTS.get(key, default)
+            val = self._data[key] if key in self._data else DEFAULTS.get(key, default)
+        if key == "overlay_opacity":
+            fallback = clamp_overlay_opacity(default) if default is not None else 0.92
+            return clamp_overlay_opacity(val, default=fallback)
+        if key == "overlay_draft_detail":
+            return normalize_overlay_draft_detail(val)
+        if key == "overlay_grid_layout":
+            return normalize_overlay_grid_layout(val)
+        if key == "overlay_grid_custom_rect":
+            return normalize_overlay_grid_custom_rect(val)
+        if key == "overlay_constructed_diff":
+            fallback = _coerce_bool(default, default=False) if default is not None else False
+            return _coerce_bool(val, default=fallback)
+        return val
 
     def set(self, key: str, value: Any, save: bool = True) -> None:
         if key == "overlay_opacity":
@@ -85,6 +97,8 @@ class SettingsManager:
             value = normalize_overlay_grid_layout(value)
         elif key == "overlay_grid_custom_rect":
             value = normalize_overlay_grid_custom_rect(value)
+        elif key == "overlay_constructed_diff":
+            value = _coerce_bool(value, default=False)
         elif key in (
             "overlay_enabled",
             "overlay_draft",
@@ -115,6 +129,20 @@ def get_settings() -> SettingsManager:
             if _instance is None:
                 _instance = SettingsManager()
     return _instance
+
+
+def _coerce_bool(value: Any, *, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    return default
 
 
 def clamp_voice_volume(value: Any, *, default: float = 0.85) -> float:
