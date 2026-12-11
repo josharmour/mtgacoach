@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import sys
 import time
 from typing import Any
 
@@ -518,7 +519,11 @@ class VisualOverlayWindow(QWidget):
         if self.should_be_visible():
             if not self.isVisible():
                 self.show()
-                self.raise_()
+                # On macOS, Qt's QWidget.raise_() activates the owning app and steals
+                # keyboard/mouse focus even when WA_ShowWithoutActivating is set;
+                # apply_click_through() uses NSWindow.orderFrontRegardless() instead.
+                if sys.platform != "darwin":
+                    self.raise_()
                 self._click_through_applied = apply_click_through(self)
             elif moved:
                 # Re-assert floating front order after cross-display/resize moves.

@@ -52,10 +52,11 @@ _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_LAYERED = 0x00080000
 _WS_EX_NOACTIVATE = 0x08000000
 
-# macOS NSWindowCollectionBehavior flags (fallbacks if AppKit constants differ).
+# macOS NSWindowCollectionBehavior / style-mask flags (fallbacks if AppKit constants differ).
 _NS_COLLECTION_CAN_JOIN_ALL_SPACES = 1 << 0
 _NS_COLLECTION_STATIONARY = 1 << 4
 _NS_COLLECTION_FULL_SCREEN_AUXILIARY = 1 << 8
+_NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL = 1 << 7
 _NS_FLOATING_WINDOW_LEVEL = 3
 
 # X11 XShape constants for Linux empty input region.
@@ -1043,6 +1044,14 @@ def _apply_darwin_click_through(widget: Any) -> bool:
         ns_window = ns_view.window() if ns_view is not None else None
         if ns_window is None:
             return False
+        non_activating = int(
+            getattr(AppKit, "NSWindowStyleMaskNonactivatingPanel", _NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL)
+        )
+        with contextlib.suppress(Exception):
+            if hasattr(ns_window, "styleMask") and hasattr(ns_window, "setStyleMask_"):
+                cur_mask = int(ns_window.styleMask())
+                if not (cur_mask & non_activating):
+                    ns_window.setStyleMask_(cur_mask | non_activating)
         ns_window.setIgnoresMouseEvents_(True)
         with contextlib.suppress(Exception):
             if hasattr(ns_window, "setHidesOnDeactivate_"):
