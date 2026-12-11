@@ -3394,14 +3394,16 @@ class DraftGridCalibratorOverlay(QWidget):
         bar_layout.setContentsMargins(0, 0, 0, 0)
         bar_layout.setSpacing(8)
 
+        t = theme.tokens()
         self.save_btn = QPushButton("Save Grid", self._controls_bar)
         self.save_btn.setObjectName("calibratorSaveGridButton")
+        self.save_btn.setProperty("role", "primary")
         self.save_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.save_btn.setStyleSheet(
-            "QPushButton { background: #d4a63a; color: #12100a; font-weight: 700; "
-            "border: 1px solid #f5c648; border-radius: 6px; padding: 5px 14px; }"
-            "QPushButton:disabled { background: #303742; color: #7e8999; border-color: #465060; }"
-            "QPushButton:hover:!disabled { background: #f5c648; }"
+            f"QPushButton {{ background: {t.warn}; color: {t.on_accent}; font-weight: 700; "
+            f"border: 1px solid {t.warn}; border-radius: {t.radius}px; padding: 5px 14px; }}"
+            f"QPushButton:disabled {{ background: {t.surface_2}; color: {t.muted}; border-color: {t.border}; }}"
+            f"QPushButton:hover:!disabled {{ background: {t.accent}; border-color: {t.accent}; }}"
         )
         self.save_btn.clicked.connect(self.confirm)
         self.save_btn.setEnabled(self._bounds is not None)
@@ -3410,9 +3412,9 @@ class DraftGridCalibratorOverlay(QWidget):
         self.cancel_btn.setObjectName("calibratorCancelButton")
         self.cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cancel_btn.setStyleSheet(
-            "QPushButton { background: rgba(20, 26, 36, 232); color: #e2e9f2; font-weight: 600; "
-            "border: 1px solid #526178; border-radius: 6px; padding: 5px 14px; }"
-            "QPushButton:hover { background: rgba(34, 43, 58, 245); }"
+            f"QPushButton {{ background: {t.surface}; color: {t.text}; font-weight: 600; "
+            f"border: 1px solid {t.border}; border-radius: {t.radius}px; padding: 5px 14px; }}"
+            f"QPushButton:hover {{ background: {t.surface_2}; }}"
         )
         self.cancel_btn.clicked.connect(self.cancel)
 
