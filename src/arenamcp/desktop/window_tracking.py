@@ -77,7 +77,7 @@ def _platform() -> str:
 def _is_coach_name(name: str) -> bool:
     """True when a window/owner name belongs to MTGA Coach itself."""
     low = str(name or "").strip().lower()
-    return "mtga coach" in low or "mtgacoach" in low
+    return "mtga coach" in low or "mtgacoach" in low or ("mtga" in low and "coach" in low)
 
 
 def _match_window_priority(name: str, title: str = "MTGA") -> int:
@@ -85,7 +85,8 @@ def _match_window_priority(name: str, title: str = "MTGA") -> int:
 
     Returns:
         ``2`` for an exact match (``"MTGA"``),
-        ``1`` for a multi-account prefix match (``"MTGA - Account 2"``),
+        ``1`` for a multi-account prefix match (``"MTGA - Account 2"``,
+        ``"MTGA · Account 1"``),
         ``0`` otherwise (strictly rejecting ``"MTGA Coach"``,
         ``"MTGA_Draft_Tool"``, and arbitrary substring hits).
     """
@@ -97,7 +98,7 @@ def _match_window_priority(name: str, title: str = "MTGA") -> int:
         return 0
     if cleaned == target:
         return 2
-    if cleaned.startswith(f"{target} - "):
+    if cleaned.startswith((f"{target} - ", f"{target} · ", f"{target} – ", f"{target} — ")):
         return 1
     return 0
 
@@ -667,11 +668,15 @@ def _darwin_find_window(title: str) -> tuple[Rect, int] | None:
             if prio == 0:
                 continue
 
+            alpha = info.get("kCGWindowAlpha")
+            if alpha is not None and float(alpha) <= 0.0:
+                continue
+
             bounds = info.get("kCGWindowBounds") or {}
-            x = int(bounds.get("X") or 0)
-            y = int(bounds.get("Y") or 0)
-            w = int(bounds.get("Width") or 0)
-            h = int(bounds.get("Height") or 0)
+            x = int(round(float(bounds.get("X") or 0)))
+            y = int(round(float(bounds.get("Y") or 0)))
+            w = int(round(float(bounds.get("Width") or 0)))
+            h = int(round(float(bounds.get("Height") or 0)))
             if w < _DARWIN_MIN_DIMENSION or h < _DARWIN_MIN_DIMENSION:
                 continue
 

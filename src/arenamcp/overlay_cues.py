@@ -39,6 +39,69 @@ _ROLE_PRIORITY: dict[str, int] = {
     "mention": 1,
 }
 
+_ACTIONABLE_HIGHLIGHT_ROLES = frozenset({"play", "activate", "attack", "block", "target", "keep", "cut"})
+_ACTIONABLE_CALLOUT_KINDS = frozenset(
+    {
+        "play",
+        "activate",
+        "attack",
+        "block",
+        "target",
+        "keep",
+        "cut",
+        "mulligan",
+        "scry",
+        "surveil",
+        "discard",
+        "bottom",
+        "select",
+        "counter",
+        "equip",
+        "cycle",
+        "respond",
+        "play_land",
+        "cast",
+    }
+)
+
+_DEFERRED_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"(?:"
+    r"(?:,\s*|\s+(?:and|but)\s+)(?="
+    r"(?:don['’]?t|do\s+not|never)\s+(?:cast|play|drop|slam|activate|attack|block|use|equip|cycle)\b"
+    r"|avoid\s+(?:casting|playing|dropping|activating|attacking|blocking|using)\b"
+    r"|(?:hold|holding|save|saving)\b"
+    r"|pass\b"
+    r"|(?:cast|play|drop|slam|activate|attack|block)\b.*\b(?:next\s+turn|for\s+later)\b"
+    r")"
+    r"|(?:,\s*|\s+)(?=(?:instead\s+of|rather\s+than)\s+(?:casting|playing|dropping|activating|attacking|blocking|using)\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_FUTURE_PURPOSE_SPLIT_RE = re.compile(
+    r"\s+(?=(?:so\s+(?:you|we)\s+(?:can|could|will|'ll)|in\s+order\s+to|to\s+[a-z]+)\b.*\b(?:next\s+turn|for\s+later)\b)",
+    re.IGNORECASE,
+)
+
+_LEADING_DEFERRED_PREFIX_RE = re.compile(
+    r"^\s*(?:hold(?:ing)?|sav(?:e|ing)|wait(?:ing)?|don['’]?t|do\s+not|never|avoid)\b",
+    re.IGNORECASE,
+)
+
+_DEFERRED_OR_NEGATED_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:don['’]?t|do\s+not|never)\s+(?:cast|play|drop|slam|activate|attack|block|use|equip|cycle|target|spend|waste)"
+    r"|avoid\s+(?:casting|playing|dropping|activating|attacking|blocking|using)"
+    r"|(?:instead\s+of|rather\s+than)\s+(?:casting|playing|dropping|activating|attacking|blocking|using)"
+    r"|no\s+(?:attacks?|blocks?)"
+    r"|(?:hold(?:ing)?|sav(?:e|ing))\b.*\b(?:for|until|back|open|up)\b"
+    r"|wait\s+to\s+(?:cast|play|drop|activate|attack|use)"
+    r"|next\s+turn"
+    r"|for\s+later"
+    r")\b",
+    re.IGNORECASE,
+)
+
 _OPPONENT_FACE_WORDS = frozenset({"opponent", "opponent_face", "opp", "face", "them", "player", "their face"})
 _LOCAL_FACE_WORDS = frozenset({"self", "local_face", "you", "yourself", "your face"})
 
@@ -885,10 +948,19 @@ class _CueAccumulator:
         max_arrows: int,
         max_callouts: int,
     ) -> tuple[tuple[MatchHighlight, ...], tuple[BoardArrow, ...], tuple[MatchCallout, ...]]:
+        has_actionable = (
+            bool(self.arrows)
+            or any(hl.role in _ACTIONABLE_HIGHLIGHT_ROLES for hl in self.highlights)
+            or any(c.kind in _ACTIONABLE_CALLOUT_KINDS for c in self.callouts)
+        )
+
         # Deduplicate highlights keeping highest-priority role per (instance_id or name, zone).
+        # Drop passive "mention" highlights whenever at least one concrete actionable cue exists.
         best_hl: dict[tuple[int, str, str], MatchHighlight] = {}
         order_hl: list[tuple[int, str, str]] = []
         for hl in self.highlights:
+            if has_actionable and hl.role == "mention":
+                continue
             key = (hl.instance_id, "" if hl.instance_id > 0 else hl.name.lower(), hl.zone.lower())
             existing = best_hl.get(key)
             if existing is None:
@@ -911,10 +983,12 @@ class _CueAccumulator:
             if len(dedup_arrows) >= max(0, max_arrows):
                 break
 
-        # Deduplicate callouts cleanly.
+        # Deduplicate callouts cleanly, dropping passive "mention" chips when actions exist.
         seen_callouts: set[tuple[str, str, str]] = set()
         dedup_callouts: list[MatchCallout] = []
         for callout in self.callouts:
+            if has_actionable and callout.kind == "mention":
+                continue
             ckey = (callout.kind, callout.card.lower(), callout.target.lower())
             if ckey in seen_callouts:
                 continue
@@ -1469,6 +1543,52 @@ def _find_mentions_in_clause(clause: str, visible_names: list[str]) -> list[_Tex
     return found
 
 
+def _split_advice_clauses(text: str, visible_names: list[str]) -> list[str]:
+    """Split advice into actionable subclauses while keeping card names intact."""
+    primary_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text) if c.strip()]
+    if not primary_clauses:
+        primary_clauses = [text]
+
+    def _split_outside_mentions(segment: str, pattern: re.Pattern[str]) -> list[str]:
+        mentions = _find_mentions_in_clause(segment, visible_names)
+        cut_spans: list[tuple[int, int]] = []
+        for match in pattern.finditer(segment):
+            start, end = match.span()
+            if any(m.start <= end < m.end or m.start < start < m.end for m in mentions):
+                continue
+            cut_spans.append((start, end))
+        if not cut_spans:
+            return [segment]
+        parts: list[str] = []
+        cursor = 0
+        for start, end in cut_spans:
+            part = segment[cursor:start].strip()
+            if part:
+                parts.append(part)
+            cursor = end
+        tail = segment[cursor:].strip()
+        if tail:
+            parts.append(tail)
+        return parts or [segment]
+
+    clauses: list[str] = []
+    for base in primary_clauses:
+        for sub in _split_outside_mentions(base, _DEFERRED_SUBCLAUSE_SPLIT_RE):
+            if _LEADING_DEFERRED_PREFIX_RE.search(sub):
+                clauses.append(sub)
+            else:
+                clauses.extend(_split_outside_mentions(sub, _FUTURE_PURPOSE_SPLIT_RE))
+    return clauses
+
+
+def _mask_mentions(low: str, mentions: list[_TextMention]) -> str:
+    mask_chars = list(low)
+    for m in mentions:
+        for idx_c in range(m.start, m.end):
+            mask_chars[idx_c] = " "
+    return "".join(mask_chars)
+
+
 def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
     """Parse free-form advice text against visible cards in ``game_state``."""
     text = str(advice_text or "").strip()
@@ -1477,9 +1597,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
 
     index = acc.index
     visible_names = index.visible_match_names()
-    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text) if c.strip()]
-    if not clauses:
-        clauses = [text]
+    clauses = _split_advice_clauses(text, visible_names)
 
     pending_low = index.pending_decision.lower()
 
@@ -1517,6 +1635,14 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                     continue
 
         if not mentions:
+            continue
+
+        verbs_low = _mask_mentions(low, mentions)
+
+        # Skip clauses that explicitly defer or negate a play so cards mentioned as
+        # "don't cast", "hold for next turn", "save for later", or "instead of casting"
+        # never emit spurious play/card overlays.
+        if _DEFERRED_OR_NEGATED_CLAUSE_RE.search(verbs_low):
             continue
 
         dmg_m = _DAMAGE_NUM_RE.search(clause)
@@ -1691,16 +1817,19 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
         # 6. Targeted spell / removal / ability:
         #    "target/burn/kill/clear/answer/snipe Y with X", "cast X on Y",
         #    bare "<SpellInHand> <TargetPermanent>", or single-card "<Spell> opponent/face".
-        mask_chars = list(low)
-        for m in mentions:
-            for idx_c in range(m.start, m.end):
-                mask_chars[idx_c] = " "
-        verbs_low = "".join(mask_chars)
-
         has_non_target_selection_verb = bool(
             re.search(r"\b(?:discard|bottom|surveil|scry|keep|mulligan|hold|save)\b", verbs_low)
         )
-        has_target_verb = bool(_TARGET_VERB_RE.search(verbs_low))
+        # Exclude non-targeting Magic idioms ("hit four mana", "hit your land drop")
+        # before testing _TARGET_VERB_RE.
+        target_verbs_low = re.sub(
+            r"\bhit(?:s|ting)?\s+(?:(?:your|their|our|the|a|every)\s+)?"
+            r"(?:land(?:\s+drops?)?|lands|mana|curve|board|"
+            r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:mana|lands?))\b",
+            " ",
+            verbs_low,
+        )
+        has_target_verb = bool(_TARGET_VERB_RE.search(target_verbs_low))
         has_prep_and_play = (
             len(mentions) >= 2
             and bool(re.search(r"\b(?:on|at|with|using|into|against)\b", verbs_low))
@@ -1858,12 +1987,14 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                     acc.add_callout(
                         "activate" if is_act else "cast", s_ref.name, target="Opponent", detail=dmg_tag
                     )
-            else:
-                t_ref = index.find(
-                    name=mentions[0].name,
-                    prefer_zones=("Battlefield", "Stack", "Graveyard", "Hand"),
-                    prefer_local=False,
-                )
+                continue
+
+            t_ref = index.find(
+                name=mentions[0].name,
+                prefer_zones=("Battlefield", "Stack", "Graveyard", "Hand"),
+                prefer_local=False,
+            )
+            if t_ref is None or t_ref.zone != "Hand":
                 acc.add_highlight(t_ref, role="target", label="TARGET", fallback_name=mentions[0].name)
                 dec_src = index.find_decision_source()
                 eff_src_id = (
@@ -1881,7 +2012,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                         label=dmg_tag,
                     )
                 acc.add_callout("target", t_ref.name if t_ref else mentions[0].name, detail=dmg_tag)
-            continue
+                continue
 
         # 7. Surveil / Scry / Bottom / Discard selection verbs
         if re.search(r"\bsurveil\b", low):

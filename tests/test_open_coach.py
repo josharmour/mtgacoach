@@ -1591,3 +1591,323 @@ def test_local_api_key_persistence_backend_discovery_redaction_and_dialog(
     dlg2.local_api_key.setText("sk-saved-key")
     dlg2._save_and_close()
     assert sm.get("local_api_key") == "sk-saved-key"
+
+
+def test_open_coach_drops_stale_blocker_advice_and_dedups_combat_step(monkeypatch) -> None:
+    class _FakeCardDB:
+        def get_card_by_arena_id(self, grp_id: int) -> CardInfo | None:
+            cards = {
+                2001: CardInfo(
+                    name="Giant Wall",
+                    type_line="Creature — Wall",
+                    mana_cost="{2}{W}",
+                    oracle_text="Defender",
+                ),
+                2002: CardInfo(
+                    name="Grizzly Bears",
+                    type_line="Creature — Bear",
+                    mana_cost="{1}{G}",
+                    oracle_text="",
+                ),
+                2003: CardInfo(
+                    name="Giant Growth",
+                    type_line="Instant",
+                    mana_cost="{G}",
+                    oracle_text="Target creature gets +3/+3 until end of turn.",
+                ),
+            }
+            return cards.get(grp_id)
+
+        def get_ability_text(self, grp_id: int) -> str:
+            return ""
+
+    monkeypatch.setattr("arenamcp.card_lookup.get_card_database", lambda: _FakeCardDB())
+
+    def _combat_chunk(
+        *,
+        gsid: int,
+        turn_number: int,
+        active: int,
+        priority: int,
+        phase: str,
+        step: str,
+        declare_blockers_req: bool = False,
+        declare_attackers_req: bool = False,
+        attacking: bool = True,
+        stack_spell: bool = False,
+    ) -> str:
+        zones = [
+            {"zoneId": 20, "type": "ZoneType_Battlefield", "objectInstanceIds": [301, 302]},
+            {"zoneId": 30, "type": "ZoneType_Stack", "objectInstanceIds": [401] if stack_spell else []},
+        ]
+        objs = [
+            {
+                "instanceId": 301,
+                "grpId": 2001,
+                "ownerSeatId": 1,
+                "controllerSeatId": 1,
+                "zoneId": 20,
+                "power": {"value": 3},
+                "toughness": {"value": 5},
+            },
+            {
+                "instanceId": 302,
+                "grpId": 2002,
+                "ownerSeatId": 2,
+                "controllerSeatId": 2,
+                "zoneId": 20,
+                "power": {"value": 2},
+                "toughness": {"value": 2},
+                "attackState": "AttackState_Attacking" if attacking else "AttackState_None",
+            },
+        ]
+        if stack_spell:
+            objs.append(
+                {
+                    "instanceId": 401,
+                    "grpId": 2003,
+                    "ownerSeatId": 2,
+                    "controllerSeatId": 2,
+                    "zoneId": 30,
+                }
+            )
+        msgs: list[dict] = [
+            {
+                "type": "GREMessageType_GameStateMessage",
+                "systemSeatIds": [1],
+                "gameStateMessage": {
+                    "gameStateId": gsid,
+                    "players": [
+                        {"systemSeatNumber": 1, "lifeTotal": 18},
+                        {"systemSeatNumber": 2, "lifeTotal": 18},
+                    ],
+                    "turnInfo": {
+                        "turnNumber": turn_number,
+                        "activePlayer": active,
+                        "priorityPlayer": priority,
+                        "decisionPlayer": 1 if (declare_blockers_req or declare_attackers_req) else priority,
+                        "phase": phase,
+                        "step": step,
+                    },
+                    "zones": zones,
+                    "gameObjects": objs,
+                },
+            }
+        ]
+        if declare_blockers_req:
+            msgs.append(
+                {
+                    "type": "GREMessageType_DeclareBlockersReq",
+                    "systemSeatIds": [1],
+                    "declareBlockersReq": {
+                        "blockers": [{"blockerInstanceId": 301, "attackerInstanceIds": [302]}]
+                    },
+                }
+            )
+        if declare_attackers_req:
+            msgs.append(
+                {
+                    "type": "GREMessageType_DeclareAttackersReq",
+                    "systemSeatIds": [1],
+                    "declareAttackersReq": {"qualifiedAttackers": [{"attackerInstanceId": 301}]},
+                }
+            )
+        return (
+            "[UnityCrossThreadLogger]GreToClientEvent\n"
+            + json.dumps({"greToClientEvent": {"greToClientMessages": msgs}})
+            + "\n"
+        )
+
+    # --- (a) Blocker advice returning AFTER Step_DeclareBlock -> Step_CombatDamage is dropped ---
+    advice_seen: list[str] = []
+    frames_seen: list[dict] = []
+    entered_block = threading.Event()
+    release_block = threading.Event()
+    finished_block = threading.Event()
+    cancel_events_observed: list[threading.Event] = []
+
+    backend = LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b")
+    session = OpenCoachSession(
+        on_advice=advice_seen.append,
+        on_overlay=frames_seen.append,
+        backend=backend,
+    )
+    session.game_state.match_id = "m-combat-1"
+
+    def _slow_blocker_advice(state: dict, *, trigger: str | None = None, **_kw) -> str:
+        ev = backend._active_tactical_cancel
+        if ev is not None:
+            cancel_events_observed.append(ev)
+        entered_block.set()
+        assert release_block.wait(timeout=5.0)
+        finished_block.set()
+        return "Block Grizzly Bears with Giant Wall."
+
+    monkeypatch.setattr(session.coach, "get_advice", _slow_blocker_advice)
+
+    # Enter opponent's Declare Blockers step
+    session._on_log_chunk(
+        _combat_chunk(
+            gsid=10,
+            turn_number=4,
+            active=2,
+            priority=1,
+            phase="Phase_Combat",
+            step="Step_DeclareBlock",
+            declare_blockers_req=True,
+        )
+    )
+    assert entered_block.wait(timeout=5.0)
+    assert len(cancel_events_observed) == 1
+    assert not cancel_events_observed[0].is_set()
+
+    # Player submits blockers and Arena advances to Step_CombatDamage BEFORE LLM returns
+    session._on_log_chunk(
+        _combat_chunk(
+            gsid=11,
+            turn_number=4,
+            active=2,
+            priority=2,
+            phase="Phase_Combat",
+            step="Step_CombatDamage",
+            declare_blockers_req=False,
+        )
+    )
+    # Active cancel_event MUST be signaled immediately on step advance!
+    assert cancel_events_observed[0].is_set()
+
+    release_block.set()
+    assert finished_block.wait(timeout=5.0)
+    # Allow request_advice thread to finish its post-LLM staleness drop check
+    with session._advice_lock:
+        pass
+
+    assert advice_seen == []
+    assert [f for f in frames_seen if f.get("mode") == "match"] == []
+
+    # --- (b) Duplicate triggers in the SAME Step_DeclareBlock window only emit ONCE ---
+    calls_b: list[str | None] = []
+    advice_b: list[str] = []
+    frames_b: list[dict] = []
+    first_call_done = threading.Event()
+    second_call_done = threading.Event()
+
+    session2 = OpenCoachSession(
+        on_advice=advice_b.append,
+        on_overlay=frames_b.append,
+        backend=LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b"),
+    )
+    session2.game_state.match_id = "m-combat-2"
+
+    def _fast_combat_advice(state: dict, *, trigger: str | None = None, **_kw) -> str:
+        calls_b.append(trigger)
+        if len(calls_b) == 1:
+            first_call_done.set()
+            return "Block Grizzly Bears with Giant Wall."
+        second_call_done.set()
+        return "Hold up Giant Wall after combat trick."
+
+    monkeypatch.setattr(session2.coach, "get_advice", _fast_combat_advice)
+
+    # Chunk 1: Step_DeclareBlock entered (fires combat_blockers)
+    session2._on_log_chunk(
+        _combat_chunk(
+            gsid=20,
+            turn_number=5,
+            active=2,
+            priority=1,
+            phase="Phase_Combat",
+            step="Step_DeclareBlock",
+            declare_blockers_req=False,
+        )
+    )
+    assert first_call_done.wait(timeout=5.0)
+    with session2._advice_lock:
+        pass
+    assert len(calls_b) == 1
+    assert advice_b == ["Block Grizzly Bears with Giant Wall."]
+    assert any(f.get("mode") == "match" for f in frames_b)
+
+    # Chunk 2: DeclareBlockersReq arrives in the EXACT SAME Step_DeclareBlock (decision_required)
+    session2._on_log_chunk(
+        _combat_chunk(
+            gsid=21,
+            turn_number=5,
+            active=2,
+            priority=1,
+            phase="Phase_Combat",
+            step="Step_DeclareBlock",
+            declare_blockers_req=True,
+        )
+    )
+    with session2._advice_lock:
+        pass
+    # Still only ONE call and ONE emitted advice!
+    assert len(calls_b) == 1
+    assert len(advice_b) == 1
+
+    # Control: opponent puts a combat trick on the stack during Step_DeclareBlock -> SHOULD fire fresh advice!
+    session2._on_log_chunk(
+        _combat_chunk(
+            gsid=22,
+            turn_number=5,
+            active=2,
+            priority=1,
+            phase="Phase_Combat",
+            step="Step_DeclareBlock",
+            declare_blockers_req=True,
+            stack_spell=True,
+        )
+    )
+    assert second_call_done.wait(timeout=5.0)
+    with session2._advice_lock:
+        pass
+    assert len(calls_b) == 2
+    assert len(advice_b) == 2
+
+    # --- (c) Duplicate triggers in Step_DeclareAttack also dedup cleanly ---
+    atk_calls: list[str | None] = []
+    atk_done = threading.Event()
+    session3 = OpenCoachSession(
+        backend=LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b"),
+    )
+    session3.game_state.match_id = "m-combat-3"
+    monkeypatch.setattr(
+        session3.coach,
+        "get_advice",
+        lambda _s, *, trigger=None, **_kw: (
+            atk_calls.append(trigger),
+            atk_done.set(),
+            "Attack with Giant Wall.",
+        )[2],
+    )
+    session3._on_log_chunk(
+        _combat_chunk(
+            gsid=30,
+            turn_number=6,
+            active=1,
+            priority=1,
+            phase="Phase_Combat",
+            step="Step_DeclareAttack",
+            declare_attackers_req=False,
+            attacking=False,
+        )
+    )
+    assert atk_done.wait(timeout=5.0)
+    with session3._advice_lock:
+        pass
+    session3._on_log_chunk(
+        _combat_chunk(
+            gsid=31,
+            turn_number=6,
+            active=1,
+            priority=1,
+            phase="Phase_Combat",
+            step="Step_DeclareAttack",
+            declare_attackers_req=True,
+            attacking=False,
+        )
+    )
+    with session3._advice_lock:
+        pass
+    assert len(atk_calls) == 1

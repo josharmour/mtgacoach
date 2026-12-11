@@ -82,6 +82,9 @@ class LLMBackend:
     _background_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
+    _active_tactical_cancel: threading.Event | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def model_name(self) -> str:
@@ -313,6 +316,10 @@ class LLMBackend:
         data = self._send_request(payload, headers, timeout_s=self.timeout)
         return self._extract_content(data, max_tokens=int(payload["max_tokens"]))
 
+    def set_tactical_cancel_event(self, cancel_event: threading.Event | None) -> None:
+        """Attach or clear a cancellation event for an in-flight tactical ``coach.advice`` call."""
+        self._active_tactical_cancel = cancel_event
+
     def complete(
         self,
         system_prompt: str,
@@ -334,7 +341,10 @@ class LLMBackend:
     ) -> str:
         """Shared Core completion interface with call-class routing and thinking-budget support."""
         del first_token_timeout_s, kwargs
-        if cancel_event is not None and cancel_event.is_set():
+        effective_cancel = cancel_event
+        if effective_cancel is None and call_class == "coach.advice":
+            effective_cancel = self._active_tactical_cancel
+        if effective_cancel is not None and effective_cancel.is_set():
             return "[BACKEND ERROR] request cancelled"
 
         is_background = bool(call_class and call_class.startswith("background."))
@@ -371,10 +381,12 @@ class LLMBackend:
         )
 
         def _execute() -> str:
-            if cancel_event is not None and cancel_event.is_set():
+            if effective_cancel is not None and effective_cancel.is_set():
                 return "[BACKEND ERROR] request cancelled"
             try:
                 data = self._send_request(payload, headers, timeout_s=effective_timeout)
+                if effective_cancel is not None and effective_cancel.is_set():
+                    return "[BACKEND ERROR] request cancelled"
                 return self._extract_content(data, max_tokens=int(payload["max_tokens"]))
             except Exception as exc:
                 if raise_on_error:

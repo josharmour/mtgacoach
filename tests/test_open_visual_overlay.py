@@ -700,7 +700,11 @@ def test_window_tracking_multi_account_exclusions_and_cocoa_guard(monkeypatch) -
     # Exact match beats prefix; self-PID, MTGA Coach, and MTGA_Draft_Tool are rejected
     assert wt._match_window_priority("MTGA") == 2
     assert wt._match_window_priority("MTGA - Account 2") == 1
+    assert wt._match_window_priority("MTGA · Account 1") == 1
+    assert wt._match_window_priority("MTGA – Account 2") == 1
+    assert wt._match_window_priority("MTGA — Alt") == 1
     assert wt._match_window_priority("MTGA Coach Open") == 0
+    assert wt._match_window_priority("MTGA · Coach") == 0
     assert wt._match_window_priority("MTGA_Draft_Tool") == 0
 
     fake_windows = [
@@ -712,6 +716,14 @@ def test_window_tracking_multi_account_exclusions_and_cocoa_guard(monkeypatch) -
             "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1200, "Height": 800},
         },
         {
+            "kCGWindowOwnerPID": own_pid + 5,
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 0.0,
+            "kCGWindowOwnerName": "MTGA",
+            "kCGWindowName": "",
+            "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1600, "Height": 928},
+        },
+        {
             "kCGWindowOwnerPID": own_pid + 10,
             "kCGWindowLayer": 0,
             "kCGWindowOwnerName": "MTGA_Draft_Tool",
@@ -721,9 +733,10 @@ def test_window_tracking_multi_account_exclusions_and_cocoa_guard(monkeypatch) -
         {
             "kCGWindowOwnerPID": own_pid + 20,
             "kCGWindowLayer": 0,
-            "kCGWindowOwnerName": "MTGA - Account 2",
-            "kCGWindowName": "MTGA - Account 2",
-            "kCGWindowBounds": {"X": 100, "Y": 50, "Width": 1600, "Height": 928},
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowOwnerName": "MTGA · Account 1",
+            "kCGWindowName": "MTGA · Account 1",
+            "kCGWindowBounds": {"X": 100.4, "Y": 49.6, "Width": 1600.0, "Height": 928.0},
         },
     ]
 

@@ -424,6 +424,9 @@ class OpenCoachSession:
         self._last_advice: str = ""
         self._last_trigger_key: tuple[Any, ...] | None = None
         self._last_own_main1_key: tuple[Any, ...] | None = None
+        self._last_combat_step_sig: tuple[Any, ...] | None = None
+        self._active_advice_window: tuple[Any, ...] | None = None
+        self._active_advice_cancel: threading.Event | None = None
         self._pending_trigger: dict[str, Any] | None = None
         self._prev_coach_snap: dict[str, Any] = {}
         self._analyzed_deck_identity: str = ""
@@ -523,7 +526,11 @@ class OpenCoachSession:
             self._running = False
             self._was_draft_active = False
             self._last_draft_pack_key = None
+            self._last_combat_step_sig = None
             self._pending_trigger = None
+            active_cancel = self._active_advice_cancel
+        if active_cancel is not None:
+            active_cancel.set()
         self._clear_limited_build_state()
         self._clear_overlay()
         try:
@@ -540,6 +547,7 @@ class OpenCoachSession:
                 self.coach._game_plan_mgr._backend = backend
             self._last_trigger_key = None
             self._last_own_main1_key = None
+            self._last_combat_step_sig = None
             self._pending_trigger = None
         self._apply_settings_to_coach()
         self._emit_status(f"Model updated: {backend.provider_name} ({backend.model})")
@@ -753,7 +761,9 @@ class OpenCoachSession:
             self.trigger_detector = GameStateTrigger()
             self._last_trigger_key = None
             self._last_own_main1_key = None
+            self._last_combat_step_sig = None
             self._pending_trigger = None
+            active_cancel = self._active_advice_cancel
             self._prev_coach_snap = {}
             self._analyzed_deck_identity = ""
             self._last_sideboard_key = None
@@ -762,6 +772,8 @@ class OpenCoachSession:
             self._match_overlay_frame = None
             if self.coach._game_plan_mgr is not None:
                 self.coach._game_plan_mgr.reset()
+        if active_cancel is not None:
+            active_cancel.set()
         self._clear_overlay(only_modes=("match",))
 
     def _on_log_chunk(self, chunk: str) -> None:
@@ -781,6 +793,14 @@ class OpenCoachSession:
 
         if turn_num <= 0 and not pending:
             return
+
+        # Cancel any in-flight automatic advice whose turn/phase/step/decision already moved on.
+        with self._lock:
+            active_win = self._active_advice_window
+            active_cancel = self._active_advice_cancel
+        if active_win is not None and active_cancel is not None and not active_cancel.is_set():
+            if self._is_advice_window_stale(active_win, coach_snap):
+                active_cancel.set()
 
         # Entering live gameplay clears any lingering or in-flight draft/deckbuild overlay,
         # and advancing turn/phase/decision clears stale match callouts.
@@ -845,6 +865,10 @@ class OpenCoachSession:
         # Smart triggers
         prev_snap = self._prev_coach_snap
         triggers = list(self.trigger_detector.check_triggers(prev_snap, coach_snap))
+        if (coach_snap.get("turn") or {}).get("pending_combat_steps"):
+            # Clear consumed combat steps so subsequent chunks in Step_DeclareBlock /
+            # Step_CombatDamage / Step_EndCombat never re-fire stale combat triggers.
+            self.game_state.clear_pending_combat_steps()
         self._prev_coach_snap = coach_snap
 
         turn = coach_snap.get("turn") or {}
@@ -859,6 +883,21 @@ class OpenCoachSession:
         prev_phase = str(prev_turn.get("phase") or "")
         prev_turn_num = int(prev_turn.get("turn_number") or 0)
         has_stack = bool(coach_snap.get("stack"))
+
+        # Drop already-passed combat triggers when the current step already moved past them.
+        curr_step_now = str(turn.get("step") or "")
+        if "combat_blockers" in triggers and (
+            "Combat" not in curr_phase
+            or any(m in curr_step_now for m in ("CombatDamage", "FirstStrikeDamage", "EndCombat"))
+        ):
+            triggers = [t for t in triggers if t != "combat_blockers"]
+        if "combat_attackers" in triggers and (
+            "Combat" not in curr_phase
+            or any(
+                m in curr_step_now for m in ("DeclareBlock", "CombatDamage", "FirstStrikeDamage", "EndCombat")
+            )
+        ):
+            triggers = [t for t in triggers if t != "combat_attackers"]
 
         # Filter noisy/premature `new_turn` triggers:
         # - Opponent's turn start should not prompt "Your turn just started (Main 1)".
@@ -881,21 +920,44 @@ class OpenCoachSession:
                 if entered_from_other_phase or "priority_gained" in triggers:
                     triggers.append("new_turn")
 
+        curr_step = str(turn.get("step") or "")
+        is_combat_decl_step = ("DeclareBlock" in curr_step) or ("DeclareAttack" in curr_step)
+        if not is_combat_decl_step:
+            with self._lock:
+                self._last_combat_step_sig = None
+
         if triggers:
             primary = self._pick_primary_trigger(triggers)
+            pending_norm = self._normalize_match_decision(pending)
             tkey = (
                 coach_snap.get("match_id"),
+                coach_snap.get("game_number"),
                 turn.get("turn_number"),
                 turn.get("priority_player"),
                 turn.get("phase"),
-                turn.get("step"),
-                pending or "",
+                curr_step,
+                pending_norm,
                 primary,
             )
+            # In Step_DeclareBlock / Step_DeclareAttack, Arena often emits back-to-back GRE
+            # chunks that switch the trigger label between combat_blockers / combat_attackers,
+            # decision_required, and priority_gained on the exact same combat step & board.
+            # Deduplicate on the combat step + board/stack signature so we never speak twice.
+            dedup_combat_step = (
+                is_combat_decl_step
+                and primary in ("combat_attackers", "combat_blockers", "decision_required", "priority_gained")
+                and (not pending_norm or self._is_same_combat_step_decision(curr_step, pending_norm))
+            )
+            combat_sig = self._combat_step_signature(coach_snap) if dedup_combat_step else None
             with self._lock:
                 if tkey == self._last_trigger_key:
                     return
+                if combat_sig is not None and combat_sig == self._last_combat_step_sig:
+                    self._last_trigger_key = tkey
+                    return
                 self._last_trigger_key = tkey
+                if combat_sig is not None:
+                    self._last_combat_step_sig = combat_sig
                 if in_own_main1:
                     self._last_own_main1_key = (
                         coach_snap.get("match_id"),
@@ -1141,6 +1203,7 @@ class OpenCoachSession:
 
         current_trigger = trigger
         current_threat = threat
+        current_forced = force
         is_first_pass = True
         last_clean = ""
         try:
@@ -1150,11 +1213,21 @@ class OpenCoachSession:
                     if missing_key_msg is not None:
                         self._emit_status(missing_key_msg)
                         return missing_key_msg
-                    coach_snap = build_coach_snapshot(self.game_state)
-                    turn_num = int((coach_snap.get("turn") or {}).get("turn_number") or 0)
-                    if turn_num <= 0 and not coach_snap.get("pending_decision"):
-                        break
+                coach_snap = build_coach_snapshot(self.game_state)
+                turn_num = int((coach_snap.get("turn") or {}).get("turn_number") or 0)
+                if not current_forced and turn_num <= 0 and not coach_snap.get("pending_decision"):
+                    break
                 is_first_pass = False
+
+                before_window = self._decision_window(coach_snap)
+                cancel_ev: threading.Event | None = None
+                if not current_forced:
+                    cancel_ev = threading.Event()
+                    with self._lock:
+                        self._active_advice_window = before_window
+                        self._active_advice_cancel = cancel_ev
+                    if hasattr(self._backend, "set_tactical_cancel_event"):
+                        self._backend.set_tactical_cancel_event(cancel_ev)
 
                 started = time.perf_counter()
                 try:
@@ -1169,30 +1242,59 @@ class OpenCoachSession:
                     )
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
                     clean = str(advice or "").strip().removeprefix(LOCAL_FALLBACK_PREFIX).strip()
-                    self._record_llm_call(
-                        kind=current_trigger or ("manual" if force else "advice"),
-                        advice=clean,
-                        elapsed_ms=elapsed_ms,
-                        error=clean if is_backend_error_text(clean) else "",
-                    )
-                    if clean and not is_backend_error_text(clean):
-                        self._emit_advice(clean)
-                        self._emit_match_overlay(coach_snap, clean)
-                    elif clean:
-                        self._emit_status(clean)
-                    last_clean = clean
+
+                    stale_drop = False
+                    if not current_forced:
+                        live_snap = build_coach_snapshot(self.game_state)
+                        stale_drop = bool(
+                            (cancel_ev is not None and cancel_ev.is_set())
+                            or self._is_advice_window_stale(before_window, live_snap)
+                        )
+                    if stale_drop:
+                        logger.debug(
+                            "Dropping stale %s advice (%s -> %s)",
+                            current_trigger or "advice",
+                            before_window,
+                            self._decision_window(live_snap),
+                        )
+                        last_clean = ""
+                    else:
+                        self._record_llm_call(
+                            kind=current_trigger or ("manual" if current_forced else "advice"),
+                            advice=clean,
+                            elapsed_ms=elapsed_ms,
+                            error=clean if is_backend_error_text(clean) else "",
+                        )
+                        if clean and not is_backend_error_text(clean):
+                            self._emit_advice(clean)
+                            self._emit_match_overlay(coach_snap, clean)
+                        elif clean:
+                            self._emit_status(clean)
+                        last_clean = clean
                 except Exception as exc:
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
-                    err = f"Advice error: {exc}"
-                    self._record_llm_call(
-                        kind=current_trigger or "advice",
-                        advice="",
-                        elapsed_ms=elapsed_ms,
-                        error=str(exc),
-                    )
-                    self._emit_status(err)
-                    logger.warning("Advice request failed: %s", exc)
-                    last_clean = ""
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        logger.debug("Cancelled stale advice request: %s", exc)
+                        last_clean = ""
+                    else:
+                        err = f"Advice error: {exc}"
+                        self._record_llm_call(
+                            kind=current_trigger or "advice",
+                            advice="",
+                            elapsed_ms=elapsed_ms,
+                            error=str(exc),
+                        )
+                        self._emit_status(err)
+                        logger.warning("Advice request failed: %s", exc)
+                        last_clean = ""
+                finally:
+                    if cancel_ev is not None:
+                        with self._lock:
+                            if self._active_advice_cancel is cancel_ev:
+                                self._active_advice_cancel = None
+                                self._active_advice_window = None
+                        if hasattr(self._backend, "set_tactical_cancel_event"):
+                            self._backend.set_tactical_cancel_event(None)
 
                 with self._lock:
                     queued = self._pending_trigger
@@ -1201,6 +1303,7 @@ class OpenCoachSession:
                     break
                 current_trigger = queued.get("trigger")
                 current_threat = queued.get("threat")
+                current_forced = False
             return last_clean
         finally:
             self._advice_lock.release()
@@ -2228,11 +2331,97 @@ class OpenCoachSession:
     @staticmethod
     def _normalize_match_decision(pending: Any) -> str:
         raw = str(pending or "").strip()
-        # Generic priority prompts ("Action Required") appear/disappear on benign GRE
-        # chunks without representing a turn, phase, or modal decision boundary.
-        if raw.lower() == "action required":
+        # Generic priority prompts ("Action Required" / "Actions Available") appear/disappear
+        # on benign GRE chunks without representing a turn, phase, or modal decision boundary.
+        if raw.lower() in ("action required", "actions available"):
             return ""
         return raw
+
+    @staticmethod
+    def _decision_window(coach_snap: dict[str, Any]) -> tuple[Any, ...]:
+        turn = coach_snap.get("turn") or {}
+        return (
+            coach_snap.get("match_id"),
+            coach_snap.get("game_number"),
+            int(turn.get("turn_number") or 0),
+            str(turn.get("phase") or ""),
+            str(turn.get("step") or ""),
+            OpenCoachSession._normalize_match_decision(coach_snap.get("pending_decision")),
+        )
+
+    @staticmethod
+    def _is_same_combat_step_decision(step: str, decision: str) -> bool:
+        step_low = str(step or "").lower()
+        dec_low = str(decision or "").lower()
+        if "declareblock" in step_low and "block" in dec_low:
+            return True
+        if "declareattack" in step_low and "attack" in dec_low:
+            return True
+        return False
+
+    @classmethod
+    def _is_advice_window_stale(
+        cls,
+        before_window: tuple[Any, ...],
+        live_snap: dict[str, Any],
+    ) -> bool:
+        b_match, b_game, b_turn, b_phase, b_step, b_dec = before_window
+        a_match, a_game, a_turn, a_phase, a_step, a_dec = cls._decision_window(live_snap)
+        if live_snap.get("last_game_result") and not a_dec:
+            return True
+        if (a_match, a_game, a_turn, a_phase, a_step) != (b_match, b_game, b_turn, b_phase, b_step):
+            return True
+        if b_dec:
+            return a_dec != b_dec
+        if a_dec and not cls._is_same_combat_step_decision(a_step, a_dec):
+            return True
+        return False
+
+    @staticmethod
+    def _combat_step_signature(coach_snap: dict[str, Any]) -> tuple[Any, ...]:
+        turn = coach_snap.get("turn") or {}
+        attackers = tuple(
+            sorted(
+                (
+                    int(c.get("instance_id") or 0),
+                    c.get("power"),
+                    c.get("toughness"),
+                )
+                for c in (coach_snap.get("battlefield") or [])
+                if isinstance(c, dict) and (c.get("is_attacking") or c.get("attack_state"))
+            )
+        )
+        bf_creatures = tuple(
+            sorted(
+                (
+                    int(c.get("instance_id") or 0),
+                    c.get("controller_seat_id"),
+                    c.get("power"),
+                    c.get("toughness"),
+                    bool(c.get("is_tapped")),
+                )
+                for c in (coach_snap.get("battlefield") or [])
+                if isinstance(c, dict)
+                and (
+                    c.get("power") is not None
+                    or c.get("toughness") is not None
+                    or "creature" in str(c.get("type_line") or "").lower()
+                )
+            )
+        )
+        stack_ids = tuple(
+            int(c.get("instance_id") or 0) for c in (coach_snap.get("stack") or []) if isinstance(c, dict)
+        )
+        return (
+            coach_snap.get("match_id"),
+            coach_snap.get("game_number"),
+            int(turn.get("turn_number") or 0),
+            str(turn.get("phase") or ""),
+            str(turn.get("step") or ""),
+            attackers,
+            bf_creatures,
+            stack_ids,
+        )
 
     @staticmethod
     def _match_context_key(coach_snap: dict[str, Any]) -> tuple[Any, ...]:
@@ -2286,11 +2475,18 @@ class OpenCoachSession:
         snap_tnum = int(snap_turn.get("turn_number") or 0)
         live_phase = str(live_turn.get("phase") or "")
         snap_phase = str(snap_turn.get("phase") or "")
+        live_step = str(live_turn.get("step") or "")
+        snap_step = str(snap_turn.get("step") or "")
+        if live_snap.get("last_game_result") and not self._normalize_match_decision(
+            live_snap.get("pending_decision")
+        ):
+            return None
         if live_tnum > 0 and snap_tnum > 0:
             if (
                 live_snap.get("match_id") != coach_snap.get("match_id")
                 or live_tnum != snap_tnum
                 or (snap_phase and live_phase and live_phase != snap_phase)
+                or (snap_step and live_step and live_step != snap_step)
             ):
                 return None
         try:
