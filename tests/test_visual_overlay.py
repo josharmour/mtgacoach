@@ -1619,3 +1619,428 @@ def test_deckbuild_quieter_keeps_two_step_progress_sealed_strip_and_variants(qap
         assert _count_non_bg_pixels(img_con, bg) > 1800
     finally:
         overlay.close()
+
+
+# -- Independent Review Regression Tests (Must-Fix #1, #9 & Nits #1, #3, #6) -
+
+
+def test_two_step_limited_bar_marks_spells_done_when_only_basics_remain(qapp):
+    from PySide6.QtGui import QImage, QPainter
+
+    from arenamcp.desktop import visual_overlay as vo
+
+    # 1. 23/23 spells done, 0/17 basics -> to_add=17 all from land_deltas => Step 1 green, Step 2 gold!
+    summary_only_basics = {
+        "variant": "limited",
+        "archetype": "BR Rakdos",
+        "current_total": 23,
+        "target_total": 40,
+        "current_spells": 23,
+        "target_spells": 23,
+        "current_lands": 0,
+        "target_lands": 17,
+        "to_add": 17,
+        "to_cut": 0,
+        "land_deltas": [
+            {"name": "Mountain", "current": 0, "target": 9},
+            {"name": "Swamp", "current": 0, "target": 8},
+        ],
+    }
+    spells_done, lands_ready = VisualOverlayWindow._compute_limited_two_step_status(summary_only_basics)
+    assert spells_done is True
+    assert lands_ready is False
+
+    # 2. 23/23 spells done, 19/17 basics -> to_cut=2 excess basics => spells_done still True!
+    summary_cut_basics = {
+        **summary_only_basics,
+        "current_total": 42,
+        "current_lands": 19,
+        "to_add": 0,
+        "to_cut": 2,
+        "land_deltas": [
+            {"name": "Mountain", "current": 9, "target": 9},
+            {"name": "Swamp", "current": 8, "target": 8},
+            {"name": "Island", "current": 2, "target": 0},
+        ],
+    }
+    assert VisualOverlayWindow._compute_limited_two_step_status(summary_cut_basics) == (True, False)
+
+    # 3. Opposite control: 23/23 spells count, but 1 nonbasic swap left (to_add=18, to_cut=1) -> False!
+    summary_spell_swap_left = {
+        **summary_only_basics,
+        "to_add": 18,
+        "to_cut": 1,
+    }
+    assert VisualOverlayWindow._compute_limited_two_step_status(summary_spell_swap_left) == (False, False)
+
+    # 4. Both spells and basics complete -> (True, True)
+    summary_all_done = {
+        **summary_only_basics,
+        "current_total": 40,
+        "current_lands": 17,
+        "to_add": 0,
+        "to_cut": 0,
+        "land_deltas": [
+            {"name": "Mountain", "current": 9, "target": 9},
+            {"name": "Swamp", "current": 8, "target": 8},
+        ],
+    }
+    assert VisualOverlayWindow._compute_limited_two_step_status(summary_all_done) == (True, True)
+
+    # 5. End-to-end summary bar paint verifies Step 1 green and Step 2 gold when only basics remain
+    class _RecordingPainter(QPainter):
+        def __init__(self, device):
+            super().__init__(device)
+            self.drawn: list[tuple[str, tuple[int, int, int]]] = []
+            self._cur_rgb: tuple[int, int, int] = (0, 0, 0)
+
+        def setPen(self, pen):  # noqa: N802
+            if isinstance(pen, QColor):
+                self._cur_rgb = (pen.red(), pen.green(), pen.blue())
+            elif hasattr(pen, "color"):
+                c = pen.color()
+                self._cur_rgb = (c.red(), c.green(), c.blue())
+            return super().setPen(pen)
+
+        def drawText(self, *args):  # noqa: N802
+            if args and isinstance(args[-1], str):
+                self.drawn.append((args[-1], self._cur_rgb))
+            return super().drawText(*args)
+
+    overlay = VisualOverlayWindow(settings=Settings())
+    try:
+        img = QImage(1600, 900, QImage.Format.Format_ARGB32_Premultiplied)
+        p = _RecordingPainter(img)
+        try:
+            overlay._paint_deckbuild_summary_bar(p, 1600.0, summary_only_basics)
+        finally:
+            p.end()
+
+        green_rgb = (vo._ACCENT_GREEN.red(), vo._ACCENT_GREEN.green(), vo._ACCENT_GREEN.blue())
+        gold_rgb = (vo._ACCENT_GOLD.red(), vo._ACCENT_GOLD.green(), vo._ACCENT_GOLD.blue())
+        muted_rgb = (vo._HUD_MUTED.red(), vo._HUD_MUTED.green(), vo._HUD_MUTED.blue())
+        by_text = {txt: rgb for txt, rgb in p.drawn}
+        assert by_text["Step 1: 23/23 Spells"] == green_rgb
+        assert by_text["Step 2: Set Basics"] == gold_rgb
+
+        # Opposite control paint: spell swap remaining keeps Step 1 gold and Step 2 muted
+        p2 = _RecordingPainter(img)
+        try:
+            overlay._paint_deckbuild_summary_bar(p2, 1600.0, summary_spell_swap_left)
+        finally:
+            p2.end()
+        by_text2 = {txt: rgb for txt, rgb in p2.drawn}
+        assert by_text2["Step 1: 23/23 Spells"] == gold_rgb
+        assert by_text2["Step 2: Set Basics"] == muted_rgb
+    finally:
+        overlay.close()
+
+
+def test_deckbuild_checklist_shows_adjust_basics_when_only_lands_remain(qapp):
+    from PySide6.QtGui import QImage, QPainter
+
+    from arenamcp.desktop import visual_overlay as vo
+
+    class _RecordingPainter(QPainter):
+        def __init__(self, device):
+            super().__init__(device)
+            self.drawn: list[tuple[str, tuple[int, int, int]]] = []
+            self._cur_rgb: tuple[int, int, int] = (0, 0, 0)
+
+        def setPen(self, pen):  # noqa: N802
+            if isinstance(pen, QColor):
+                self._cur_rgb = (pen.red(), pen.green(), pen.blue())
+            elif hasattr(pen, "color"):
+                c = pen.color()
+                self._cur_rgb = (c.red(), c.green(), c.blue())
+            return super().setPen(pen)
+
+        def drawText(self, *args):  # noqa: N802
+            if args and isinstance(args[-1], str):
+                self.drawn.append((args[-1], self._cur_rgb))
+            return super().drawText(*args)
+
+    overlay = VisualOverlayWindow(settings=Settings())
+    gold_rgb = (vo._ACCENT_GOLD.red(), vo._ACCENT_GOLD.green(), vo._ACCENT_GOLD.blue())
+    green_rgb = (vo._ACCENT_GREEN.red(), vo._ACCENT_GREEN.green(), vo._ACCENT_GREEN.blue())
+
+    def _paint_and_capture(summary: dict[str, Any]) -> dict[str, tuple[int, int, int]]:
+        img = QImage(1600, 900, QImage.Format.Format_ARGB32_Premultiplied)
+        p = _RecordingPainter(img)
+        try:
+            overlay._paint_deckbuild_checklist(
+                p,
+                width=1600.0,
+                height=900.0,
+                top_y=90.0,
+                badges=[{"grp_id": 1, "name": "Keep Spell", "action": "keep", "delta": 0}],
+                summary=summary,
+                variant="limited",
+            )
+        finally:
+            p.end()
+        return {txt: rgb for txt, rgb in p.drawn}
+
+    try:
+        # Only basic lands left to add (+17 / -0)
+        drawn_add = _paint_and_capture({"to_add": 17, "to_cut": 0})
+        assert drawn_add.get("✓ Spells complete — adjust basics") == gold_rgb
+        assert "✓ Deck matches recommended build" not in drawn_add
+
+        # Only excess basic lands left to cut (+0 / -2)
+        drawn_cut = _paint_and_capture({"to_add": 0, "to_cut": 2})
+        assert drawn_cut.get("✓ Spells complete — adjust basics") == gold_rgb
+        assert "✓ Deck matches recommended build" not in drawn_cut
+
+        # Opposite control: truly complete (+0 / -0) shows green recommended build message
+        drawn_done = _paint_and_capture({"to_add": 0, "to_cut": 0})
+        assert drawn_done.get("✓ Deck matches recommended build") == green_rgb
+        assert "✓ Spells complete — adjust basics" not in drawn_done
+    finally:
+        overlay.close()
+
+
+def test_callout_strip_checks_callout_target_positioning():
+    bolt_hl = {
+        "instance_id": 412,
+        "name": "Lightning Strike",
+        "zone": "Hand",
+        "role": "play",
+        "label": "CAST",
+        "rect": {"nx": 0.34, "ny": 0.77, "nw": 0.085, "nh": 0.19},
+    }
+    sheoldred_hl = {
+        "instance_id": 509,
+        "name": "Sheoldred, the Apocalypse",
+        "zone": "Battlefield",
+        "role": "target",
+        "label": "TARGET",
+        "rect": {"nx": 0.44, "ny": 0.27, "nw": 0.085, "nh": 0.17},
+    }
+
+    # Unresolved / off-board target must show the callout strip even when source card (name or id) is positioned!
+    unresolved_target_callout = [
+        {"kind": "cast", "card": "Lightning Strike", "target": "Graveyard Creature", "detail": "Exile"}
+    ]
+    assert (
+        VisualOverlayWindow._should_show_match_callout_strip("bridge", [bolt_hl], unresolved_target_callout)
+        is True
+    )
+    unresolved_with_id = [
+        {
+            "instance_id": 412,
+            "kind": "cast",
+            "card": "Lightning Strike",
+            "target": "Graveyard Creature",
+            "detail": "Exile",
+        }
+    ]
+    assert (
+        VisualOverlayWindow._should_show_match_callout_strip("bridge", [bolt_hl], unresolved_with_id) is True
+    )
+
+    # Positioned full target name or legendary prefix target hides the strip
+    assert (
+        VisualOverlayWindow._should_show_match_callout_strip(
+            "bridge",
+            [bolt_hl, sheoldred_hl],
+            [{"kind": "cast", "card": "Lightning Strike", "target": "Sheoldred, the Apocalypse"}],
+        )
+        is False
+    )
+    assert (
+        VisualOverlayWindow._should_show_match_callout_strip(
+            "bridge",
+            [bolt_hl, sheoldred_hl],
+            [{"kind": "cast", "card": "Lightning Strike", "target": "Sheoldred"}],
+        )
+        is False
+    )
+
+    # Face / player target literals do not require a card highlight rect
+    for face_target in ("", "opponent", "Opponent", "you", "face", "self", "opponent_face", "local_face"):
+        assert (
+            VisualOverlayWindow._should_show_match_callout_strip(
+                "bridge",
+                [bolt_hl],
+                [{"kind": "cast", "card": "Lightning Strike", "target": face_target}],
+            )
+            is False
+        ), face_target
+
+
+def test_draft_grid_calibrator_modal_dialog_lifecycle_and_orphan_prevention(qapp, monkeypatch):
+    from PySide6.QtCore import QPoint, QTimer
+    from PySide6.QtTest import QTest
+
+    from arenamcp.desktop import visual_overlay as vo
+
+    monkeypatch.setattr(vo, "get_mtga_client_rect", lambda *_a, **_kw: (0, 0, 1000, 500))
+    monkeypatch.setattr(vo, "physical_rect_to_logical", lambda r: r)
+
+    # 1. NoFocus buttons + closeEvent emits calibrationCancelled once (and never after confirm)
+    cal_close = DraftGridCalibratorOverlay(layout="deck_right")
+    assert cal_close.save_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert cal_close.cancel_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+    cancelled_close: list[bool] = []
+    cal_close.calibrationCancelled.connect(lambda: cancelled_close.append(True))
+    cal_close.close()
+    cal_close.close()
+    assert cancelled_close == [True]
+
+    cal_save = DraftGridCalibratorOverlay(layout="deck_right", initial_bounds=[0.1, 0.2, 0.5, 0.5])
+    saved_events: list[list[float]] = []
+    cancelled_after_save: list[bool] = []
+    cal_save.calibrationSaved.connect(saved_events.append)
+    cal_save.calibrationCancelled.connect(lambda: cancelled_after_save.append(True))
+    cal_save.confirm()
+    cal_save.close()
+    assert saved_events == [[0.1, 0.2, 0.5, 0.5]]
+    assert cancelled_after_save == []
+
+    # 2. Modal VisualOverlaySettingsDialog.exec(): drag + Enter save, Esc cancel, and dialog close teardown
+    s = Settings()
+    s.set("overlay_grid_custom_rect", None, save=False)
+    dlg = VisualOverlaySettingsDialog(settings_obj=s)
+    results: dict[str, Any] = {}
+
+    def _drive_modal_dialog() -> None:
+        try:
+            assert dlg.isModal() is True
+            assert QApplication.activeModalWidget() is dlg
+
+            # 2a. Launch calibrator, drag via real QWindow (tests Qt modal event blocking!), save via Enter
+            dlg.panel.calibrate_grid_btn.click()
+            cal = dlg.panel._calibrator
+            assert isinstance(cal, DraftGridCalibratorOverlay)
+            assert cal.parentWidget() is dlg
+            assert cal.isWindow() is True
+            qapp.processEvents()
+            assert QApplication.activeModalWidget() is cal
+
+            wh = cal.windowHandle()
+            assert wh is not None
+            QTest.mousePress(wh, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(120, 100))
+            QTest.mouseMove(wh, QPoint(720, 400))
+            QTest.mouseRelease(
+                wh, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(720, 400)
+            )
+            qapp.processEvents()
+            assert cal.current_bounds == [0.12, 0.2, 0.6, 0.6]
+            assert cal.save_btn.isEnabled() is True
+
+            QTest.keyClick(wh, Qt.Key.Key_Return)
+            qapp.processEvents()
+            assert s.get("overlay_grid_custom_rect") == [0.12, 0.2, 0.6, 0.6]
+            assert dlg.panel._calibrator is None
+            assert QApplication.activeModalWidget() is dlg
+            results["save_ok"] = True
+
+            # 2b. Re-open calibrator inside modal dialog, cancel via Esc
+            dlg.panel.calibrate_grid_btn.click()
+            cal2 = dlg.panel._calibrator
+            assert isinstance(cal2, DraftGridCalibratorOverlay)
+            esc_cancelled: list[bool] = []
+            cal2.calibrationCancelled.connect(lambda: esc_cancelled.append(True))
+            qapp.processEvents()
+            assert QApplication.activeModalWidget() is cal2
+            wh2 = cal2.windowHandle()
+            assert wh2 is not None
+            QTest.keyClick(wh2, Qt.Key.Key_Escape)
+            qapp.processEvents()
+            assert esc_cancelled == [True]
+            assert dlg.panel._calibrator is None
+            assert s.get("overlay_grid_custom_rect") == [0.12, 0.2, 0.6, 0.6]
+            assert QApplication.activeModalWidget() is dlg
+            results["esc_ok"] = True
+
+            # 2c. Re-open calibrator, then close the modal dialog -> calibrator must be torn down cleanly
+            dlg.panel.calibrate_grid_btn.click()
+            cal3 = dlg.panel._calibrator
+            assert isinstance(cal3, DraftGridCalibratorOverlay)
+            teardown_cancelled: list[bool] = []
+            cal3.calibrationCancelled.connect(lambda: teardown_cancelled.append(True))
+            qapp.processEvents()
+            assert cal3.isVisible() is True
+
+            dlg.close()
+            qapp.processEvents()
+            assert teardown_cancelled == [True]
+            assert cal3.isVisible() is False
+            assert dlg.panel._calibrator is None
+            results["close_teardown_ok"] = True
+        except BaseException as exc:  # pragma: no cover - surfaces assertion failures from QTimer
+            results["error"] = exc
+            dlg.reject()
+
+    QTimer.singleShot(0, _drive_modal_dialog)
+    dlg.exec()
+    if "error" in results:
+        raise results["error"]
+    assert results == {"save_ok": True, "esc_ok": True, "close_teardown_ok": True}
+
+    # 3. Non-modal VisualOverlaySettingsWidget: hideEvent, closeEvent, and destroyed all close calibrator
+    widget = VisualOverlaySettingsWidget(settings_obj=s)
+    widget.show()
+    qapp.processEvents()
+    try:
+        # hideEvent teardown
+        cal_hide = widget._open_grid_calibrator()
+        hide_cancelled: list[bool] = []
+        cal_hide.calibrationCancelled.connect(lambda: hide_cancelled.append(True))
+        assert cal_hide.isVisible() is True
+        widget.hide()
+        qapp.processEvents()
+        assert hide_cancelled == [True]
+        assert cal_hide.isVisible() is False
+        assert widget._calibrator is None
+
+        # closeEvent teardown
+        widget.show()
+        qapp.processEvents()
+        cal_cls = widget._open_grid_calibrator()
+        cls_cancelled: list[bool] = []
+        cal_cls.calibrationCancelled.connect(lambda: cls_cancelled.append(True))
+        widget.close()
+        qapp.processEvents()
+        assert cls_cancelled == [True]
+        assert cal_cls.isVisible() is False
+        assert widget._calibrator is None
+    finally:
+        widget.close()
+
+    # destroyed teardown (even if widget wasn't shown/closed first)
+    widget_del = VisualOverlaySettingsWidget(settings_obj=s)
+    cal_del = widget_del._open_grid_calibrator()
+    del_cancelled: list[bool] = []
+    cal_del.calibrationCancelled.connect(lambda: del_cancelled.append(True))
+    assert cal_del.isVisible() is True
+    widget_del.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    assert del_cancelled == [True]
+    assert cal_del.isVisible() is False
+
+
+def test_visual_overlay_settings_widget_ignores_invalid_calibrated_rect(qapp):
+    s = Settings()
+    s.set("overlay_grid_custom_rect", [0.12, 0.2, 0.6, 0.6], save=False)
+    for auto_save in (True, False):
+        widget = VisualOverlaySettingsWidget(settings_obj=s, auto_save=auto_save)
+        changed: list[bool] = []
+        widget.settingsChanged.connect(lambda _c=changed: _c.append(True))
+        try:
+            for invalid in (
+                [],
+                [0.1, 0.2],
+                [0.1, 0.2, 0.0, 0.5],
+                [0.1, 0.2, -0.3, 0.5],
+                [float("nan"), 0.2, 0.5, 0.5],
+            ):
+                widget._on_grid_calibrated(invalid)
+            assert s.get("overlay_grid_custom_rect") == [0.12, 0.2, 0.6, 0.6]
+            assert widget.grid_status_label.text() == "Custom calibrated"
+            assert widget._grid_custom_rect_dirty is False
+            assert changed == []
+        finally:
+            widget.close()

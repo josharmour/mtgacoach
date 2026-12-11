@@ -42,6 +42,7 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -1589,6 +1590,10 @@ class VisualOverlayWindow(QWidget):
 
     # -- Match Play Mode Renderer ---------------------------------------------
 
+    _CALLOUT_FACE_TARGETS: frozenset[str] = frozenset(
+        {"opp", "opponent", "you", "face", "self", "opponent_face", "local_face"}
+    )
+
     @staticmethod
     def _should_show_match_callout_strip(
         geometry_source: str,
@@ -1613,18 +1618,24 @@ class VisualOverlayWindow(QWidget):
             if name:
                 positioned_names.add(name)
 
+        def _is_positioned_name(name: str) -> bool:
+            return name in positioned_names or any(pn.startswith(f"{name},") for pn in positioned_names)
+
         for item in callouts:
             cid = _safe_int(item.get("instance_id"), 0)
-            if cid > 0 and cid in positioned_ids:
-                continue
             card_name = str(item.get("card") or "").strip().lower()
-            if not card_name:
+            card_positioned = (cid > 0 and cid in positioned_ids) or (
+                bool(card_name) and _is_positioned_name(card_name)
+            )
+            if not card_positioned:
                 return True
-            if card_name in positioned_names:
-                continue
-            if any(pn.startswith(f"{card_name},") for pn in positioned_names):
-                continue
-            return True
+            target_name = str(item.get("target") or "").strip().lower()
+            if (
+                target_name
+                and target_name not in VisualOverlayWindow._CALLOUT_FACE_TARGETS
+                and not _is_positioned_name(target_name)
+            ):
+                return True
         return False
 
     @staticmethod
@@ -2590,6 +2601,32 @@ class VisualOverlayWindow(QWidget):
             variant=variant,
         )
 
+    @staticmethod
+    def _compute_limited_two_step_status(summary: dict[str, Any]) -> tuple[bool, bool]:
+        """Return ``(spells_done, lands_ready)`` for the two-step Limited progress bar."""
+        to_add = _safe_int(summary.get("to_add"), 0)
+        to_cut = _safe_int(summary.get("to_cut"), 0)
+        cur_spells = _safe_int(summary.get("current_spells"), 0)
+        tgt_spells = _safe_int(summary.get("target_spells"), 0)
+        cur_lands = _safe_int(summary.get("current_lands"), 0)
+        tgt_lands = _safe_int(summary.get("target_lands"), 0)
+        land_deltas = [ld for ld in (summary.get("land_deltas") or []) if isinstance(ld, dict)]
+
+        land_to_add = sum(
+            max(0, _safe_int(ld.get("target"), 0) - _safe_int(ld.get("current"), 0)) for ld in land_deltas
+        )
+        land_to_cut = sum(
+            max(0, _safe_int(ld.get("current"), 0) - _safe_int(ld.get("target"), 0)) for ld in land_deltas
+        )
+        nonbasic_to_add = max(0, to_add - land_to_add)
+        nonbasic_to_cut = max(0, to_cut - land_to_cut)
+        spells_done = cur_spells == tgt_spells and nonbasic_to_add == 0 and nonbasic_to_cut == 0
+        land_deltas_done = all(
+            _safe_int(ld.get("current"), 0) == _safe_int(ld.get("target"), 0) for ld in land_deltas
+        )
+        lands_ready = land_deltas_done and (tgt_lands <= 0 or cur_lands == tgt_lands)
+        return (spells_done, lands_ready)
+
     def _paint_deckbuild_summary_bar(
         self,
         painter: QPainter,
@@ -2607,8 +2644,6 @@ class VisualOverlayWindow(QWidget):
         to_cut = _safe_int(summary.get("to_cut"), 0)
         cur_spells = _safe_int(summary.get("current_spells"), 0)
         tgt_spells = _safe_int(summary.get("target_spells"), 0)
-        cur_lands = _safe_int(summary.get("current_lands"), 0)
-        tgt_lands = _safe_int(summary.get("target_lands"), 0)
         land_deltas = [ld for ld in (summary.get("land_deltas") or []) if isinstance(ld, dict)]
         is_ready = to_add == 0 and to_cut == 0 and cur_total == tgt_total
 
@@ -2626,11 +2661,7 @@ class VisualOverlayWindow(QWidget):
         # Tuple: (text, stroke, fill, text_col, is_arrow_separator)
         use_two_step = variant == "limited" and tgt_spells > 0
         if use_two_step:
-            spells_done = cur_spells == tgt_spells and to_add == 0 and to_cut == 0
-            land_deltas_done = all(
-                _safe_int(ld.get("current"), 0) == _safe_int(ld.get("target"), 0) for ld in land_deltas
-            )
-            lands_ready = land_deltas_done and (tgt_lands <= 0 or cur_lands == tgt_lands)
+            spells_done, lands_ready = self._compute_limited_two_step_status(summary)
             step1_txt = f"Step 1: {cur_spells}/{tgt_spells} Spells"
             if spells_done:
                 row1_chips.append((step1_txt, _ACCENT_GREEN, _ACCENT_GREEN_BG, _ACCENT_GREEN, False))
@@ -3186,11 +3217,17 @@ class VisualOverlayWindow(QWidget):
         cy = top_y + header_h + 6.0
         if not adds and not cuts:
             painter.setFont(hdr_font)
-            painter.setPen(_ACCENT_GREEN)
+            if total_add > 0 or total_cut > 0:
+                status_text = "✓ Spells complete — adjust basics"
+                status_pen = _ACCENT_CYAN if variant == "sideboard" else _ACCENT_GOLD
+            else:
+                status_text = complete_text
+                status_pen = _ACCENT_GREEN
+            painter.setPen(status_pen)
             painter.drawText(
                 QRectF(px + 12.0, cy, panel_w - 24.0, 26.0),
                 Qt.AlignmentFlag.AlignCenter,
-                complete_text,
+                status_text,
             )
             return
 
@@ -3339,7 +3376,11 @@ class DraftGridCalibratorOverlay(QWidget):
 
         self.setObjectName("draftGridCalibratorOverlay")
         self.setWindowTitle("Calibrate Draft Pack Grid")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowFlags(
+            Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+        )
+        if parent is not None and parent.isModal():
+            self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMouseTracking(True)
@@ -3355,6 +3396,7 @@ class DraftGridCalibratorOverlay(QWidget):
 
         self.save_btn = QPushButton("Save Grid", self._controls_bar)
         self.save_btn.setObjectName("calibratorSaveGridButton")
+        self.save_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.save_btn.setStyleSheet(
             "QPushButton { background: #d4a63a; color: #12100a; font-weight: 700; "
             "border: 1px solid #f5c648; border-radius: 6px; padding: 5px 14px; }"
@@ -3366,6 +3408,7 @@ class DraftGridCalibratorOverlay(QWidget):
 
         self.cancel_btn = QPushButton("Cancel", self._controls_bar)
         self.cancel_btn.setObjectName("calibratorCancelButton")
+        self.cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cancel_btn.setStyleSheet(
             "QPushButton { background: rgba(20, 26, 36, 232); color: #e2e9f2; font-weight: 600; "
             "border: 1px solid #526178; border-radius: 6px; padding: 5px 14px; }"
@@ -3449,6 +3492,12 @@ class DraftGridCalibratorOverlay(QWidget):
         self._finished = True
         self.calibrationCancelled.emit()
         self.close()
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        if not self._finished:
+            self._finished = True
+            self.calibrationCancelled.emit()
+        super().closeEvent(event)
 
     def resizeEvent(self, event: Any) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -3678,8 +3727,22 @@ class VisualOverlaySettingsWidget(QGroupBox):
         self._auto_save = bool(auto_save)
         self._syncing = False
         self._calibrator: DraftGridCalibratorOverlay | None = None
+        calibrator_ref: list[DraftGridCalibratorOverlay | None] = [None]
+        self._calibrator_ref = calibrator_ref
         self._grid_custom_rect_dirty: bool = False
         self._pending_grid_custom_rect: list[float] | None = None
+
+        def _cleanup_on_destroyed(
+            _obj: Any = None,
+            ref: list[DraftGridCalibratorOverlay | None] = calibrator_ref,
+        ) -> None:
+            cal = ref[0]
+            ref[0] = None
+            if cal is not None:
+                with contextlib.suppress(RuntimeError):
+                    cal.close()
+
+        self.destroyed.connect(_cleanup_on_destroyed)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(6)
@@ -3802,10 +3865,24 @@ class VisualOverlaySettingsWidget(QGroupBox):
         self.grid_status_label.setText("Custom calibrated" if has_custom else "Preset default")
         self.reset_grid_btn.setEnabled(master_enabled and has_custom)
 
-    def _open_grid_calibrator(self) -> DraftGridCalibratorOverlay:
-        if self._calibrator is not None:
+    def _close_calibrator(self) -> None:
+        cal = self._calibrator
+        self._calibrator = None
+        self._calibrator_ref[0] = None
+        if cal is not None:
             with contextlib.suppress(RuntimeError):
-                self._calibrator.close()
+                cal.close()
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802
+        self._close_calibrator()
+        super().hideEvent(event)
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        self._close_calibrator()
+        super().closeEvent(event)
+
+    def _open_grid_calibrator(self) -> DraftGridCalibratorOverlay:
+        self._close_calibrator()
         layout_choice = str(self.grid_layout_combo.currentData() or "deck_right")
         raw_initial = (
             self._pending_grid_custom_rect
@@ -3813,10 +3890,22 @@ class VisualOverlaySettingsWidget(QGroupBox):
             else self._settings.get("overlay_grid_custom_rect")
         )
         initial = normalize_overlay_grid_custom_rect(raw_initial)
-        calibrator = DraftGridCalibratorOverlay(layout=layout_choice, initial_bounds=initial)
+        host_window = self.window()
+        active_modal = QApplication.activeModalWidget()
+        host_is_modal = host_window is not None and (host_window.isModal() or active_modal is host_window)
+        is_modal_host = host_is_modal or active_modal is not None
+        modal_parent = host_window if host_is_modal else active_modal
+        calibrator = DraftGridCalibratorOverlay(
+            layout=layout_choice,
+            initial_bounds=initial,
+            parent=modal_parent if is_modal_host else None,
+        )
+        if is_modal_host:
+            calibrator.setWindowModality(Qt.WindowModality.ApplicationModal)
         calibrator.calibrationSaved.connect(self._on_grid_calibrated)
         calibrator.calibrationCancelled.connect(self._on_grid_calibration_cancelled)
         self._calibrator = calibrator
+        self._calibrator_ref[0] = calibrator
         calibrator.show()
         calibrator.raise_()
         calibrator.activateWindow()
@@ -3824,8 +3913,13 @@ class VisualOverlaySettingsWidget(QGroupBox):
         return calibrator
 
     def _on_grid_calibrated(self, bounds: list[float]) -> None:
-        self._calibrator = None
+        sender = self.sender()
+        if sender is None or sender is self._calibrator:
+            self._calibrator = None
+            self._calibrator_ref[0] = None
         normalized = normalize_overlay_grid_custom_rect(bounds)
+        if normalized is None:
+            return
         if self._auto_save:
             self._grid_custom_rect_dirty = False
             self._pending_grid_custom_rect = normalized
@@ -3838,7 +3932,10 @@ class VisualOverlaySettingsWidget(QGroupBox):
             self._refresh_grid_status(self.enable_cb.isChecked())
 
     def _on_grid_calibration_cancelled(self) -> None:
-        self._calibrator = None
+        sender = self.sender()
+        if sender is None or sender is self._calibrator:
+            self._calibrator = None
+            self._calibrator_ref[0] = None
 
     def _reset_grid_calibration(self) -> None:
         if self._auto_save:
@@ -3944,3 +4041,11 @@ class VisualOverlaySettingsDialog(QDialog):
         buttons.rejected.connect(self.accept)
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        self.panel._close_calibrator()
+        super().closeEvent(event)
+
+    def done(self, result: int) -> None:
+        self.panel._close_calibrator()
+        super().done(result)

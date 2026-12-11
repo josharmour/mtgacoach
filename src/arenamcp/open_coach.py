@@ -2645,12 +2645,66 @@ class OpenCoachSession:
 
         main_keys = sorted(main_by_name, key=len, reverse=True)
         side_keys = sorted(side_by_name, key=len, reverse=True)
+        all_keys = sorted(set(main_keys) | set(side_keys), key=len, reverse=True)
 
         in_swaps: Counter[int] = Counter()
         out_swaps: Counter[int] = Counter()
         add_reasons: dict[int, str] = {}
         cut_reasons: dict[int, str] = {}
         plan_lines: list[str] = []
+
+        neg_keep_re = re.compile(
+            r"\b(?:don['’]t|do\s+not|never|keep|leave|avoid|no\s+longer)\b",
+            re.IGNORECASE,
+        )
+        paren_re = re.compile(r"\(([^)]*)\)")
+        dash_rationale_re = re.compile(r"\s*(?:—|–|--)\s*(.+)$|\s+-\s+(.+)$")
+        leading_bullet_re = re.compile(r"^\s*(?:[*•]+|-(?=\s))\s*")
+        qty_ahead_re = re.compile(r"^(?:[+−-]\s*)?\d+\s*x?\s+", re.IGNORECASE)
+        sep_re = re.compile(r"(?:,\s*and\b\s*|\s*;\s*|,\s*|\s+\band\b\s+)", re.IGNORECASE)
+
+        def _strip_md_emphasis(text: str) -> str:
+            return re.sub(r"\*\*|__|``|`", "", text)
+
+        def _strip_rationale(text: str) -> tuple[str, str]:
+            """Strip trailing ``(...)`` and dash rationales before card-name matching."""
+            cleaned = leading_bullet_re.sub("", _strip_md_emphasis(text).strip())
+            reasons: list[str] = []
+
+            # 1. Strip dash rationale outside parentheses first (e.g. "2 Shock — keep Go for the Throat")
+            depth = 0
+            dash_cut = -1
+            dash_reason = ""
+            i = 0
+            while i < len(cleaned):
+                ch = cleaned[i]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")" and depth > 0:
+                    depth -= 1
+                elif depth == 0:
+                    m_dash = dash_rationale_re.match(cleaned[i:])
+                    if m_dash and i > 0:
+                        dash_cut = i
+                        dash_reason = (m_dash.group(1) or m_dash.group(2) or "").strip()
+                        break
+                i += 1
+            if dash_cut >= 0:
+                cleaned = cleaned[:dash_cut].strip()
+                if dash_reason:
+                    reasons.append(dash_reason)
+
+            # 2. Strip parenthetical rationales (e.g. "2 Shock (keep Go for the Throat instead)")
+            def _collect_paren(m: re.Match[str]) -> str:
+                inner = m.group(1).strip()
+                if inner:
+                    reasons.insert(0, inner)
+                return " "
+
+            head = paren_re.sub(_collect_paren, cleaned)
+            head = " ".join(head.split()).strip()
+            reason_txt = reasons[0].rstrip(".")[:48].strip() if reasons else ""
+            return head, reason_txt
 
         def _extract_reason_after(text: str, end_pos: int) -> str:
             tail = text[end_pos:].strip()
@@ -2662,12 +2716,123 @@ class OpenCoachSession:
                 return m_par.group(1).strip()[:48].strip()
             return ""
 
-        def _extract_qty_before(text: str, start_pos: int) -> int:
+        def _extract_qty(text: str, start_pos: int, end_pos: int) -> int:
             prefix = text[:start_pos]
-            m = re.search(r"(?:^|[\s,•*\-(+−])(?:\+|−|-)?\s*(\d+)\s*x?\s*$", prefix, re.IGNORECASE)
+            m = re.search(r"(?:^|[\s,•*\-(+−])(?:\+|−|-)?\s*(\d+)\s*[x×]?\s*$", prefix, re.IGNORECASE)
             if m:
-                return max(1, min(20, int(m.group(1))))
+                val = int(m.group(1))
+                return 0 if val <= 0 else min(20, val)
+            suffix = text[end_pos:]
+            m_tail = re.match(r"^\s*[x×]\s*(\d+)\b", suffix, re.IGNORECASE)
+            if m_tail:
+                val = int(m_tail.group(1))
+                return 0 if val <= 0 else min(20, val)
             return 1
+
+        def _find_earliest_card_match(head: str, keys: list[str]) -> tuple[str, int, int] | None:
+            """Find the earliest-offset card match in ``head`` (longest tie-break at same start)."""
+            low_head = head.lower()
+            best: tuple[int, int, str, int] | None = None  # (start, -length, key, end)
+            for key in keys:
+                m = re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", low_head)
+                if not m:
+                    continue
+                s, e = m.span()
+                cand = (s, -len(key), key, e)
+                if best is None or cand < best:
+                    best = cand
+            if best is None:
+                return None
+            return (best[2], best[0], best[3])
+
+        def _split_list_clauses(line: str, keys: list[str]) -> list[str]:
+            """Split comma/semicolon/``and`` card lists outside parens and card-name spans."""
+            cleaned = leading_bullet_re.sub("", _strip_md_emphasis(line).strip())
+            if not cleaned:
+                return []
+
+            # Compute protected spans: (...) blocks and known card names (e.g. "Sheoldred, the Apocalypse")
+            protected: list[tuple[int, int]] = []
+            depth = 0
+            p_start = -1
+            for idx, ch in enumerate(cleaned):
+                if ch == "(":
+                    if depth == 0:
+                        p_start = idx
+                    depth += 1
+                elif ch == ")" and depth > 0:
+                    depth -= 1
+                    if depth == 0 and p_start >= 0:
+                        protected.append((p_start, idx + 1))
+                        p_start = -1
+            low_clean = cleaned.lower()
+            for key in keys:
+                if "," in key or ";" in key or " and " in key:
+                    for km in re.finditer(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", low_clean):
+                        protected.append(km.span())
+
+            def _in_protected(pos: int) -> bool:
+                return any(ps <= pos < pe for ps, pe in protected)
+
+            def _starts_with_card(fragment: str) -> bool:
+                frag_low = fragment.lstrip().lower()
+                for key in keys:
+                    if frag_low.startswith(key):
+                        end_k = len(key)
+                        if end_k == len(frag_low) or not frag_low[end_k].isalnum():
+                            return True
+                return False
+
+            parts: list[str] = []
+            last = 0
+            for sm in sep_re.finditer(cleaned):
+                s_idx, e_idx = sm.span()
+                if _in_protected(s_idx) or _in_protected(max(s_idx, e_idx - 1)):
+                    continue
+                tail = cleaned[e_idx:].lstrip()
+                if not tail:
+                    continue
+                if qty_ahead_re.match(tail) or _starts_with_card(tail):
+                    chunk = cleaned[last:s_idx].strip()
+                    if chunk:
+                        parts.append(chunk)
+                    last = e_idx
+            rem = cleaned[last:].strip()
+            if rem:
+                parts.append(rem)
+            return parts
+
+        def _scan_clause_for_pile(
+            clause: str,
+            keys: list[str],
+            by_name: dict[str, int],
+            avail: Counter[int],
+            target_swaps: Counter[int],
+            reasons_map: dict[int, str],
+            *,
+            fallback_reason: str = "",
+        ) -> bool:
+            head, stripped_reason = _strip_rationale(clause)
+            if not head:
+                return False
+            hit = _find_earliest_card_match(head, keys)
+            if hit is None:
+                return False
+            key, s, e = hit
+            if neg_keep_re.search(head[:s]):
+                return False
+            qty = _extract_qty(head, s, e)
+            if qty <= 0:
+                return False
+            gid = by_name[key]
+            cap = avail.get(gid, 0)
+            if cap <= 0:
+                return False
+            target_swaps[gid] = min(cap, target_swaps[gid] + qty)
+            reason_txt = stripped_reason or _extract_reason_after(head, e) or fallback_reason
+            if reason_txt and gid not in reasons_map:
+                reasons_map[gid] = reason_txt
+            return True
 
         def _scan_line_for_pile(
             line: str,
@@ -2677,25 +2842,46 @@ class OpenCoachSession:
             target_swaps: Counter[int],
             reasons_map: dict[int, str],
         ) -> bool:
+            # Strip a line-level trailing dash rationale outside parens BEFORE splitting clauses
+            # so rationale text (e.g. "— keep 1 Go for the Throat, 1 Duress") never splits into cards.
+            cleaned_line = leading_bullet_re.sub("", _strip_md_emphasis(line).strip())
+            line_reason = ""
+            depth = 0
+            for idx, ch in enumerate(cleaned_line):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")" and depth > 0:
+                    depth -= 1
+                elif depth == 0 and idx > 0:
+                    m_dash = dash_rationale_re.match(cleaned_line[idx:])
+                    if m_dash:
+                        line_reason = (m_dash.group(1) or m_dash.group(2) or "").strip().rstrip(".")[:48]
+                        cleaned_line = cleaned_line[:idx].strip()
+                        break
+
+            # Skip an entire line led by a negation/keep verb (e.g. "- Leave 2 Stock Up and 1 Shock")
+            # unless the line starts directly with a literal card name (e.g. "- Keep Safe").
+            if re.match(r"^(?:don['’]t|do\s+not|never|keep|leave|avoid|no\s+longer)\b", cleaned_line, re.I):
+                low_cl = cleaned_line.lower()
+                starts_literal_card = any(
+                    low_cl.startswith(k) and (len(low_cl) == len(k) or not low_cl[len(k)].isalnum())
+                    for k in keys
+                )
+                if not starts_literal_card:
+                    return False
+
             matched_any = False
-            low_line = line.lower()
-            used_spans: list[tuple[int, int]] = []
-            for key in keys:
-                pat = re.compile(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])")
-                for m in pat.finditer(low_line):
-                    s, e = m.span()
-                    if any(not (e <= us or s >= ue) for us, ue in used_spans):
-                        continue
-                    used_spans.append((s, e))
-                    gid = by_name[key]
-                    qty = _extract_qty_before(line, s)
-                    cap = avail.get(gid, 0)
-                    if cap > 0:
-                        target_swaps[gid] = min(cap, target_swaps[gid] + qty)
-                        reason_txt = _extract_reason_after(line, e)
-                        if reason_txt and gid not in reasons_map:
-                            reasons_map[gid] = reason_txt
-                        matched_any = True
+            for clause in _split_list_clauses(cleaned_line, keys):
+                if _scan_clause_for_pile(
+                    clause,
+                    keys,
+                    by_name,
+                    avail,
+                    target_swaps,
+                    reasons_map,
+                    fallback_reason=line_reason,
+                ):
+                    matched_any = True
             return matched_any
 
         in_hdr_re = re.compile(
@@ -2716,6 +2902,7 @@ class OpenCoachSession:
         for raw_line in str(rec_text or "").splitlines():
             line = raw_line.strip()
             if not line:
+                section = ""
                 continue
             m_in = in_hdr_re.match(line)
             if m_in:
@@ -2752,33 +2939,46 @@ class OpenCoachSession:
         # Fallback for compact inline advice without section headers, e.g.
         # "+2 Cut Down, -2 Stock Up" or "Bring in 2 Cut Down and cut 2 Stock Up".
         if not found_section_header and not in_swaps and not out_swaps:
-            signed_re = re.compile(r"([+−-])\s*(\d+)\s*x?\s+([^,;.\n]+)")
-            for m in signed_re.finditer(str(rec_text or "")):
+            text_str = str(rec_text or "")
+            signed_re = re.compile(r"([+−-])\s*(\d+)\s*x?\s+([^,;.\n]+)", re.IGNORECASE)
+            for m in signed_re.finditer(text_str):
                 sign, qty_s, frag = m.group(1), m.group(2), m.group(3)
-                qty = max(1, min(20, int(qty_s)))
-                low_frag = frag.strip().lower()
+                qty = int(qty_s)
+                if qty <= 0:
+                    continue
+                qty = min(20, qty)
+                # Guard against negated prefix immediately before signed token
+                pre_ctx = re.split(r"[.;,\n]", text_str[: m.start()])[-1]
+                if neg_keep_re.search(pre_ctx):
+                    continue
+                head, stripped_reason = _strip_rationale(frag)
+                if not head:
+                    continue
                 if sign == "+":
-                    for key in side_keys:
-                        if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", low_frag):
-                            gid = side_by_name[key]
+                    hit = _find_earliest_card_match(head, side_keys)
+                    if hit is not None and not neg_keep_re.search(head[: hit[1]]):
+                        gid = side_by_name[hit[0]]
+                        if side_counts[gid] > 0:
                             in_swaps[gid] = min(side_counts[gid], in_swaps[gid] + qty)
-                            break
+                            if stripped_reason and gid not in add_reasons:
+                                add_reasons[gid] = stripped_reason
                 else:
-                    for key in main_keys:
-                        if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", low_frag):
-                            gid = main_by_name[key]
+                    hit = _find_earliest_card_match(head, main_keys)
+                    if hit is not None and not neg_keep_re.search(head[: hit[1]]):
+                        gid = main_by_name[hit[0]]
+                        if main_counts[gid] > 0:
                             out_swaps[gid] = min(main_counts[gid], out_swaps[gid] + qty)
-                            break
+                            if stripped_reason and gid not in cut_reasons:
+                                cut_reasons[gid] = stripped_reason
 
             if not in_swaps and not out_swaps:
                 verb_re = re.compile(
                     r"\b(bring\s+in|board\s+in|add|swap\s+in|take\s+out|board\s+out|cut|trim|remove|swap\s+out)\b",
                     re.IGNORECASE,
                 )
-                text_str = str(rec_text or "")
                 low_text = text_str.lower()
                 card_spans: list[tuple[int, int]] = []
-                for key in sorted(set(main_keys) | set(side_keys), key=len, reverse=True):
+                for key in all_keys:
                     for cm in re.finditer(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", low_text):
                         card_spans.append(cm.span())
                 verb_matches = [
@@ -2787,6 +2987,10 @@ class OpenCoachSession:
                     if not any(cs <= m.start() < ce or cs < m.end() <= ce for cs, ce in card_spans)
                 ]
                 for idx, m in enumerate(verb_matches):
+                    # Skip negated verbs (e.g. "Don't cut 2 Stock Up")
+                    clause_prefix = re.split(r"[.;,\n]", text_str[: m.start()])[-1]
+                    if neg_keep_re.search(clause_prefix):
+                        continue
                     verb = m.group(1).lower()
                     end_idx = verb_matches[idx + 1].start() if idx + 1 < len(verb_matches) else len(text_str)
                     body = re.split(r"[.;\n]", text_str[m.end() : end_idx], maxsplit=1)[0]

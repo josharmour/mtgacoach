@@ -1824,3 +1824,65 @@ def test_settings_overlay_constructed_diff_and_grid_custom_rect_clear_to_none(tm
 
     final = settings_mod.SettingsManager(settings_file)
     assert final.get("overlay_grid_custom_rect") is None
+
+
+def test_apply_win32_click_through_32bit_set_window_long_w_fallback(qapp, monkeypatch):
+    """32-bit Win32 fallback to SetWindowLongW (argtypes[2]=c_long) must accept plain int target_style."""
+    import ctypes
+
+    from PySide6.QtWidgets import QWidget
+
+    monkeypatch.setattr(wt, "_platform", lambda: "win32")
+    monkeypatch.setattr(wt, "_qt_platform_name", lambda: "windows")
+    # Simulate Windows LLP64/32-bit c_long (32-bit c_int32, distinct from 64-bit c_ssize_t on macOS/Linux)
+    monkeypatch.setattr(wt.ctypes, "c_long", ctypes.c_int32)
+
+    recorded_32: list[tuple[int, int, int]] = []
+    get_long_w = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int)(
+        lambda _hwnd, _idx: 0x00000100
+    )
+    set_long_w = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int, ctypes.c_int32)(
+        lambda hwnd, idx, val: recorded_32.append((int(hwnd or 0), int(idx), int(val))) or int(val)
+    )
+    fake_user32_32bit = types.SimpleNamespace(GetWindowLongW=get_long_w, SetWindowLongW=set_long_w)
+    monkeypatch.setattr(wt, "_win32_user32", lambda: fake_user32_32bit)
+
+    w = QWidget()
+    monkeypatch.setattr(w, "winId", lambda: 0x123456)
+    try:
+        assert wt.apply_click_through(w) is True
+    finally:
+        w.close()
+
+    assert set_long_w.argtypes == [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32]
+    assert len(recorded_32) == 1
+    hwnd_seen, idx_seen, style_seen = recorded_32[0]
+    assert hwnd_seen == 0x123456
+    assert idx_seen == wt._GWL_EXSTYLE
+    expected_bits = wt._WS_EX_TRANSPARENT | wt._WS_EX_LAYERED | wt._WS_EX_NOACTIVATE | wt._WS_EX_TOOLWINDOW
+    assert (style_seen & expected_bits) == expected_bits
+
+    # Opposite / 64-bit control: real ctypes SetWindowLongPtrW (argtypes[2]=c_ssize_t) also works cleanly
+    recorded_64: list[tuple[int, int, int]] = []
+    get_long_ptr = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_int)(
+        lambda _hwnd, _idx: 0x00000100
+    )
+    set_long_ptr = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t)(
+        lambda hwnd, idx, val: recorded_64.append((int(hwnd or 0), int(idx), int(val))) or int(val)
+    )
+    fake_user32_64bit = types.SimpleNamespace(GetWindowLongPtrW=get_long_ptr, SetWindowLongPtrW=set_long_ptr)
+    monkeypatch.setattr(wt, "_win32_user32", lambda: fake_user32_64bit)
+
+    high_hwnd = 0x0000010000099999
+    w64 = QWidget()
+    monkeypatch.setattr(w64, "winId", lambda: high_hwnd)
+    try:
+        assert wt.apply_click_through(w64) is True
+    finally:
+        w64.close()
+
+    assert set_long_ptr.argtypes == [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    assert len(recorded_64) == 1
+    assert recorded_64[0][0] == high_hwnd
+    assert recorded_64[0][1] == wt._GWL_EXSTYLE
+    assert (recorded_64[0][2] & expected_bits) == expected_bits

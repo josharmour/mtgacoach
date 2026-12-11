@@ -805,3 +805,84 @@ def test_build_draft_overlay_frame_synergy_wheel_pulse_spotlight_and_rationale()
     assert long_frame.draft_badges[1].likely_wheels is False
     assert long_frame.draft_pool_pulse is not None
     assert long_frame.draft_pool_pulse.total_picked == 13
+
+
+def test_build_draft_overlay_frame_dict_picked_cards_stats_lookup_fallback():
+    stats_by_card = {
+        901: {
+            "grp_id": 901,
+            "name": "Life Payoff",
+            "type_line": "Creature — Cleric",
+            "oracle_text": "Whenever you gain life, put a +1/+1 counter on this creature.",
+        },
+        902: {
+            "grp_id": 902,
+            "name": "Artisan",
+            "type_line": "Creature — Artificer",
+            "oracle_text": "Gets +1/+0 for each artifact you control.",
+        },
+        903: {
+            "grp_id": 903,
+            "name": "Overridden Card",
+            "type_line": "Creature — Cleric",
+            "oracle_text": "Whenever you gain life, put a +1/+1 counter on this creature.",
+        },
+    }
+
+    # Positive: dict picked_cards missing oracle_text/type_line merge missing fields from stats_lookup.
+    minimal_picked = [
+        {"grp_id": 901, "name": "Life Payoff"},
+        {"grp_id": 902, "name": "Artisan", "type_line": "Creature — Artificer"},
+    ]
+    pack = [
+        {
+            "grp_id": 501,
+            "name": "Lifelink Hawk",
+            "colors": "W",
+            "type_line": "Creature — Bird",
+            "oracle_text": "Flying\nLifelink",
+            "grade": "B+",
+            "gih_wr": 0.59,
+        },
+        {
+            "grp_id": 502,
+            "name": "Relic Golem",
+            "colors": "W",
+            "type_line": "Artifact Creature — Golem",
+            "oracle_text": "",
+            "grade": "B",
+            "gih_wr": 0.57,
+        },
+    ]
+
+    frame = build_draft_overlay_frame(
+        pack,
+        stats_by_card=stats_by_card,
+        picked_cards=minimal_picked,
+        pack_number=1,
+        pick_number=3,
+    )
+    assert [b.synergy_tag for b in frame.draft_badges] == ["life gain", "Artifacts"]
+    # Caller's original picked_cards dicts must remain unmutated.
+    assert "oracle_text" not in minimal_picked[0]
+    assert "oracle_text" not in minimal_picked[1]
+
+    # Negative/control: unknown grp_id missing metadata produces no synergy tag cleanly,
+    # and explicit oracle_text on the picked dict is NOT overwritten by stats_lookup.
+    control_picked = [
+        {"grp_id": 999, "name": "Unknown Card"},
+        {
+            "grp_id": 903,
+            "name": "Overridden Card",
+            "type_line": "Creature — Bear",
+            "oracle_text": "Vigilance",
+        },
+    ]
+    ctrl_frame = build_draft_overlay_frame(
+        pack,
+        stats_by_card=stats_by_card,
+        picked_cards=control_picked,
+        pack_number=1,
+        pick_number=3,
+    )
+    assert [b.synergy_tag for b in ctrl_frame.draft_badges] == ["", ""]

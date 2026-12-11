@@ -1512,3 +1512,488 @@ def test_detect_opponent_crackback_danger_positive_and_negative_controls():
         )
         is None
     )
+
+
+def test_crackback_bipartite_matching_trample_and_cleanup_toughness():
+    def _combat_state(
+        *,
+        local_life: int,
+        local_creatures: list[dict],
+        opp_creatures: list[dict],
+    ) -> dict:
+        return {
+            "local_seat_id": 1,
+            "players": [
+                {"seat_id": 1, "is_local": True, "life_total": local_life},
+                {"seat_id": 2, "is_local": False, "life_total": 14},
+            ],
+            "turn": {"turn_number": 5, "phase": "Phase_Combat", "step": "Step_DeclareAttack"},
+            "zones": {
+                "my_hand": [],
+                "battlefield": [*local_creatures, *opp_creatures],
+                "stack": [],
+            },
+        }
+
+    # Reviewer Repro A (negative/control): Opp 5/5 vanilla + 4/4 Trample vs our 4/4 + 1/1 blockers
+    # at 3 life -> optimal blocking assigns 1/1 to 5/5 and 4/4 to 4/4 Trample -> 0 dmg -> None.
+    gs_repro_a = _combat_state(
+        local_life=3,
+        local_creatures=[
+            {
+                "instance_id": 201,
+                "name": "Attacker",
+                "type_line": "Creature - Bear",
+                "controller_seat_id": 1,
+                "power": 2,
+                "toughness": 2,
+            },
+            {
+                "instance_id": 202,
+                "name": "Big Blocker",
+                "type_line": "Creature - Beast",
+                "controller_seat_id": 1,
+                "power": 4,
+                "toughness": 4,
+            },
+            {
+                "instance_id": 203,
+                "name": "Chump Blocker",
+                "type_line": "Creature - Token",
+                "controller_seat_id": 1,
+                "power": 1,
+                "toughness": 1,
+            },
+        ],
+        opp_creatures=[
+            {
+                "instance_id": 301,
+                "name": "Vanilla Giant",
+                "type_line": "Creature - Giant",
+                "controller_seat_id": 2,
+                "power": 5,
+                "toughness": 5,
+            },
+            {
+                "instance_id": 302,
+                "name": "Trample Rhino",
+                "type_line": "Creature - Rhino",
+                "controller_seat_id": 2,
+                "power": 4,
+                "toughness": 4,
+                "keywords": ["Trample"],
+            },
+        ],
+    )
+    assert detect_opponent_crackback_danger(gs_repro_a, planned_attacker_ids=[201]) is None
+
+    # Reviewer Repro B (negative/control): Opp 6/6 Trample + 5/5 vanilla vs our 1/1 blocker
+    # at 7 life -> optimal blocking chumps 5/5, taking 6 dmg < 7 -> None.
+    gs_repro_b_safe = _combat_state(
+        local_life=7,
+        local_creatures=[
+            {
+                "instance_id": 201,
+                "name": "Attacker",
+                "type_line": "Creature - Bear",
+                "controller_seat_id": 1,
+                "power": 2,
+                "toughness": 2,
+            },
+            {
+                "instance_id": 202,
+                "name": "Chump Blocker",
+                "type_line": "Creature - Token",
+                "controller_seat_id": 1,
+                "power": 1,
+                "toughness": 1,
+            },
+        ],
+        opp_creatures=[
+            {
+                "instance_id": 301,
+                "name": "Trample Wurm",
+                "type_line": "Creature - Wurm",
+                "controller_seat_id": 2,
+                "power": 6,
+                "toughness": 6,
+                "keywords": ["Trample"],
+            },
+            {
+                "instance_id": 302,
+                "name": "Vanilla Giant",
+                "type_line": "Creature - Giant",
+                "controller_seat_id": 2,
+                "power": 5,
+                "toughness": 5,
+            },
+        ],
+    )
+    assert detect_opponent_crackback_danger(gs_repro_b_safe, planned_attacker_ids=[201]) is None
+
+    # Positive counterpart of Repro B: at 6 life, optimal 6 unblocked dmg IS lethal.
+    gs_repro_b_lethal = {
+        **gs_repro_b_safe,
+        "players": [
+            {"seat_id": 1, "is_local": True, "life_total": 6},
+            {"seat_id": 2, "is_local": False, "life_total": 14},
+        ],
+    }
+    chip_b = detect_opponent_crackback_danger(gs_repro_b_lethal, planned_attacker_ids=[201])
+    assert chip_b is not None
+    assert chip_b.kind == "warning"
+    assert chip_b.label == "⚠ OPP LETHAL ON CRACKBACK"
+    assert chip_b.detail == "Hold 1 blocker"
+
+    # Negative/control: current-turn damage on our blocker clears at cleanup before crackback.
+    gs_cleanup = _combat_state(
+        local_life=3,
+        local_creatures=[
+            {
+                "instance_id": 201,
+                "name": "Attacker",
+                "type_line": "Creature - Bear",
+                "controller_seat_id": 1,
+                "power": 2,
+                "toughness": 2,
+            },
+            {
+                "instance_id": 202,
+                "name": "Damaged Blocker",
+                "type_line": "Creature - Beast",
+                "controller_seat_id": 1,
+                "power": 4,
+                "toughness": 4,
+                "damage": 3,
+            },
+        ],
+        opp_creatures=[
+            {
+                "instance_id": 301,
+                "name": "Trample Rhino",
+                "type_line": "Creature - Rhino",
+                "controller_seat_id": 2,
+                "power": 4,
+                "toughness": 4,
+                "keywords": ["Trample"],
+            },
+        ],
+    )
+    assert detect_opponent_crackback_danger(gs_cleanup, planned_attacker_ids=[201]) is None
+
+    # Positive + negative control on mixed Flying + Reach + Trample + more blockers than attackers.
+    gs_mixed = _combat_state(
+        local_life=5,
+        local_creatures=[
+            {
+                "instance_id": 201,
+                "name": "Attacker",
+                "type_line": "Creature - Bear",
+                "controller_seat_id": 1,
+                "power": 2,
+                "toughness": 2,
+            },
+            {
+                "instance_id": 202,
+                "name": "Reach Spider",
+                "type_line": "Creature - Spider",
+                "controller_seat_id": 1,
+                "power": 1,
+                "toughness": 1,
+                "keywords": ["Reach"],
+            },
+            {
+                "instance_id": 203,
+                "name": "Big Ground",
+                "type_line": "Creature - Golem",
+                "controller_seat_id": 1,
+                "power": 5,
+                "toughness": 5,
+            },
+        ],
+        opp_creatures=[
+            {
+                "instance_id": 301,
+                "name": "Sky Angel",
+                "type_line": "Creature - Angel",
+                "controller_seat_id": 2,
+                "power": 4,
+                "toughness": 4,
+                "keywords": ["Flying"],
+            },
+            {
+                "instance_id": 302,
+                "name": "Trample Beast",
+                "type_line": "Creature - Beast",
+                "controller_seat_id": 2,
+                "power": 5,
+                "toughness": 5,
+                "keywords": ["Trample"],
+            },
+            {
+                "instance_id": 303,
+                "name": "Ground Giant",
+                "type_line": "Creature - Giant",
+                "controller_seat_id": 2,
+                "power": 5,
+                "toughness": 5,
+            },
+        ],
+    )
+    # Optimal blocks ignore the 4/4 Flyer: 1/1 Reach chumps 5/5 vanilla (prevents 5) and
+    # 5/5 blocks 5/5 Trample (prevents 5) -> 10 prevented of 14 -> 4 unblocked!
+    # At 5 life: survives (4 < 5) -> None (a flying-first greedy algorithm would take 5!).
+    assert detect_opponent_crackback_danger(gs_mixed, planned_attacker_ids=[201]) is None
+
+    # Positive counterpart at 4 life: 4 unblocked >= 4 -> lethal! Holding the 2/2 attacker
+    # allows 2/2 -> 5/5 vanilla, 1/1 Reach -> 4/4 Flyer, 5/5 -> 5/5 Trample (0 dmg).
+    gs_mixed_lethal = {
+        **gs_mixed,
+        "players": [
+            {"seat_id": 1, "is_local": True, "life_total": 4},
+            {"seat_id": 2, "is_local": False, "life_total": 14},
+        ],
+    }
+    chip_mixed = detect_opponent_crackback_danger(gs_mixed_lethal, planned_attacker_ids=[201])
+    assert chip_mixed is not None
+    assert chip_mixed.kind == "warning"
+    assert chip_mixed.detail == "Hold 1 blocker"
+
+
+def test_crackback_advice_negation_is_clause_scoped():
+    gs = _sample_game_state()
+
+    # Positive reviewer repros: leading "Do not attack" / "No attacks" / "Do not swing out"
+    # must NEVER negate a lethal crackback warning in the following clause.
+    for advice in (
+        "Do not attack — opponent has lethal on the crackback.",
+        "Do not swing out or you die on the crackback.",
+        "No attacks — opponent has lethal on crackback.",
+        "Do not attack because opponent has lethal on the crackback.",
+        "Do not attack if opponent has lethal on the crackback.",
+    ):
+        chip = detect_opponent_crackback_danger(gs, advice_text=advice)
+        assert chip is not None, f"Expected danger_chip for: {advice!r}"
+        assert chip.kind == "warning"
+        assert chip.label == "⚠ OPP LETHAL ON CRACKBACK"
+        assert chip.accent == "crimson"
+        assert chip.placement == "top_center"
+
+    chip_hold = detect_opponent_crackback_danger(
+        gs,
+        advice_text="Do not swing out — hold 2 blockers because opponent has lethal on the crackback.",
+    )
+    assert chip_hold is not None
+    assert chip_hold.detail == "Hold 2 blockers"
+
+    # Negative/control: genuine in-clause negation still suppresses danger_chip.
+    for safe_advice in (
+        "Opponent does not have lethal on the crackback, so attack all.",
+        "The crackback is not lethal, swing out.",
+        "You won't die on the crackback.",
+        "There is no lethal on the crackback.",
+        "Opponent can't kill you on the crackback.",
+    ):
+        assert detect_opponent_crackback_danger(gs, advice_text=safe_advice) is None, (
+            f"Unexpected danger_chip for negated advice: {safe_advice!r}"
+        )
+
+
+def test_land_pay_life_context_gating_and_clause_preservation():
+    gs = _sample_game_state()
+    gs["zones"]["my_hand"] = [
+        *gs["zones"]["my_hand"],
+        {
+            "instance_id": 106,
+            "grp_id": 1006,
+            "name": "Dismember",
+            "type_line": "Instant",
+            "owner_seat_id": 1,
+        },
+        {
+            "instance_id": 107,
+            "grp_id": 1007,
+            "name": "Blood Crypt",
+            "type_line": "Land - Swamp Mountain",
+            "owner_seat_id": 1,
+        },
+        {
+            "instance_id": 108,
+            "grp_id": 1008,
+            "name": "Thoughtseize",
+            "type_line": "Sorcery",
+            "owner_seat_id": 1,
+        },
+        {
+            "instance_id": 109,
+            "grp_id": 1009,
+            "name": "Emeria, Shattered Skyclave",
+            "type_line": "Land",
+            "owner_seat_id": 1,
+        },
+    ]
+
+    # Reviewer Repro 1 (negative for land_entry, positive for Dismember -> Sheoldred):
+    f_dismember = build_match_overlay_frame(
+        gs,
+        advice_text="Cast Dismember and pay 4 life to kill Sheoldred.",
+    )
+    assert f_dismember.mode == "match"
+    assert f_dismember.decision_chip is None
+    assert [(h.name, h.role, h.label) for h in f_dismember.match_highlights] == [
+        ("Dismember", "play", "CAST"),
+        ("Sheoldred, the Apocalypse", "target", "TARGET"),
+    ]
+    assert len(f_dismember.match_arrows) == 1
+    assert f_dismember.match_arrows[0].kind == "target"
+    assert f_dismember.match_arrows[0].from_instance_id == 106
+    assert f_dismember.match_arrows[0].to_instance_id == 301
+
+    # Negative control: card named "Shock" + bare "pay 2 life" must not trigger shockland context.
+    f_shock_spell = build_match_overlay_frame(
+        gs,
+        advice_text="Cast Shock on Sheoldred and pay 2 life.",
+    )
+    assert f_shock_spell.decision_chip is None
+    assert [h.name for h in f_shock_spell.match_highlights] == ["Shock", "Sheoldred, the Apocalypse"]
+
+    # Negative control: bare "Pay 2 life." with no land context or replacement decision returns empty.
+    f_bare_pay = build_match_overlay_frame(gs, advice_text="Pay 2 life.")
+    assert f_bare_pay.mode == "none"
+    assert f_bare_pay.decision_chip is None
+
+    # Positive control: bare "Pay 2 life." DOES fire when pending_decision is Select Replacement.
+    gs_repl = _sample_game_state(pending_decision="Select Replacement")
+    f_repl_pay = build_match_overlay_frame(gs_repl, advice_text="Pay 2 life.")
+    assert f_repl_pay.mode == "match"
+    assert f_repl_pay.decision_chip == OverlayDecisionChip(
+        kind="land_entry",
+        label="PAY 2 LIFE",
+        detail="Enter untapped",
+        accent="amber",
+        placement="top_center",
+    )
+
+    # Reviewer Repro 2 (positive): land_entry chip AND remaining Thoughtseize cast highlight both emit!
+    f_shock_and_cast = build_match_overlay_frame(
+        gs,
+        advice_text="Play Blood Crypt untapped (pay 2 life) and cast Thoughtseize.",
+    )
+    assert f_shock_and_cast.mode == "match"
+    assert f_shock_and_cast.decision_chip == OverlayDecisionChip(
+        kind="land_entry",
+        label="PAY 2 LIFE",
+        detail="Blood Crypt untapped",
+        accent="amber",
+        placement="top_center",
+    )
+    assert [(h.name, h.role, h.label) for h in f_shock_and_cast.match_highlights] == [
+        ("Blood Crypt", "play", "PLAY LAND"),
+        ("Thoughtseize", "play", "CAST"),
+    ]
+
+    # Positive control: non-Ravnica land card resolved via _is_land_card gates bare pay N life on.
+    f_boltland = build_match_overlay_frame(
+        gs,
+        advice_text="Play Emeria, Shattered Skyclave and pay 3 life.",
+    )
+    assert f_boltland.mode == "match"
+    assert f_boltland.decision_chip == OverlayDecisionChip(
+        kind="land_entry",
+        label="PAY 3 LIFE",
+        detail="Emeria, Shattered Skyclave untapped",
+        accent="amber",
+        placement="top_center",
+    )
+    assert [(h.name, h.label) for h in f_boltland.match_highlights] == [
+        ("Emeria, Shattered Skyclave", "PLAY LAND"),
+    ]
+
+
+def test_pass_chip_suppression_with_active_plays_and_auto_source():
+    gs = _sample_game_state()
+    gs["zones"]["my_hand"] = [
+        *gs["zones"]["my_hand"],
+        {
+            "instance_id": 107,
+            "grp_id": 1007,
+            "name": "Blood Crypt",
+            "type_line": "Land - Swamp Mountain",
+            "owner_seat_id": 1,
+        },
+    ]
+
+    # Reviewer Repro 1 (negative/control): active play + "and pass the turn" emits ONLY PLAY LAND.
+    f_land_pass = build_match_overlay_frame(gs, advice_text="Play Blood Crypt and pass the turn.")
+    assert f_land_pass.mode == "match"
+    assert [(h.name, h.role, h.label) for h in f_land_pass.match_highlights] == [
+        ("Blood Crypt", "play", "PLAY LAND"),
+    ]
+    assert f_land_pass.decision_chip is None
+
+    # Multi-step structured coach action [play_land, pass_priority] also drops auto-extracted PASS chip.
+    f_struct_land_pass = build_match_overlay_frame(
+        gs,
+        structured_actions=[
+            {"action_type": "play_land", "card_name": "Blood Crypt"},
+            {"action_type": "pass_priority", "reasoning": "Hold Lightning Strike"},
+        ],
+        source="coach",
+    )
+    assert f_struct_land_pass.mode == "match"
+    assert [(h.name, h.label) for h in f_struct_land_pass.match_highlights] == [
+        ("Blood Crypt", "PLAY LAND"),
+    ]
+    assert f_struct_land_pass.decision_chip is None
+
+    # Reviewer Repro 2 (negative/control): source="auto" unconditionally suppresses pass/resolve chips
+    # even when reasoning/detail_raw is non-empty.
+    for action_type in ("pass_priority", "pass", "resolve"):
+        f_auto_pass = build_match_overlay_frame(
+            gs,
+            structured_actions={"action_type": action_type, "reasoning": "Nothing to cast"},
+            source="auto",
+        )
+        assert f_auto_pass.mode == "none", f"Expected empty frame for auto {action_type}"
+        assert f_auto_pass.decision_chip is None
+
+    f_auto_text_pass = build_match_overlay_frame(
+        gs,
+        advice_text="Pass priority and hold Lightning Strike for end step.",
+        source="auto",
+    )
+    assert f_auto_text_pass.mode == "none"
+    assert f_auto_text_pass.decision_chip is None
+
+    # Positive control 1: manual source="coach" with no actionable cast STILL emits bottom-right PASS chip.
+    f_manual_pass = build_match_overlay_frame(
+        gs,
+        advice_text="Pass priority and hold Lightning Strike for end step.",
+        source="coach",
+    )
+    assert f_manual_pass.mode == "match"
+    assert f_manual_pass.match_highlights == ()
+    assert f_manual_pass.decision_chip == OverlayDecisionChip(
+        kind="pass",
+        label="PASS",
+        detail="Hold Lightning Strike",
+        accent="cyan",
+        placement="bottom_right",
+    )
+
+    # Positive control 2: explicit caller-supplied decision_chip= override is preserved even with highlights.
+    explicit_chip = OverlayDecisionChip(
+        kind="pass",
+        label="PASS",
+        detail="Hold Cancel",
+        accent="cyan",
+        placement="bottom_right",
+    )
+    f_override = build_match_overlay_frame(
+        gs,
+        advice_text="Play Blood Crypt.",
+        decision_chip=explicit_chip,
+    )
+    assert f_override.mode == "match"
+    assert [(h.name, h.label) for h in f_override.match_highlights] == [("Blood Crypt", "PLAY LAND")]
+    assert f_override.decision_chip == explicit_chip

@@ -1375,6 +1375,12 @@ def _card_for_synergy(
             type_line = str(raw_types)
     if not type_line and fallback_stat is not None:
         type_line = str(_attr_or_key(fallback_stat, "type_line", default="") or "")
+        if not type_line:
+            raw_fb_types = _attr_or_key(fallback_stat, "types")
+            if isinstance(raw_fb_types, (list, tuple)):
+                type_line = " ".join(str(t) for t in raw_fb_types if t)
+            elif raw_fb_types:
+                type_line = str(raw_fb_types)
 
     oracle_text = str(_attr_or_key(card, "oracle_text", "oracle", default="") or "")
     if not oracle_text and fallback_stat is not None:
@@ -1384,6 +1390,8 @@ def _card_for_synergy(
         return None
     grp_id = _safe_int(_attr_or_key(card, "grp_id", "mtga_id", default=fallback_id), fallback_id)
     name = str(_attr_or_key(card, "name", default="") or "")
+    if not name and fallback_stat is not None:
+        name = str(_attr_or_key(fallback_stat, "name", default="") or "")
     return {
         "grp_id": grp_id,
         "name": name,
@@ -1544,9 +1552,15 @@ def build_draft_overlay_frame(
     picked_synergy_dicts: list[dict[str, Any]] = []
     if picked_cards:
         for p_idx, p_card in enumerate(picked_cards, 1):
-            p_stat = (
-                stats_lookup.get(p_card) if isinstance(p_card, int) and not isinstance(p_card, bool) else None
-            )
+            if isinstance(p_card, int) and not isinstance(p_card, bool):
+                p_stat = stats_lookup.get(p_card)
+            else:
+                p_gid = _safe_int(_attr_or_key(p_card, "grp_id", "mtga_id", default=0), 0)
+                p_stat = stats_lookup.get(p_gid) if p_gid > 0 else None
+                if p_stat is None:
+                    p_name = str(_attr_or_key(p_card, "name", default="") or "").strip()
+                    if p_name:
+                        p_stat = stats_lookup.get(p_name.lower()) or stats_lookup.get(p_name)
             syn_dict = _card_for_synergy(p_card, fallback_stat=p_stat, fallback_id=10_000_000 + p_idx)
             if syn_dict is not None:
                 picked_synergy_dicts.append(syn_dict)

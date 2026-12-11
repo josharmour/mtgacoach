@@ -183,19 +183,49 @@ _LAND_ENTER_TAPPED_RE = re.compile(
     r"enter(?:s|ing)?\s+tapped"
     r"|come(?:s|ing)?\s+in\s+tapped"
     r"|play(?:s|ing)?\s+(?:it|this(?:\s+land)?|the\s+land)\s+tapped"
-    r"|(?:don['’]?t|do\s+not|decline\s+to|avoid)\s+pay(?:ing)?\s+(?:\d+\s+)?life"
     r"|save\s+\d+\s+life\b.*\btapped"
     r")\b",
     re.IGNORECASE,
 )
 
-_LAND_PAY_LIFE_RE = re.compile(
+_LAND_DECLINE_PAY_LIFE_RE = re.compile(
+    r"\b(?:don['’]?t|do\s+not|decline\s+to|avoid)\s+pay(?:ing)?\s+(?:\d+\s+)?life\b",
+    re.IGNORECASE,
+)
+
+_LAND_PAY_LIFE_EXPLICIT_RE = re.compile(
     r"\b(?:"
-    r"pay\s+(\d+)\s+life"
-    r"|enter(?:s|ing)?\s+untapped"
+    r"enter(?:s|ing)?\s+untapped"
     r"|come(?:s|ing)?\s+in\s+untapped"
     r"|shock\s+(?:it\s+in|in|yourself)"
     r")\b",
+    re.IGNORECASE,
+)
+
+_LAND_PAY_LIFE_RE = re.compile(
+    r"\bpay\s+(\d+)\s+life\b",
+    re.IGNORECASE,
+)
+
+_LAND_CONTEXT_RE = re.compile(
+    r"\b(?:lands?|tapped|untapped|shock(?:land)?s?|boltlands?)\b",
+    re.IGNORECASE,
+)
+
+_KNOWN_SHOCKLAND_RE = re.compile(
+    r"\b(?:"
+    r"blood\s+crypt|breeding\s+pool|godless\s+shrine|hallowed\s+fountain|"
+    r"overgrown\s+tomb|sacred\s+foundry|steam\s+vents|stomping\s+ground|"
+    r"temple\s+garden|watery\s+grave"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_LAND_ENTRY_PENDING_RE = re.compile(
+    r"(?<![a-z])(?:"
+    r"select[\s_]+replacement|replacement|land[\s_]+entry|shockland|"
+    r"enter(?:s|ing)?\s+(?:tapped|untapped)"
+    r")(?![a-z])",
     re.IGNORECASE,
 )
 
@@ -224,9 +254,21 @@ _CRACKBACK_LETHAL_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_CRACKBACK_CLAUSE_SPLIT_RE = re.compile(
+    r"[.!?;,—–:\n]+|\s+-\s+|\b(?:or|because)\b",
+    re.IGNORECASE,
+)
 _CRACKBACK_NEGATED_RE = re.compile(
-    r"\b(?:no|not|never|doesn['’]?t\s+have|don['’]?t\s+have|won['’]?t\s+(?:die|be\s+lethal)|cannot|can['’]?t)\b"
-    r"[^.!?;]{0,30}\b(?:lethal|die[sd]?|crackback|backswing|swingback)\b",
+    r"\b(?:"
+    r"(?:doesn['’]?t|does\s+not|don['’]?t|do\s+not|won['’]?t|will\s+not|cannot|can['’]?t|never)"
+    r"\s+(?:(?:even|actually|really|possibly)\s+)?"
+    r"(?:have\s+(?:enough(?:\s+\w+){0,2}\s+for\s+)?|threaten\s+|be\s+)?"
+    r"(?:lethal|dead|die[sd]?|kill(?:s|ed)?)"
+    r"|(?:is|are|was|were)\s+not\s+(?:(?:even|actually)\s+)?(?:lethal|dead)"
+    r"|(?:isn['’]?t|aren['’]?t)\s+(?:(?:even|actually)\s+)?(?:lethal|dead)"
+    r"|(?:no|not|never|without)\s+(?:(?:real|actual|guaranteed|enough|immediate)\s+)?"
+    r"(?:lethal|dead|crackback\s+lethal|threat\s+of\s+lethal)"
+    r")\b",
     re.IGNORECASE,
 )
 _HOLD_BLOCKERS_NUM_RE = re.compile(
@@ -1073,22 +1115,64 @@ def _extract_land_entry_chip_from_clause(
     clause: str,
     low: str,
     mentions: Sequence[_TextMention],
+    *,
+    verbs_low: str | None = None,
+    index: _BoardIndex | None = None,
+    pending_decision: str = "",
+    force_land_context: bool = False,
 ) -> tuple[OverlayDecisionChip, bool] | None:
     """Detect shockland / tapped-vs-untapped land entry advice.
 
+    Bare ``pay N life`` / decline-pay-life phrasing requires explicit land or
+    land-replacement context so non-land life-payment spells (e.g. Dismember)
+    never produce bogus ``land_entry`` chips.
+
     Returns ``(chip, is_pay)`` or ``None``.
     """
-    m_tapped = _LAND_ENTER_TAPPED_RE.search(low)
+    scan_low = low if verbs_low is None else verbs_low
+
+    land_mention_names: list[str] = []
+    for mention in mentions:
+        ref = (
+            index.find(
+                name=mention.name,
+                prefer_zones=("Hand", "Graveyard", "Exile", "Battlefield"),
+                prefer_local=True,
+            )
+            if index is not None
+            else None
+        )
+        if _is_land_card(ref, mention.name):
+            land_mention_names.append(ref.name if ref is not None else mention.name)
+
+    m_known_shock = _KNOWN_SHOCKLAND_RE.search(low)
+    has_land_context = (
+        force_land_context
+        or bool(land_mention_names)
+        or bool(_LAND_CONTEXT_RE.search(scan_low))
+        or bool(m_known_shock)
+        or bool(pending_decision and _LAND_ENTRY_PENDING_RE.search(pending_decision))
+    )
+
+    land_label_name = (
+        land_mention_names[0]
+        if land_mention_names
+        else (clause[m_known_shock.start() : m_known_shock.end()] if m_known_shock else "")
+    )
+
+    m_tapped = _LAND_ENTER_TAPPED_RE.search(scan_low)
     if not m_tapped and re.search(r"\b(?:have|let|play)\s+.+?\s+tapped\b", low):
         m_tapped = re.search(r"\btapped\b", low)
+    if not m_tapped and has_land_context:
+        m_tapped = _LAND_DECLINE_PAY_LIFE_RE.search(scan_low)
 
     if m_tapped:
         purpose_m = re.search(r"\bto\s+([^.,;!?]+)", clause, re.IGNORECASE)
         detail = _shorten_detail(purpose_m.group(1)) if purpose_m else ""
-        if not detail and re.search(r"\b(?:life|shock)\b", low):
+        if not detail and re.search(r"\b(?:life|shock)\b", scan_low):
             detail = "Save 2 life"
-        elif not detail and mentions:
-            detail = _shorten_detail(f"{mentions[0].name} tapped")
+        elif not detail and land_label_name:
+            detail = _shorten_detail(f"{land_label_name} tapped")
         return (
             OverlayDecisionChip(
                 kind="land_entry",
@@ -1100,15 +1184,16 @@ def _extract_land_entry_chip_from_clause(
             False,
         )
 
-    m_pay = _LAND_PAY_LIFE_RE.search(low)
-    if m_pay:
-        life_amt = _safe_int(m_pay.group(1), 2) if m_pay.group(1) else 2
+    m_pay_explicit = _LAND_PAY_LIFE_EXPLICIT_RE.search(scan_low)
+    m_pay_bare = _LAND_PAY_LIFE_RE.search(scan_low)
+    if m_pay_explicit or (m_pay_bare and has_land_context):
+        life_amt = _safe_int(m_pay_bare.group(1), 2) if m_pay_bare else 2
         if life_amt <= 0:
             life_amt = 2
         purpose_m = re.search(r"\bto\s+([^.,;!?]+)", clause, re.IGNORECASE)
         detail = _shorten_detail(purpose_m.group(1)) if purpose_m else ""
-        if not detail and mentions:
-            detail = _shorten_detail(f"{mentions[0].name} untapped")
+        if not detail and land_label_name:
+            detail = _shorten_detail(f"{land_label_name} untapped")
         elif not detail:
             detail = "Enter untapped"
         return (
@@ -1123,6 +1208,79 @@ def _extract_land_entry_chip_from_clause(
         )
 
     return None
+
+
+def _max_weight_bipartite_matching(weights: Sequence[Sequence[int]]) -> int:
+    """Return exact maximum weight of a bipartite matching (Kuhn-Munkres / Hungarian).
+
+    All weights must be non-negative; zero-weight edges represent illegal or no-op
+    pairings and do not affect the optimal total weight.
+    """
+    n_rows = len(weights)
+    if n_rows == 0:
+        return 0
+    n_cols = len(weights[0])
+    if n_cols == 0:
+        return 0
+
+    max_w = max((w for row in weights for w in row), default=0)
+    if max_w <= 0:
+        return 0
+
+    if n_rows <= n_cols:
+        rows, cols = n_rows, n_cols
+        cost = [[max_w - w for w in row] for row in weights]
+    else:
+        rows, cols = n_cols, n_rows
+        cost = [[max_w - weights[r][c] for r in range(n_rows)] for c in range(n_cols)]
+
+    u = [0] * (rows + 1)
+    v = [0] * (cols + 1)
+    p = [0] * (cols + 1)
+    way = [0] * (cols + 1)
+    inf = (max_w + 1) * (rows + 1) + 1
+
+    for i in range(1, rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (cols + 1)
+        used = [False] * (cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            row_cost = cost[i0 - 1]
+            for j in range(1, cols + 1):
+                if not used[j]:
+                    cur = row_cost[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    total_prevented = 0
+    for j in range(1, cols + 1):
+        if p[j] > 0:
+            total_prevented += max_w - cost[p[j] - 1][j - 1]
+    return total_prevented
 
 
 def _min_unblocked_crackback_damage(
@@ -1141,38 +1299,56 @@ def _min_unblocked_crackback_damage(
         else:
             blockable.append(opp)
 
-    # Sort largest threats first; on nested ground/air eligibility this maximizes blocked power.
-    blockable.sort(key=lambda c: (-(c.power or 0), 0 if c.has_flying else 1, 1 if c.has_trample else 0))
+    if not blockable:
+        return unblockable_dmg
 
+    raw_blockable_dmg = sum(opp.power or 0 for opp in blockable)
+    if not our_blockers:
+        return unblockable_dmg + raw_blockable_dmg
+
+    # Exact lossless pruning within each blocking class (air vs ground):
+    # higher full toughness strictly dominates lower toughness, and current-turn
+    # damage clears at cleanup before the opponent's crackback turn.
+    n_attackers = len(blockable)
+    n_ground_attackers = sum(1 for opp in blockable if not opp.has_flying)
+
+    def _toughness_sort_key(blocker: _CardRef) -> tuple[int, int]:
+        if blocker.toughness is None:
+            return (1, 0)
+        return (0, max(0, blocker.toughness))
+
+    air_blockers = sorted(
+        (b for b in our_blockers if b.has_flying or b.has_reach),
+        key=_toughness_sort_key,
+        reverse=True,
+    )[:n_attackers]
     ground_blockers = sorted(
         (b for b in our_blockers if not (b.has_flying or b.has_reach)),
-        key=lambda b: -(max(0, (b.toughness or 0) - b.damage)),
-    )
-    air_blockers = sorted(
-        (b for b in our_blockers if (b.has_flying or b.has_reach)),
-        key=lambda b: -(max(0, (b.toughness or 0) - b.damage)),
-    )
+        key=_toughness_sort_key,
+        reverse=True,
+    )[:n_ground_attackers]
+    pruned_blockers = [*air_blockers, *ground_blockers]
+    if not pruned_blockers:
+        return unblockable_dmg + raw_blockable_dmg
 
-    total_dmg = unblockable_dmg
-    for opp in blockable:
-        pwr = opp.power or 0
-        chosen: _CardRef | None = None
-        if opp.has_flying:
-            if air_blockers:
-                chosen = air_blockers.pop(0)
-        else:
-            if ground_blockers:
-                chosen = ground_blockers.pop(0)
-            elif air_blockers:
-                chosen = air_blockers.pop(0)
+    weights: list[list[int]] = []
+    for blocker in pruned_blockers:
+        can_block_air = blocker.has_flying or blocker.has_reach
+        full_toughness = None if blocker.toughness is None else max(0, blocker.toughness)
+        row: list[int] = []
+        for opp in blockable:
+            if opp.has_flying and not can_block_air:
+                row.append(0)
+            else:
+                pwr = opp.power or 0
+                if opp.has_trample and full_toughness is not None:
+                    row.append(min(pwr, full_toughness))
+                else:
+                    row.append(pwr)
+        weights.append(row)
 
-        if chosen is None:
-            total_dmg += pwr
-        elif opp.has_trample and chosen.toughness is not None:
-            rem_t = max(0, chosen.toughness - chosen.damage)
-            total_dmg += max(0, pwr - rem_t)
-
-    return total_dmg
+    max_prevented = _max_weight_bipartite_matching(weights)
+    return unblockable_dmg + max(0, raw_blockable_dmg - max_prevented)
 
 
 def _min_blockers_to_survive(
@@ -1189,11 +1365,13 @@ def _min_blockers_to_survive(
         holdable_attackers,
         key=lambda c: (
             1 if (has_opp_fliers and (c.has_flying or c.has_reach)) else 0,
-            max(0, (c.toughness or 0) - c.damage),
+            max(0, c.toughness or 0),
         ),
         reverse=True,
     )
-    for k in range(1, len(ranked) + 1):
+    if any(_min_unblocked_crackback_damage(opp_creatures, [*base_blockers, c]) < local_life for c in ranked):
+        return 1
+    for k in range(2, len(ranked) + 1):
         dmg = _min_unblocked_crackback_damage(opp_creatures, [*base_blockers, *ranked[:k]])
         if dmg < local_life:
             return k
@@ -1257,10 +1435,10 @@ def detect_opponent_crackback_danger(
 
     # 1b. Explicit lethal crackback / backswing text in coaching advice.
     clean_advice = str(advice_text or "").strip()
-    if (
-        clean_advice
-        and _CRACKBACK_LETHAL_RE.search(clean_advice)
-        and not _CRACKBACK_NEGATED_RE.search(clean_advice)
+    if clean_advice and any(
+        _CRACKBACK_LETHAL_RE.search(clause) and not _CRACKBACK_NEGATED_RE.search(clause)
+        for clause in _CRACKBACK_CLAUSE_SPLIT_RE.split(clean_advice)
+        if clause.strip()
     ):
         detail = ""
         m_hold = _HOLD_BLOCKERS_NUM_RE.search(clean_advice)
@@ -1717,7 +1895,12 @@ def _extract_land_entry_chip_from_action(
     ):
         pay = True
     elif raw_type in ("land_entry", "shockland", "pay_life", "select_replacement") and reasoning:
-        parsed = _extract_land_entry_chip_from_clause(reasoning, reasoning.lower(), ())
+        parsed = _extract_land_entry_chip_from_clause(
+            reasoning,
+            reasoning.lower(),
+            (),
+            force_land_context=True,
+        )
         if parsed is not None:
             return parsed[0]
 
@@ -1775,15 +1958,10 @@ def _extract_structured_action(action: Any, acc: _CueAccumulator) -> None:
         return
 
     if raw_type in ("pass_priority", "pass", "resolve", "hold_priority"):
+        if acc.source == "auto" and raw_type in ("pass_priority", "pass", "resolve"):
+            return
         hold_card = str(_get_field(action, "hold_card", "hold_spell", default="") or "").strip() or card_name
         detail_raw = str(_get_field(action, "hold_detail", default="") or "").strip() or reasoning
-        if (
-            acc.source == "auto"
-            and raw_type in ("pass_priority", "pass", "resolve")
-            and not hold_card
-            and not detail_raw
-        ):
-            return
         if hold_card:
             detail = _shorten_detail(f"Hold {hold_card}")
         elif detail_raw:
@@ -2569,40 +2747,77 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                 continue
 
         # Shockland / land-entry payment decision chip ("Have Blood Crypt enter tapped...", "Pay 2 life for Steam Vents...").
-        land_entry_res = _extract_land_entry_chip_from_clause(clause, low, mentions)
+        land_entry_res = _extract_land_entry_chip_from_clause(
+            clause,
+            low,
+            mentions,
+            verbs_low=verbs_low,
+            index=index,
+            pending_decision=pending_low,
+        )
         if land_entry_res is not None:
             entry_chip, _is_pay = land_entry_res
             acc.set_decision_chip(entry_chip)
-            if mentions and re.search(r"^\s*(?:play|drop)\b", verbs_low[: mentions[0].start]):
-                lead_land = index.find(
-                    name=mentions[0].name,
+            land_mention_idx: int | None = None
+            lead_land_ref: _CardRef | None = None
+            for idx_m, m_cand in enumerate(mentions):
+                cand_ref = index.find(
+                    name=m_cand.name,
                     prefer_zones=("Hand", "Graveyard", "Exile", "Battlefield"),
                     prefer_local=True,
                 )
-                if _is_land_card(lead_land, mentions[0].name):
+                if _is_land_card(cand_ref, m_cand.name):
+                    land_mention_idx = idx_m
+                    lead_land_ref = cand_ref
+                    break
+            if land_mention_idx is not None:
+                lead_m = mentions[land_mention_idx]
+                if re.search(
+                    r"\b(?:play|drop|shock\s+in)\s+(?:a\s+|the\s+|your\s+)?$",
+                    verbs_low[: lead_m.start],
+                ):
                     acc.start_step()
                     acc.add_highlight(
-                        lead_land,
+                        lead_land_ref,
                         role="play",
                         label="PLAY LAND",
-                        fallback_name=mentions[0].name,
+                        fallback_name=lead_m.name,
                         fallback_zone="Hand",
                     )
-                    acc.add_callout("play_land", lead_land.name if lead_land else mentions[0].name)
-            continue
+                    acc.add_callout("play_land", lead_land_ref.name if lead_land_ref else lead_m.name)
+                mentions = [m for idx_m, m in enumerate(mentions) if idx_m != land_mention_idx]
+            if not mentions:
+                continue
+            verbs_low = re.sub(
+                r"\bshock\s+(?:it\s+in|in|yourself)\b",
+                lambda m: " " * len(m.group(0)),
+                verbs_low,
+            )
 
         # Pass / Hold priority decision chip (distinct from deferred "hold X for next turn" / "save X for later").
-        if _PASS_EXPLICIT_RE.search(verbs_low) and not _PASS_NEGATED_RE.search(verbs_low):
-            pass_detail = _extract_pass_detail(clause, mentions, verbs_low, index)
-            acc.set_decision_chip(
-                OverlayDecisionChip(
-                    kind="pass",
-                    label="PASS",
-                    detail=pass_detail,
-                    accent="cyan",
-                    placement="bottom_right",
+        m_pass_explicit = _PASS_EXPLICIT_RE.search(verbs_low)
+        if (
+            m_pass_explicit
+            and not _PASS_NEGATED_RE.search(verbs_low)
+            and not (
+                mentions
+                and re.search(
+                    r"\b(?:cast|play|drop|slam|attack|block|activate|equip|cycle|counter)\b",
+                    verbs_low[: m_pass_explicit.start()],
                 )
             )
+        ):
+            if acc.source != "auto":
+                pass_detail = _extract_pass_detail(clause, mentions, verbs_low, index)
+                acc.set_decision_chip(
+                    OverlayDecisionChip(
+                        kind="pass",
+                        label="PASS",
+                        detail=pass_detail,
+                        accent="cyan",
+                        placement="bottom_right",
+                    )
+                )
             continue
 
         if (
@@ -2611,16 +2826,17 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
             and not re.search(r"\b(?:back|block(?:er|ers|ing)?)\b", verbs_low)
             and not re.search(r"\b(?:cast|play|drop|slam|attack|activate|equip|cycle)\b", verbs_low)
         ):
-            hold_detail = _extract_pass_detail(clause, mentions, verbs_low, index)
-            acc.set_decision_chip(
-                OverlayDecisionChip(
-                    kind="pass",
-                    label="PASS",
-                    detail=hold_detail,
-                    accent="cyan",
-                    placement="bottom_right",
+            if acc.source != "auto":
+                hold_detail = _extract_pass_detail(clause, mentions, verbs_low, index)
+                acc.set_decision_chip(
+                    OverlayDecisionChip(
+                        kind="pass",
+                        label="PASS",
+                        detail=hold_detail,
+                        accent="cyan",
+                        placement="bottom_right",
+                    )
                 )
-            )
             continue
 
         if not mentions:
@@ -3190,9 +3406,17 @@ def build_match_overlay_frame(
         banner = OverlayBanner(title=banner_title, subtitle=banner_subtitle, accent=accent)
 
     resolved_status_pill = OverlayStatusPill.from_dict(status_pill) if status_pill is not None else None
-    resolved_decision_chip = (
-        OverlayDecisionChip.from_dict(decision_chip) if decision_chip is not None else acc.decision_chip
-    )
+    if decision_chip is not None:
+        resolved_decision_chip = OverlayDecisionChip.from_dict(decision_chip)
+    else:
+        resolved_decision_chip = acc.decision_chip
+        has_actionable_cues = bool(arrows) or any(hl.role in _ACTIONABLE_HIGHLIGHT_ROLES for hl in highlights)
+        if (
+            resolved_decision_chip is not None
+            and resolved_decision_chip.kind == "pass"
+            and has_actionable_cues
+        ):
+            resolved_decision_chip = None
     if danger_chip is not None:
         resolved_danger_chip = OverlayDecisionChip.from_dict(danger_chip)
     else:

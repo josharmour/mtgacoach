@@ -2869,3 +2869,109 @@ def test_open_settings_dialog_calibrator_and_constructed_diff_cancel_vs_save(
     reloaded = SettingsManager(tmp_path / "settings.json")
     assert reloaded.get("overlay_grid_custom_rect") is None
     assert reloaded.get("overlay_constructed_diff") is True
+
+
+def test_open_parse_sideboard_swaps_hardening_repros() -> None:
+    main_dicts = (
+        [{"grp_id": 4001, "name": "Shock", "type_line": "Instant"}] * 4
+        + [{"grp_id": 4002, "name": "Go for the Throat", "type_line": "Instant"}] * 4
+        + [{"grp_id": 4003, "name": "Stock Up", "type_line": "Sorcery"}] * 4
+        + [{"grp_id": 4004, "name": "Sheoldred, the Apocalypse", "type_line": "Legendary Creature"}] * 2
+    )
+    side_dicts = (
+        [{"grp_id": 4010, "name": "Cut Down", "type_line": "Instant"}] * 4
+        + [{"grp_id": 4011, "name": "Negate", "type_line": "Instant"}] * 3
+        + [{"grp_id": 4012, "name": "Duress", "type_line": "Sorcery"}] * 3
+        + [{"grp_id": 4013, "name": "Keep Safe", "type_line": "Instant"}] * 2
+    )
+
+    # 1. Trailing rationale in parens / em-dash / en-dash / hyphen must NOT match card names inside rationale
+    for out_text in (
+        "OUT:\n- 2 Shock (keep Go for the Throat instead)",
+        "OUT:\n- 2 Shock — keep Go for the Throat instead",
+        "OUT:\n- 2 Shock – keep Go for the Throat instead",
+        "OUT:\n- 2 Shock - keep Go for the Throat instead",
+        "OUT:\n- 2 Shock -- better to keep Go for the Throat",
+    ):
+        parsed = OpenCoachSession._parse_sideboard_swaps(out_text, main_dicts, side_dicts)
+        assert parsed["recommended_main"][4001] == 2, out_text
+        assert parsed["recommended_main"][4002] == 4, out_text
+        assert "Go for the Throat" in parsed["cut_reasons"].get(4001, ""), out_text
+
+    # 2. Earliest-offset card match in clause head (even without parens/dash) + longest tie-break at same start
+    parsed_earliest = OpenCoachSession._parse_sideboard_swaps(
+        "OUT:\n- 2 Shock over Go for the Throat\n- 1 Sheoldred, the Apocalypse",
+        main_dicts,
+        side_dicts,
+    )
+    assert parsed_earliest["recommended_main"][4001] == 2
+    assert parsed_earliest["recommended_main"][4002] == 4
+    assert parsed_earliest["recommended_main"][4004] == 1
+
+    # 3. Comma and "and" lists before \d+\s+ without 'x' (and preserving commas inside card names!)
+    parsed_lists = OpenCoachSession._parse_sideboard_swaps(
+        "IN: 2 Cut Down, 1 Negate and 2 Duress\nOUT: 1 Sheoldred, the Apocalypse, 2 Shock and 2 Stock Up",
+        main_dicts,
+        side_dicts,
+    )
+    assert parsed_lists["recommended_main"][4010] == 2
+    assert parsed_lists["recommended_main"][4011] == 1
+    assert parsed_lists["recommended_main"][4012] == 2
+    assert parsed_lists["recommended_main"][4004] == 1
+    assert parsed_lists["recommended_main"][4001] == 2
+    assert parsed_lists["recommended_main"][4003] == 2
+
+    # 4. Skip negated/keep lines inside sections (including multi-card lists!) AND reset section on blank lines
+    parsed_neg_and_blank = OpenCoachSession._parse_sideboard_swaps(
+        "OUT:\n"
+        "- 2 Shock\n"
+        "- Don't cut Go for the Throat\n"
+        "- Do not remove Stock Up\n"
+        "- Never cut Sheoldred, the Apocalypse\n"
+        "- Keep 4 Go for the Throat in the deck\n"
+        "- Leave 2 Stock Up and 1 Shock\n"
+        "\n"
+        "Go for the Throat and Stock Up are both critical in this matchup.",
+        main_dicts,
+        side_dicts,
+    )
+    assert parsed_neg_and_blank["recommended_main"][4001] == 2
+    assert parsed_neg_and_blank["recommended_main"][4002] == 4
+    assert parsed_neg_and_blank["recommended_main"][4003] == 4
+    assert parsed_neg_and_blank["recommended_main"][4004] == 2
+
+    # Positive control: literal card named "Keep Safe" IS still parsed inside IN:
+    parsed_keep_card = OpenCoachSession._parse_sideboard_swaps(
+        "IN:\n- Keep Safe\n",
+        main_dicts,
+        side_dicts,
+    )
+    assert parsed_keep_card["recommended_main"][4013] == 1
+
+    # 5. Explicit zero quantities ("+0 Cut Down", "0x Negate", "Negate x0", "0 Duress", "-0 Shock") are skipped
+    parsed_zeros_sec = OpenCoachSession._parse_sideboard_swaps(
+        "IN:\n- +0 Cut Down\n- 0x Negate\n- Negate x0\n- 0 Duress\nOUT:\n- -0 Shock\n- 0x Stock Up",
+        main_dicts,
+        side_dicts,
+    )
+    assert parsed_zeros_sec["recommended_main"] == {4001: 4, 4002: 4, 4003: 4, 4004: 2}
+
+    parsed_zeros_inline = OpenCoachSession._parse_sideboard_swaps(
+        "+0 Cut Down, -0 Shock, +2 Negate, -2 Stock Up",
+        main_dicts,
+        side_dicts,
+    )
+    assert 4010 not in parsed_zeros_inline["recommended_main"]
+    assert parsed_zeros_inline["recommended_main"][4001] == 4
+    assert parsed_zeros_inline["recommended_main"][4011] == 2
+    assert parsed_zeros_inline["recommended_main"][4003] == 2
+
+    # 6. Negated inline verbs do not trigger false swaps while positive inline verbs still work
+    parsed_inline_neg = OpenCoachSession._parse_sideboard_swaps(
+        "Don't cut Stock Up; bring in 2 Cut Down and cut 2 Shock.",
+        main_dicts,
+        side_dicts,
+    )
+    assert parsed_inline_neg["recommended_main"][4003] == 4
+    assert parsed_inline_neg["recommended_main"][4010] == 2
+    assert parsed_inline_neg["recommended_main"][4001] == 2

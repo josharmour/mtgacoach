@@ -1163,7 +1163,7 @@ def _apply_win32_click_through(widget: Any) -> bool:
         target_style = ex_style | _WS_EX_TRANSPARENT | _WS_EX_LAYERED | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW
         func_ptr = getattr(ctypes, "_CFuncPtr", None)
         if func_ptr is not None and isinstance(set_long, func_ptr):
-            set_long(ctypes.c_void_p(hwnd), ctypes.c_int(_GWL_EXSTYLE), ctypes.c_ssize_t(target_style))
+            set_long(ctypes.c_void_p(hwnd), ctypes.c_int(_GWL_EXSTYLE), target_style)
         else:
             set_long(ctypes.c_void_p(hwnd), _GWL_EXSTYLE, target_style)
         set_pos = getattr(user32, "SetWindowPos", None)
