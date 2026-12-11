@@ -332,6 +332,8 @@ class VisualOverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        if hasattr(Qt.WidgetAttribute, "WA_MacAlwaysShowToolWindow"):
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
 
         self._track_timer = QTimer(self)
         self._track_timer.setInterval(self._POLL_STATIONARY_MS)
@@ -516,8 +518,11 @@ class VisualOverlayWindow(QWidget):
         if self.should_be_visible():
             if not self.isVisible():
                 self.show()
-                apply_click_through(self)
                 self.raise_()
+                self._click_through_applied = apply_click_through(self)
+            elif moved:
+                # Re-assert floating front order after cross-display/resize moves.
+                self._click_through_applied = apply_click_through(self)
         else:
             if self.isVisible():
                 self.hide()

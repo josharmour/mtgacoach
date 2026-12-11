@@ -74,10 +74,53 @@ def _platform() -> str:
     return sys.platform
 
 
+_INSTANCE_SEPARATORS = (" - ", " · ", " – ", " — ")
+
+
 def _is_coach_name(name: str) -> bool:
     """True when a window/owner name belongs to MTGA Coach itself."""
     low = str(name or "").strip().lower()
     return "mtga coach" in low or "mtgacoach" in low or ("mtga" in low and "coach" in low)
+
+
+def _configured_target_arena_pid(title: str = "MTGA") -> int | None:
+    """Return pinned Arena PID from ``MTGACOACH_ARENA_PID`` when targeting MTGA."""
+    if str(title or "").strip().lower() != "mtga":
+        return None
+    raw = os.environ.get("MTGACOACH_ARENA_PID", "").strip()
+    if raw.isascii() and raw.isdigit():
+        pid = int(raw)
+        if pid > 0:
+            return pid
+    return None
+
+
+def _configured_instance_label(title: str = "MTGA") -> str:
+    """Return pinned instance label from ``MTGACOACH_INSTANCE_LABEL`` when targeting MTGA."""
+    if str(title or "").strip().lower() != "mtga":
+        return ""
+    return os.environ.get("MTGACOACH_INSTANCE_LABEL", "").strip()
+
+
+def _extract_instance_label(name: str, title: str = "MTGA") -> str:
+    """Extract the suffix label from ``"MTGA · Account 1"`` / ``"MTGA - Account 2"``."""
+    cleaned = str(name or "").strip()
+    target = str(title or "").strip()
+    if not cleaned or not target or _is_coach_name(cleaned):
+        return ""
+    for sep in _INSTANCE_SEPARATORS:
+        prefix = f"{target}{sep}"
+        if cleaned.startswith(prefix):
+            return cleaned[len(prefix) :].strip()
+    return ""
+
+
+def _matches_instance_label(name: str, title: str, instance_label: str) -> bool:
+    """True when ``name`` carries an exact case-insensitive match for ``instance_label``."""
+    if not instance_label:
+        return False
+    extracted = _extract_instance_label(name, title)
+    return bool(extracted) and extracted.lower() == instance_label.lower()
 
 
 def _match_window_priority(name: str, title: str = "MTGA") -> int:
@@ -98,7 +141,7 @@ def _match_window_priority(name: str, title: str = "MTGA") -> int:
         return 0
     if cleaned == target:
         return 2
-    if cleaned.startswith((f"{target} - ", f"{target} · ", f"{target} – ", f"{target} — ")):
+    if cleaned.startswith(tuple(f"{target}{sep}" for sep in _INSTANCE_SEPARATORS)):
         return 1
     return 0
 
@@ -243,6 +286,11 @@ def _win32_find_window(title: str) -> Any:
         return None
 
     own_pid = os.getpid()
+    target_pid = _configured_target_arena_pid(title)
+    instance_label = _configured_instance_label(title)
+    pinned = target_pid is not None or bool(instance_label)
+
+    label_win = None
     best_win = None
     best_prio = 0
     for win in candidates:
@@ -254,13 +302,20 @@ def _win32_find_window(title: str) -> Any:
             if getattr(win, "isMinimized", False):
                 continue
             hwnd = getattr(win, "_hWnd", None)
-            if hwnd:
-                pid = _win32_window_pid(int(hwnd))
-                if pid == own_pid:
-                    continue
+            pid = _win32_window_pid(int(hwnd)) if hwnd else None
+            if pid == own_pid:
+                continue
             w = int(getattr(win, "width", 0) or 0)
             h = int(getattr(win, "height", 0) or 0)
             if w <= 0 or h <= 0:
+                continue
+            if target_pid is not None and pid == target_pid:
+                return win
+            if instance_label and _matches_instance_label(win_title, title, instance_label):
+                if label_win is None:
+                    label_win = win
+                continue
+            if pinned:
                 continue
             if prio > best_prio:
                 best_win = win
@@ -269,6 +324,8 @@ def _win32_find_window(title: str) -> Any:
                     break
         except Exception:
             continue
+    if pinned:
+        return label_win
     return best_win
 
 
@@ -279,11 +336,17 @@ def _win32_enum_find_window(title: str) -> tuple[int, Rect] | None:
         return None
 
     own_pid = os.getpid()
+    target_pid = _configured_target_arena_pid(title)
+    instance_label = _configured_instance_label(title)
+    pinned = target_pid is not None or bool(instance_label)
+
+    pid_match: tuple[int, Rect] | None = None
+    label_match: tuple[int, Rect] | None = None
     best_match: tuple[int, Rect] | None = None
     best_prio = 0
 
     def _on_window(raw_hwnd: int, _lparam: int) -> int:
-        nonlocal best_match, best_prio
+        nonlocal pid_match, label_match, best_match, best_prio
         try:
             hwnd = int(raw_hwnd or 0)
             if not hwnd:
@@ -316,8 +379,18 @@ def _win32_enum_find_window(title: str) -> tuple[int, Rect] | None:
             h = int(rc.bottom - rc.top)
             if w <= 0 or h <= 0:
                 return 1
+            candidate = (hwnd, (int(rc.left), int(rc.top), w, h))
+            if target_pid is not None and pid == target_pid:
+                pid_match = candidate
+                return 0
+            if instance_label and _matches_instance_label(win_title, title, instance_label):
+                if label_match is None:
+                    label_match = candidate
+                return 1
+            if pinned:
+                return 1
             if prio > best_prio:
-                best_match = (hwnd, (int(rc.left), int(rc.top), w, h))
+                best_match = candidate
                 best_prio = prio
                 if prio == 2:
                     return 0
@@ -330,6 +403,8 @@ def _win32_enum_find_window(title: str) -> tuple[int, Rect] | None:
         user32.EnumWindows(callback, 0)
     except Exception:
         return None
+    if pinned:
+        return pid_match if pid_match is not None else label_match
     return best_match
 
 
@@ -462,6 +537,43 @@ def _parse_xwininfo_output(stdout: str) -> Rect | None:
     return None
 
 
+def _linux_window_pid(wid: str) -> int | None:
+    """Query ``_NET_WM_PID`` for an X11 window ID via ``xprop``."""
+    xprop = shutil.which("xprop")
+    if not xprop or not wid:
+        return None
+    try:
+        res = subprocess.run(
+            [xprop, "-id", wid, "_NET_WM_PID"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        m = re.search(r"_NET_WM_PID\([^)]*\)\s*=\s*(\d+)", res.stdout)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def _linux_query_xwininfo_rect(xwininfo: str, wid: str) -> Rect | None:
+    try:
+        info = subprocess.run(
+            [xwininfo, "-id", wid],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if info.returncode != 0:
+            return None
+        return _parse_xwininfo_output(info.stdout)
+    except Exception:
+        return None
+
+
 def _linux_find_prefixed_rect(title: str) -> Rect | None:
     """X11 tree scan supporting exact title and multi-account ``MTGA - Account 2``."""
     xwininfo = shutil.which("xwininfo")
@@ -480,8 +592,15 @@ def _linux_find_prefixed_rect(title: str) -> Rect | None:
     except Exception:
         return None
 
-    best_wid: str | None = None
-    best_prio = 0
+    target_pid = _configured_target_arena_pid(title)
+    instance_label = _configured_instance_label(title)
+    pinned = target_pid is not None or bool(instance_label)
+
+    pid_candidates: list[str] = []
+    label_candidates: list[str] = []
+    exact_candidates: list[str] = []
+    prefix_candidates: list[str] = []
+
     pattern = re.compile(r'^\s*(0x[0-9a-fA-F]+)\s+"([^"]+)":')
     for line in tree.stdout.splitlines():
         m = pattern.match(line)
@@ -489,29 +608,34 @@ def _linux_find_prefixed_rect(title: str) -> Rect | None:
             continue
         wid, win_name = m.group(1), m.group(2)
         prio = _match_window_priority(win_name, title)
-        if prio > best_prio:
-            best_wid = wid
-            best_prio = prio
-            if prio == 2:
-                break
-    if not best_wid:
-        return None
-    try:
-        info = subprocess.run(
-            [xwininfo, "-id", best_wid],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        if info.returncode != 0:
-            return None
-        return _parse_xwininfo_output(info.stdout)
-    except Exception:
-        return None
+        if prio == 0:
+            continue
+        if target_pid is not None:
+            win_pid = _linux_window_pid(wid)
+            if win_pid == target_pid:
+                pid_candidates.append(wid)
+                continue
+        if instance_label and _matches_instance_label(win_name, title, instance_label):
+            label_candidates.append(wid)
+            continue
+        if pinned:
+            continue
+        if prio == 2:
+            exact_candidates.append(wid)
+        else:
+            prefix_candidates.append(wid)
+
+    ordered = [*pid_candidates, *label_candidates] if pinned else [*exact_candidates, *prefix_candidates]
+    for wid in ordered:
+        rect = _linux_query_xwininfo_rect(xwininfo, wid)
+        if rect is not None:
+            return rect
+    return None
 
 
 def _linux_rect(title: str) -> Rect | None:
+    if _configured_target_arena_pid(title) is not None or _configured_instance_label(title):
+        return _linux_find_prefixed_rect(title)
     xwininfo = shutil.which("xwininfo")
     if not xwininfo:
         return None
@@ -638,7 +762,11 @@ def _darwin_find_window(title: str) -> tuple[Rect, int] | None:
         return None
 
     own_pid = os.getpid()
-    title_low = str(title or "").strip().lower()
+    target_pid = _configured_target_arena_pid(title)
+    instance_label = _configured_instance_label(title)
+    pinned = target_pid is not None or bool(instance_label)
+
+    label_match: tuple[Rect, int] | None = None
     prefix_match: tuple[Rect, int] | None = None
 
     for info in window_list or []:
@@ -658,10 +786,7 @@ def _darwin_find_window(title: str) -> tuple[Rect, int] | None:
 
             owner_prio = _match_window_priority(owner, title)
             name_prio = _match_window_priority(win_name, title)
-            # Strictly reject third-party MTGA companion tools (e.g.
-            # "MTGA_Draft_Tool", "com.wizards.MTGA Helper") whose owner
-            # contains the title substring without being "MTGA" or "MTGA - ...".
-            if title_low and title_low in owner.lower() and owner_prio == 0:
+            if owner and owner_prio == 0:
                 continue
 
             prio = max(owner_prio, name_prio)
@@ -680,12 +805,28 @@ def _darwin_find_window(title: str) -> tuple[Rect, int] | None:
             if w < _DARWIN_MIN_DIMENSION or h < _DARWIN_MIN_DIMENSION:
                 continue
 
+            candidate = ((x, y, w, h), owner_pid)
+
+            if target_pid is not None and owner_pid == target_pid:
+                return candidate
+            if instance_label and (
+                _matches_instance_label(win_name, title, instance_label)
+                or _matches_instance_label(owner, title, instance_label)
+            ):
+                if label_match is None:
+                    label_match = candidate
+                continue
+            if pinned:
+                continue
+
             if prio == 2:
-                return ((x, y, w, h), owner_pid)
+                return candidate
             if prefix_match is None:
-                prefix_match = ((x, y, w, h), owner_pid)
+                prefix_match = candidate
         except Exception:
             continue
+    if pinned:
+        return label_match
     return prefix_match
 
 
@@ -753,10 +894,58 @@ def _darwin_client_rect(
     return rect
 
 
+def _is_python_process_name(name: str) -> bool:
+    """True for a macOS Python process name (e.g. ``"Python"``, ``"python3.11"``)."""
+    return str(name or "").strip().lower().startswith("python")
+
+
+def _is_strict_coach_window_title(win_name: str) -> bool:
+    """True only when a window title starts with MTGA Coach's own title prefix."""
+    low = str(win_name or "").strip().lower()
+    return low.startswith(("mtga coach", "mtgacoach"))
+
+
+def _darwin_pid_owns_python_coach_window(pid: int) -> bool:
+    """True when a Python ``pid`` owns a visible MTGA Coach window in Quartz."""
+    if pid <= 0:
+        return False
+    quartz = _load_quartz()
+    if quartz is None:
+        return False
+    try:
+        window_list = quartz.CGWindowListCopyWindowInfo(
+            quartz.kCGWindowListOptionOnScreenOnly,
+            quartz.kCGNullWindowID,
+        )
+    except Exception:
+        return False
+    for info in window_list or []:
+        try:
+            if int(info.get("kCGWindowOwnerPID") or 0) != pid:
+                continue
+            if int(info.get("kCGWindowLayer") or 0) != 0:
+                continue
+            alpha = info.get("kCGWindowAlpha")
+            if alpha is not None and float(alpha) <= 0.0:
+                continue
+            bounds = info.get("kCGWindowBounds") or {}
+            w = int(round(float(bounds.get("Width") or 0)))
+            h = int(round(float(bounds.get("Height") or 0)))
+            if w < _DARWIN_MIN_DIMENSION or h < _DARWIN_MIN_DIMENSION:
+                continue
+            owner = str(info.get("kCGWindowOwnerName") or "").strip()
+            win_name = str(info.get("kCGWindowName") or "").strip()
+            if _is_coach_name(owner) or (
+                (not owner or _is_python_process_name(owner)) and _is_strict_coach_window_title(win_name)
+            ):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _darwin_is_foreground(title: str) -> bool:
     own_pid = os.getpid()
-    mtga_match = _darwin_find_window(title)
-    mtga_pid = mtga_match[1] if mtga_match is not None else None
 
     try:
         import AppKit  # type: ignore[import-not-found]
@@ -767,14 +956,20 @@ def _darwin_is_foreground(title: str) -> bool:
             front_pid = int(front.processIdentifier() or 0)
             if front_pid == own_pid:
                 return True
-            if mtga_pid and front_pid == mtga_pid:
-                return True
             name = str(front.localizedName() or "")
-            return _match_window_priority(name, title) > 0 or _is_coach_name(name)
+            if _match_window_priority(name, title) > 0 or _is_coach_name(name):
+                return True
+            if _is_python_process_name(name):
+                return _darwin_pid_owns_python_coach_window(front_pid)
+            mtga_match = _darwin_find_window(title)
+            mtga_pid = mtga_match[1] if mtga_match is not None else None
+            return bool(mtga_pid and front_pid == mtga_pid)
     except Exception:
         pass
 
     # Fallback: inspect frontmost normal-layer window from Quartz.
+    mtga_match = _darwin_find_window(title)
+    mtga_pid = mtga_match[1] if mtga_match is not None else None
     quartz = _load_quartz()
     if quartz is None:
         return True
@@ -789,6 +984,9 @@ def _darwin_is_foreground(title: str) -> bool:
         try:
             if int(info.get("kCGWindowLayer") or 0) != 0:
                 continue
+            alpha = info.get("kCGWindowAlpha")
+            if alpha is not None and float(alpha) <= 0.0:
+                continue
             bounds = info.get("kCGWindowBounds") or {}
             w = int(bounds.get("Width") or 0)
             h = int(bounds.get("Height") or 0)
@@ -799,14 +997,15 @@ def _darwin_is_foreground(title: str) -> bool:
                 return True
             if mtga_pid and owner_pid == mtga_pid:
                 return True
-            owner = str(info.get("kCGWindowOwnerName") or "")
-            win_name = str(info.get("kCGWindowName") or "")
-            return (
-                _match_window_priority(owner, title) > 0
-                or _match_window_priority(win_name, title) > 0
-                or _is_coach_name(owner)
-                or _is_coach_name(win_name)
-            )
+            owner = str(info.get("kCGWindowOwnerName") or "").strip()
+            win_name = str(info.get("kCGWindowName") or "").strip()
+            if _is_coach_name(owner) or (
+                (not owner or _is_python_process_name(owner)) and _is_strict_coach_window_title(win_name)
+            ):
+                return True
+            if owner and _match_window_priority(owner, title) == 0:
+                return False
+            return _match_window_priority(owner, title) > 0 or _match_window_priority(win_name, title) > 0
         except Exception:
             continue
     return False
@@ -846,6 +1045,9 @@ def _apply_darwin_click_through(widget: Any) -> bool:
             return False
         ns_window.setIgnoresMouseEvents_(True)
         with contextlib.suppress(Exception):
+            if hasattr(ns_window, "setHidesOnDeactivate_"):
+                ns_window.setHidesOnDeactivate_(False)
+        with contextlib.suppress(Exception):
             ns_window.setHasShadow_(False)
         behavior = (
             int(
@@ -868,6 +1070,9 @@ def _apply_darwin_click_through(widget: Any) -> bool:
         with contextlib.suppress(Exception):
             cur_level = int(ns_window.level())
             ns_window.setLevel_(max(cur_level, floating_level))
+        with contextlib.suppress(Exception):
+            if widget.isVisible() and hasattr(ns_window, "orderFrontRegardless"):
+                ns_window.orderFrontRegardless()
         return True
     except Exception as exc:
         logger.debug("macOS native click-through unavailable: %s", exc)
@@ -971,6 +1176,8 @@ def apply_click_through(widget: Any) -> bool:
 
         widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        if hasattr(Qt.WidgetAttribute, "WA_MacAlwaysShowToolWindow"):
+            widget.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
         required = Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus
         current_flags = widget.windowFlags()
         if (current_flags & required) != required:
@@ -1015,8 +1222,8 @@ def _locate_client_uncached(
 
 
 _cache_lock = threading.Lock()
-_cache_value: dict[str, tuple[float, Rect | None]] = {}
-_client_cache_value: dict[tuple[str, tuple[int, int] | None], tuple[float, Rect | None]] = {}
+_cache_value: dict[tuple[str, int | None, str], tuple[float, Rect | None]] = {}
+_client_cache_value: dict[tuple[str, tuple[int, int] | None, int | None, str], tuple[float, Rect | None]] = {}
 
 
 def get_mtga_window_rect(title: str = "MTGA") -> Rect | None:
@@ -1026,16 +1233,17 @@ def get_mtga_window_rect(title: str = "MTGA") -> Rect | None:
     minimized, or the platform locator (pygetwindow / xwininfo / Quartz)
     is unavailable.
     """
+    key = (title, _configured_target_arena_pid(title), _configured_instance_label(title))
     now = time.monotonic()
     with _cache_lock:
-        cached = _cache_value.get(title)
+        cached = _cache_value.get(key)
         if cached is not None and now - cached[0] < _CACHE_TTL_S:
             return cached[1]
 
     rect = _locate_uncached(title)
 
     with _cache_lock:
-        _cache_value[title] = (time.monotonic(), rect)
+        _cache_value[key] = (time.monotonic(), rect)
     return rect
 
 
@@ -1050,7 +1258,7 @@ def get_mtga_client_rect(
     ``[0.0, 1.0]`` coordinates map cleanly onto the game canvas.
     """
     norm_size = _normalize_screen_size(screen_size)
-    key = (title, norm_size)
+    key = (title, norm_size, _configured_target_arena_pid(title), _configured_instance_label(title))
     now = time.monotonic()
     with _cache_lock:
         cached = _client_cache_value.get(key)
