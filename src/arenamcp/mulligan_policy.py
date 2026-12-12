@@ -921,18 +921,72 @@ def _opening_cards(state, hand):
     return opening_fetches.opening_cards(state, hand, [hand_card(card) for card in hand])
 
 
+def _max_pip_matches(pips: tuple[frozenset[str], ...], lands: list[HandCard]) -> int:
+    """Maximum number of colored pips satisfiable by distinct lands."""
+    match_land: dict[int, int] = {}
+
+    def augment(pip_idx: int, seen: set[int]) -> bool:
+        for land_idx, land in enumerate(lands):
+            if land_idx not in seen and _mulligan_produces(land) & pips[pip_idx]:
+                seen.add(land_idx)
+                if land_idx not in match_land or augment(match_land[land_idx], seen):
+                    match_land[land_idx] = pip_idx
+                    return True
+        return False
+
+    matched = 0
+    for pip_idx in range(len(pips)):
+        if augment(pip_idx, set()):
+            matched += 1
+    return matched
+
+
+def _land_heavy_option_covered(
+    opt_mv: int,
+    opt_pips: tuple[frozenset[str], ...],
+    opening_lands: list[HandCard],
+    effective_keep: int,
+    src_set: frozenset[str],
+) -> bool:
+    """True when ``opening_lands`` can cover this commander cost option within ``effective_keep`` cards."""
+    if not all(pip & src_set for pip in opt_pips):
+        return False
+    if len(opening_lands) < min(opt_mv, effective_keep):
+        return False
+    needed_pips = min(len(opt_pips), effective_keep)
+    if _max_pip_matches(opt_pips, opening_lands) < needed_pips:
+        return False
+    if len(opt_pips) <= effective_keep and any(
+        getattr(land, "fetch_targets", None) is not None for land in opening_lands
+    ):
+        norm_lands = [
+            replace(land, produces=frozenset(COLORS))
+            if getattr(land, "fetches_basic", False) and getattr(land, "fetch_targets", None) is None
+            else land
+            for land in opening_lands
+        ]
+        return opening_fetches.can_pay(opt_pips, min(opt_mv, effective_keep), norm_lands)
+    return True
+
+
 def _land_heavy_commander_status(
     state: dict,
     opening: list[HandCard],
     keep_size: int | None,
 ) -> str:
-    """For land-heavy (>=60% lands) commander decks, classify whether the kept lands cover commander colors.
+    """For land-heavy (>=60% lands) commander decks, classify whether the opening lands cover commander colors.
+
+    Evaluates the full opening hand's usable lands (rather than commander-blind ``best_keep``) so
+    multi-color/utility hands are never falsely flagged as missing a color that is present in hand,
+    while verifying that up to ``keep_size`` kept lands can satisfy every colored pip of a single
+    castable cost option for each colored commander.
 
     Returns ``"covered:<name> (<colors>)"`` when every colored commander in the command zone
-    is castable from the hand's lands (and keeps enough lands after bottoming),
-    ``"missing:<colors>"`` when required commander color(s) are absent, or ``""`` when no
-    colored commander is present.
+    is covered, ``"missing:<colors>"`` when required commander color(s) are absent from all usable
+    lands in the opening hand, or ``""`` when no colored commander is present or coverage is partial.
     """
+    if keep_size is not None and keep_size <= 0:
+        return ""
     try:
         from arenamcp.board_model import our_commanders
     except Exception:
@@ -940,29 +994,32 @@ def _land_heavy_commander_status(
     commanders = [cmd for cmd in our_commanders(state) if hand_card(cmd.card).pips]
     if not commanders:
         return ""
-    kept, _ = best_keep(opening, keep_size or 7)
-    kept_lands = _usable_opening_lands(kept)
-    if not kept_lands:
+    opening_lands = _usable_opening_lands(opening)
+    if not opening_lands:
         return ""
-    src_set = frozenset().union(*(_mulligan_produces(land) for land in kept_lands))
+    effective_keep = len(opening) if keep_size is None else min(keep_size, len(opening))
+    src_set = frozenset().union(*(_mulligan_produces(land) for land in opening_lands))
     covered_names: list[str] = []
     missing_all: list[str] = []
     for cmd in commanders:
         cmd_hc = hand_card(cmd.card)
-        if castable_with(cmd_hc, kept_lands):
+        if any(
+            _land_heavy_option_covered(opt_mv, opt_pips, opening_lands, effective_keep, src_set)
+            for opt_mv, opt_pips in _card_cost_options(cmd_hc)
+        ):
             covered_names.append(cmd.name)
             continue
-        best_unsat: list[str] = []
+        best_unsat: list[str] | None = None
         for _mv, opt_pips in _card_cost_options(cmd_hc):
             unsat = ["/".join(sorted(pip, key=COLORS.find)) for pip in opt_pips if not (pip & src_set)]
-            if not best_unsat or len(unsat) < len(best_unsat):
+            if best_unsat is None or len(unsat) < len(best_unsat):
                 best_unsat = unsat
-        for item in best_unsat:
+        for item in best_unsat or ():
             if item not in missing_all:
                 missing_all.append(item)
     if missing_all:
         return "missing:" + ", ".join(missing_all)
-    if covered_names:
+    if len(covered_names) == len(commanders):
         colors = ", ".join(sorted(src_set, key=COLORS.find))
         return f"covered:{', '.join(covered_names)} ({colors})"
     return ""
@@ -1033,8 +1090,6 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
     unplayable_lands = [card for card in cards if card.is_land and id(card) not in usable_ids]
     keep_size = found.keep_size
     where = {True: "on the play", False: "on the draw", None: "play/draw unknown"}[found.on_play]
-    if keep_size is not None and keep_size <= 4:
-        return "keep", f"keeping {keep_size}: never mulligan to {keep_size - 1}"
     if found.exile_enabler:
         return "keep", f"Mountains cast Laelia and {found.exile_enabler} supplies the exile payoff"
     if found.land_heavy_deck and raw_lands >= 6 and found.land_heavy_commander_status:
@@ -1047,13 +1102,15 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
         if (
             found.land_heavy_commander_status.startswith("missing:")
             and keep_size is not None
-            and keep_size >= 5
+            and keep_size >= 3
         ):
             missing = found.land_heavy_commander_status.split(":", 1)[1]
             return (
                 "mulligan",
                 f"land-heavy commander deck (~{found.deck_land_fraction:.0%} lands): missing required commander color(s) ({missing})",
             )
+    if keep_size is not None and keep_size <= 4:
+        return "keep", f"keeping {keep_size}: never mulligan to {keep_size - 1}"
     kept, _bottom = best_keep(cards, keep_size or 7)
     kept_lands = _usable_opening_lands(kept)
     early, cheap, covered = _plays(kept)
