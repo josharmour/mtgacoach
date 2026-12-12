@@ -97,6 +97,8 @@ class HandCard:
     # reactive ETB exile/destroy rather than proactive board development.
     is_reactive_permanent: bool = False
     etb_sac_requirement: str = ""
+    # Pre-game opening-hand permanent (e.g. Leyline of Resonance): enters for {0} before Turn 1.
+    starts_on_battlefield: bool = False
 
 
 # A spell that can kill or stop a creature: damage it can aim at one (or at
@@ -245,6 +247,10 @@ _BASIC_FETCH_LAND = re.compile(
 )
 
 _OWN_CREATURE_TARGET_RE = re.compile(r"\btarget creature you control\b", re.IGNORECASE)
+_STARTS_ON_BATTLEFIELD_RE = re.compile(
+    r"if this card is in your opening hand,\s*you may begin the game with it on the battlefield",
+    re.IGNORECASE,
+)
 _PUMP_TRICK_RE = re.compile(
     r"\btarget creature\b[^.]*?(?:\bgets? \+|\bgains? "
     r"(?:hexproof|indestructible|flying|lifelink|vigilance|trample|haste|first strike|double strike|deathtouch|menace)\b"
@@ -481,6 +487,7 @@ def hand_card(card: dict) -> HandCard:
         ):
             one_drop_needs_carrier = True
     develops_mana = False if is_land else _develops_mana(text)
+    starts_on_battlefield = (not is_land) and bool(_STARTS_ON_BATTLEFIELD_RE.search(text))
     etb_sac_requirement = ""
     if is_land:
         from arenamcp.play_safety import etb_sacrifice_land_requirement
@@ -511,6 +518,7 @@ def hand_card(card: dict) -> HandCard:
             else _is_reactive_permanent(types, text, makes_carrier=makes_carrier, develops_mana=develops_mana)
         ),
         etb_sac_requirement=etb_sac_requirement,
+        starts_on_battlefield=starts_on_battlefield,
     )
 
 
@@ -567,7 +575,16 @@ def castable_with(card: HandCard, lands: list[HandCard]) -> bool:
     return any(_cost_castable(mv, pips, lands) for mv, pips in _card_cost_options(card))
 
 
-def _card_value(card: HandCard, lands: list[HandCard], copies: int) -> float:
+def _card_value(card: HandCard, lands: list[HandCard], copies: int, *, opening_hand: bool = True) -> float:
+    if opening_hand and card.starts_on_battlefield:
+        # Pre-game opening-hand permanents (e.g. Leylines) enter for {0} before Turn 1
+        # and should not be penalized as uncastable 4-drops (only in opening hands, not mid-game discards).
+        value = 2.5
+        if card.rarity in ("rare", "mythic"):
+            value += 1.0
+        if copies >= 2:
+            value -= 0.5
+        return value
     count = len(lands)
     value = 1.0
     if card.mana_value <= 2:
@@ -653,7 +670,12 @@ def _usable_opening_lands(cards: list[HandCard]) -> list[HandCard]:
     return [land for land in all_lands if id(land) in usable_ids]
 
 
-def hand_score(kept: list[HandCard], land_values: tuple[float, ...] = _LAND_VALUES) -> float:
+def hand_score(
+    kept: list[HandCard],
+    land_values: tuple[float, ...] = _LAND_VALUES,
+    *,
+    opening_hand: bool = True,
+) -> float:
     lands = _usable_opening_lands(kept)
     score = sum(land_values[index] for index in range(min(len(lands), len(land_values))))
     carrier = any(card.makes_carrier and card.mana_value <= 3 and castable_with(card, lands) for card in kept)
@@ -661,7 +683,7 @@ def hand_score(kept: list[HandCard], land_values: tuple[float, ...] = _LAND_VALU
     for card in kept:
         if card.is_land:
             continue
-        value = _card_value(card, lands, seen[card.name])
+        value = _card_value(card, lands, seen[card.name], opening_hand=opening_hand)
         score += min(value, 1.0) if card.needs_carrier and not carrier else value
         seen[card.name] += 1
     return score
@@ -1045,6 +1067,38 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
         next_bottom = max(0, (found.mulligans or 0) + 1 - max(0, found.free_mulligans))
         next_keep = max(0, len(cards) - next_bottom)
         if usable_lands <= 1:
+            if usable_lands == 1 and not unplayable_lands:
+                # Require a genuine Turn-1 creature face (exclude 2-MV Adventure creatures like Callous Sell-Sword // Burn Together).
+                one_drop_creatures = [
+                    c
+                    for c in kept
+                    if not c.is_land
+                    and not c.starts_on_battlefield
+                    and c.makes_carrier
+                    and not c.one_drop_needs_carrier
+                    and c.mana_value <= 1
+                    and _cost_castable(c.mana_value, c.pips, kept_lands)
+                ]
+                one_drop_playable = [
+                    c
+                    for c in kept
+                    if not c.is_land
+                    and not c.starts_on_battlefield
+                    and any(
+                        mv <= 1 and _cost_castable(mv, pips, kept_lands) for mv, pips in _card_cost_options(c)
+                    )
+                ]
+                has_free_leyline = any(c.starts_on_battlefield for c in kept)
+                non_leyline_spells = [c for c in kept if not c.is_land and not c.starts_on_battlefield]
+                all_low_curve = bool(non_leyline_spells) and all(
+                    c.mana_value <= 2 for c in non_leyline_spells
+                )
+                if (
+                    one_drop_creatures
+                    and all_low_curve
+                    and ((has_free_leyline and len(one_drop_playable) >= 2) or len(one_drop_playable) >= 4)
+                ):
+                    return None
             if unplayable_lands:
                 return (
                     "mulligan",
@@ -1152,7 +1206,7 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                     )
                 )
             ]
-            nonlands = [card for card in kept if not card.is_land]
+            nonlands = [card for card in kept if not card.is_land and not card.starts_on_battlefield]
             avg_nonland_mv = (
                 sum(float(card.mana_value) for card in nonlands) / len(nonlands) if nonlands else 99.0
             )
@@ -1264,6 +1318,8 @@ def mulligan_fallback_choice(found: MulliganSituation) -> tuple[str, str]:
 
 
 def _turn_note(card: HandCard, lands: list[HandCard]) -> str:
+    if card.starts_on_battlefield:
+        return "free pre-game placement on the battlefield from opening hand (0 mana)"
     if castable_with(card, lands):
         return f"castable turn {max(1, card.mana_value)} with these lands"
     if not colors_reachable(card, lands):
@@ -1460,12 +1516,27 @@ def describe(
             deck_size_total = 100 if found.free_mulligans > 0 else 60
         rem_lib = max(1, deck_size_total - len(found.cards))
         draws_by_t3 = 3 if found.on_play is False else 2
-        if deck_size_total >= 90:
-            est_deck_lands = 40
-        elif deck_size_total <= 45:
-            est_deck_lands = 17
-        else:
-            est_deck_lands = 23
+        est_deck_lands = None
+        if deck_cards and len(deck_cards) >= 35:
+            dict_cards = [c for c in deck_cards if isinstance(c, dict)]
+            if len(dict_cards) >= 35:
+                land_cnt = sum(1 for c in dict_cards if _is_front_face_land_meta(c))
+                if land_cnt > 0:
+                    est_deck_lands = land_cnt
+            else:
+                # Live state["deck_cards"] stores int grp_ids resolved via state["deck_catalog"].
+                frac = _deck_land_fraction(
+                    state, [c for c in (state.get("hand") or []) if isinstance(c, dict)]
+                )
+                if frac > 0.0:
+                    est_deck_lands = round(frac * len(deck_cards))
+        if est_deck_lands is None:
+            if deck_size_total >= 90:
+                est_deck_lands = 40
+            elif deck_size_total <= 45:
+                est_deck_lands = 17
+            else:
+                est_deck_lands = 23
         rem_lands = max(0, est_deck_lands - len(lands))
         if len(lands) <= 3:
             p_land = _hypergeom_at_least_one(rem_lib, rem_lands, draws_by_t3)
@@ -1626,7 +1697,7 @@ def hand_loss_choice(state: dict, instance_ids: list[int], count: int) -> list[i
         lost = {options[i].instance_id for i in gone}
         kept = [card for card in hand if card.instance_id not in lost]
         key = (
-            round(hand_score(kept + lands_in_play), 6),
+            round(hand_score(kept + lands_in_play, opening_hand=False), 6),
             len({card.name for card in kept}),
             sum(card.role for card in kept),
             -sum(card.mana_value for card in kept),
