@@ -2458,7 +2458,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                     "!!! DECISION: ORDER TRIGGERED ABILITIES !!!",
                     "Order: resolve most impactful trigger last (it resolves first)",
                 ],
-                "select_n_group": lambda ctx: ["!!! DECISION: SELECT FROM GROUP !!!"],
+                "select_n_group": None,  # Handled below with pile details and polarity
                 "select_from_groups": lambda ctx: ["!!! DECISION: SELECT FROM GROUPS !!!"],
                 "search_from_groups": lambda ctx: ["!!! DECISION: SEARCH FROM GROUPS !!!"],
                 "gather": lambda ctx: ["!!! DECISION: GATHER !!!"],
@@ -2491,6 +2491,72 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                     for choice in decision_context["zone_choices"]
                 ]
                 lines.append(f"Options: {', '.join(labels)}")
+            elif dec_type == "select_n_group":
+                source = decision_context.get("source_card") or "an effect"
+                oracle = self._clean_oracle_for_prompt(
+                    self._remove_reminder_text(
+                        str(
+                            decision_context.get("source_oracle_text")
+                            or decision_context.get("source_card_oracle_text")
+                            or ""
+                        )
+                    )
+                ).strip()
+                prompt_text_str = str(decision_context.get("prompt_text") or "").strip()
+                lines.append(f"!!! DECISION: CHOOSE A PILE for {source} !!!")
+                if prompt_text_str:
+                    lines.append(f"Prompt: {prompt_text_str}")
+                if oracle:
+                    lines.append(f"Source text: {oracle}")
+                oracle_l = oracle.lower()
+                prompt_l = prompt_text_str.lower()
+                piles_list = [p for p in (decision_context.get("piles") or []) if isinstance(p, dict)]
+                all_facedown = bool(piles_list) and all(bool(p.get("is_facedown")) for p in piles_list)
+                if "opponent's hand" in prompt_l or ("opponent" in prompt_l and "hand" in prompt_l):
+                    lines.append(
+                        "Polarity: Opponent receives the pile you choose — pick the WEAKER pile for them."
+                    )
+                elif (
+                    "turn face up" in prompt_l
+                    or ("turn" in prompt_l and "face up" in prompt_l)
+                    or (all_facedown and "turn a pile of your choice face up" in oracle_l)
+                ):
+                    lines.append("Polarity: Choose which pile to turn face up.")
+                elif "sacrifice" in oracle_l and "pile" in oracle_l:
+                    if re.search(
+                        r"\b(?:they|each opponent|that opponent|an opponent)\s+sacrifices?\b"
+                        r"|\byou choose one of their piles\b",
+                        oracle_l,
+                    ):
+                        lines.append(
+                            "Polarity: Opponent sacrifices the chosen pile — pick the pile that hurts them most."
+                        )
+                    else:
+                        lines.append(
+                            "Polarity: You SACRIFICE the chosen pile (you KEEP the other pile) — pick the pile you can most afford to lose."
+                        )
+                elif re.search(
+                    r"\b(?:an opponent|defending player|that opponent|target opponent)\s+"
+                    r"chooses one of (?:those|the) piles\.\s*"
+                    r"(?:put that pile into (?:your|their|its owner's) graveyard|exile that pile)\b",
+                    oracle_l,
+                ):
+                    lines.append(
+                        "Polarity: Opponent LOSES the chosen pile (goes to graveyard/exile; opponent gets the other pile) — pick the STRONGER pile to deny."
+                    )
+                elif re.search(
+                    r"\b(?:an opponent|defending player|that opponent|target opponent)\s+"
+                    r"chooses one of (?:those|the) piles\b",
+                    oracle_l,
+                ):
+                    lines.append(
+                        "Polarity: Opponent receives the pile you choose — pick the WEAKER pile for them."
+                    )
+                else:
+                    lines.append("Polarity: You KEEP the chosen pile — pick the stronger pile.")
+                for pile in piles_list:
+                    if pile.get("label"):
+                        lines.append(f"  - {pile['label']}")
             elif dec_type in _simple and _simple[dec_type] is not None:
                 lines.extend(_simple[dec_type](decision_context))
             elif dec_type == "casting_time_options":

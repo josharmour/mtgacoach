@@ -632,9 +632,111 @@ def _handle_decision_message(game_state: "GameState", msg_type: str, msg: dict) 
         return False
 
     elif msg_type == "GREMessageType_SelectNGroupReq":
-        _set_simple_decision(
-            game_state, "Select from Group", "select_n_group", dict(msg.get("selectNGroupReq", {}))
-        )
+        req = dict(msg.get("selectNGroupReq", {}))
+        source_id = _coerce_int(req.get("sourceId", 0), 0)
+        prompt = msg.get("prompt") if isinstance(msg.get("prompt"), dict) else None
+        source_ctx = _resolve_request_source_context(game_state, source_id)
+        if not source_ctx.get("source_card") and prompt:
+            for param in prompt.get("parameters") or []:
+                if isinstance(param, dict) and str(param.get("parameterName") or "") == "CardId":
+                    card_id = _coerce_int(param.get("numberValue", 0), 0)
+                    if card_id > 0:
+                        fallback_ctx = _resolve_request_source_context(game_state, card_id)
+                        if fallback_ctx:
+                            source_ctx = {**fallback_ctx, **source_ctx}
+                            if not source_ctx.get("source_card") and fallback_ctx.get("source_card"):
+                                source_ctx["source_card"] = fallback_ctx["source_card"]
+                            if not source_ctx.get("source_oracle_text") and fallback_ctx.get(
+                                "source_oracle_text"
+                            ):
+                                source_ctx["source_oracle_text"] = fallback_ctx["source_oracle_text"]
+                        break
+
+        piles: list[dict[str, Any]] = []
+        for idx, raw_group in enumerate(req.get("groups") or []):
+            if not isinstance(raw_group, dict):
+                continue
+            gid = _coerce_int(raw_group.get("groupId", 0), 0)
+            ids = [_coerce_int(i, 0) for i in (raw_group.get("ids") or []) if _coerce_int(i, 0) > 0]
+            is_facedown = bool(raw_group.get("isFacedown"))
+            names: list[str] = []
+            for iid in ids:
+                obj = game_state.game_objects.get(iid)
+                name = game_state._resolve_object_display_name(obj) if obj is not None else ""
+                if name and not name.startswith("Card #") and not name.startswith("Unknown"):
+                    names.append(name)
+            if not ids:
+                pile_label = f"Pile {idx + 1} (empty — 0 cards)"
+            elif is_facedown and not names:
+                noun = "card" if len(ids) == 1 else "cards"
+                pile_label = f"Pile {idx + 1} ({len(ids)} face-down {noun})"
+            else:
+                counts: dict[str, int] = {}
+                for name in names:
+                    counts[name] = counts.get(name, 0) + 1
+                unknown_count = len(ids) - len(names)
+                if unknown_count > 0:
+                    key = "face-down card" if is_facedown else "unknown card"
+                    counts[key] = counts.get(key, 0) + unknown_count
+                summary = ", ".join(f"{n}x {k}" if n > 1 else k for k, n in counts.items())
+                noun = "card" if len(ids) == 1 else "cards"
+                pile_label = f"Pile {idx + 1} ({len(ids)} {noun}): {summary}"
+            piles.append(
+                {
+                    "group_id": gid,
+                    "ids": ids,
+                    "is_facedown": is_facedown,
+                    "names": names,
+                    "label": pile_label,
+                }
+            )
+
+        raw_min = req.get("minSel")
+        raw_max = req.get("maxSel")
+        if raw_min is None and raw_max is None:
+            min_sel, max_sel = 1, 1
+        elif raw_min is None:
+            min_sel, max_sel = 0, max(_coerce_int(raw_max, 1), 1)
+        elif raw_max is None:
+            min_sel = max(_coerce_int(raw_min, 0), 0)
+            max_sel = max(min_sel, 1)
+        else:
+            min_sel = max(_coerce_int(raw_min, 0), 0)
+            max_sel = max(_coerce_int(raw_max, min_sel), min_sel)
+
+        prompt_rendered = ""
+        if prompt:
+            try:
+                from arenamcp import arena_prompts
+
+                prompt_rendered = arena_prompts.prompt_text(
+                    prompt,
+                    lambda iid: _decision_source_name(game_state, iid),
+                )
+            except Exception:
+                prompt_rendered = ""
+
+        source_card = str(source_ctx.get("source_card") or "")
+        label = f"Choose a Pile ({source_card})" if source_card else "Select from Group"
+        logger.info(f"Captured Decision: {label}")
+        game_state.pending_decision = label
+        game_state.decision_seat_id = game_state.local_seat_id
+        game_state.decision_timestamp = _time.time()
+        ctx: dict[str, Any] = {
+            "type": "select_n_group",
+            "source_id": source_id,
+            "source_card": source_card,
+            "min_select": min_sel,
+            "max_select": max_sel,
+            "piles": piles,
+            "raw": req,
+            **source_ctx,
+        }
+        if prompt:
+            ctx["prompt"] = prompt
+        if prompt_rendered:
+            ctx["prompt_text"] = prompt_rendered
+        game_state.decision_context = ctx
         return False
 
     elif msg_type == "GREMessageType_SelectFromGroupsReq":
@@ -1557,6 +1659,9 @@ _DECISION_RESPONSE_TYPES = frozenset(
         "GREMessageType_SelectTargetsResp",
         "GREMessageType_SubmitTargetsResp",
         "GREMessageType_SelectNResp",
+        "GREMessageType_SelectNGroupResp",
+        "GREMessageType_SelectFromGroupsResp",
+        "GREMessageType_SearchFromGroupsResp",
         "GREMessageType_GroupOptionResp",
         "GREMessageType_GroupResp",
         "GREMessageType_OptionalActionResp",

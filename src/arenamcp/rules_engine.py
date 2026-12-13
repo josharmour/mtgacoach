@@ -1250,7 +1250,16 @@ class RulesEngine:
         if dec_type == "order_triggers":
             return ["Order triggered abilities", "Done"]
 
-        if dec_type in ("select_n_group", "select_from_groups", "search_from_groups", "gather"):
+        if dec_type == "select_n_group":
+            piles = decision_context.get("piles") or []
+            labels = [
+                f"Choose {pile['label']}" for pile in piles if isinstance(pile, dict) and pile.get("label")
+            ]
+            if labels:
+                return labels
+            return ["Select from options", "Done"]
+
+        if dec_type in ("select_from_groups", "search_from_groups", "gather"):
             return ["Select from options", "Done"]
 
         if dec_type == "choose_basic_land_type":
