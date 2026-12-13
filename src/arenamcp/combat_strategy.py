@@ -1,5 +1,6 @@
 """Bounded joint attack-recipient and defending-block assignment search."""
 
+import inspect
 import json
 import logging
 import math
@@ -12,7 +13,11 @@ from typing import Any
 
 from arenamcp import combat_solver
 from arenamcp.big_board import BIG_ATTACK_MENU
-from arenamcp.combat_hit import loses_on_combat_hit
+from arenamcp.combat_hit import (
+    TriggerKillLine,
+    combat_damage_trigger_kill,
+    loses_on_combat_hit,
+)
 from arenamcp.combat_keywords import (
     annotate_cant_be_blocked,
     attached_combat_limits,
@@ -127,7 +132,19 @@ def combat_choice(state: dict, *, budget: int = 20000, deadline_s: float = 0.7) 
         return None
     # Board-granted "can't be blocked" (Tetsuko Umezawa) must reach _can_block.
     annotate_cant_be_blocked(state.get("battlefield"))
-    relevant = {key: state.get(key) for key in ("players", "battlefield", "decision_context", "turn")}
+    relevant = {
+        key: state.get(key)
+        for key in (
+            "players",
+            "battlefield",
+            "decision_context",
+            "turn",
+            "annotations",
+            "persistent_annotations",
+            "persistentAnnotations",
+            "stack",
+        )
+    }
     # Alternate-loss clocks live in ``zones`` (#247): without them a milled
     # library or a fresh poison count reuses the previous board's answer.
     zones = state.get("zones") or {}
@@ -289,6 +306,14 @@ def _search(state: dict, raw: list[dict], budget: int, deadline_s: float) -> Com
     from arenamcp.line_search_moves import life_gain_prevented
 
     gain_allowed = not life_gain_prevented(battlefield, local_id, opponent_id)
+    from arenamcp.combat_protection import damage_to_player_prevented
+
+    _dtpp_params = inspect.signature(damage_to_player_prevented).parameters
+    _dtpp_kwargs: dict[str, Any] = {"confirmed_only": True} if "confirmed_only" in _dtpp_params else {}
+    player_dmg_prevented_by_id: dict[int, bool] = {
+        card["instance_id"]: damage_to_player_prevented(state, opponent_id, source=card, **_dtpp_kwargs)
+        for card in candidates
+    }
     started = time.monotonic()
     remaining = budget
     best = None
@@ -300,6 +325,53 @@ def _search(state: dict, raw: list[dict], budget: int, deadline_s: float) -> Com
     ]
     blockable = set().union(*blockable_by)
     clean = [i for i, card in enumerate(candidates) if card["instance_id"] not in blockable]
+    has_evasive_clock = any(
+        _is_int(candidates[i].get("power")) and int(candidates[i]["power"]) > 0 for i in clean
+    )
+    our_open_mana = _untapped_mana(state, local)
+    # Precompute live material values and combat-damage trigger kills once before the
+    # combinatorial search loops so regex/ability-loss scans never repeat per block assignment.
+    live_material_by_id: dict[int, float] = {}
+    for card in theirs:
+        iid = card.get("instance_id")
+        if iid is not None:
+            live_material_by_id[iid] = _live_material(card, battlefield) * (
+                0.6 if iid in opp_commanders else 1.0
+            )
+    for card in yours:
+        iid = card.get("instance_id")
+        if iid is not None:
+            live_material_by_id[iid] = float(
+                _live_material(card, battlefield, evasive_clock=has_evasive_clock, is_ours=True)
+            )
+    trigger_kill_table: dict[tuple[int, int], TriggerKillLine | None] = {}
+    for blocker, eligible in zip(blockers, blockable_by, strict=True):
+        blk_id = blocker["instance_id"]
+        for attacker in candidates:
+            atk_id = attacker["instance_id"]
+            if atk_id in eligible:
+                trigger_kill_table[(atk_id, blk_id)] = combat_damage_trigger_kill(
+                    attacker, blocker, battlefield, available_mana=our_open_mana
+                )
+    # Local read-only memo tables scoped to this single immutable board snapshot:
+    # avoids repeated _cards_key/deepcopy overhead across thousands of block permutations.
+    resolve_cache: dict[tuple[int, tuple[int, ...]], Any] = {}
+    response_cache: dict[tuple[tuple[int, ...], tuple[int, ...], int], Any] = {}
+    defend_eligible_yours = [
+        card for card in yours if not card.get("is_tapped") and not leaves_at_our_end_step(card)
+    ]
+    can_attack_next_by_died = {
+        died_flag: {
+            card["instance_id"] for card in theirs if can_attack_next_turn(card, creature_died=died_flag)
+        }
+        for died_flag in (None, True)
+    }
+    has_vigilance_ids = {card["instance_id"] for card in defend_eligible_yours if _has(card, "vigilance")}
+    has_survival_ids = {
+        card["instance_id"] for card in candidates if _has_survival(card) and not _has(card, "vigilance")
+    }
+    has_menace_ids = {card["instance_id"] for card in candidates if _has(card, "menace")}
+    has_lifelink_ids = {card["instance_id"] for card in candidates if _has(card, "lifelink")}
 
     def player_loses(damage: int, poison: int, mill: int, ends_game: bool) -> bool:
         return damage >= opponent_life or ends_game or _finishes(their_loss, their_loss.hit(poison, mill))
@@ -399,7 +471,10 @@ def _search(state: dict, raw: list[dict], budget: int, deadline_s: float) -> Com
                 break
             remaining -= 1
             counts = Counter(identity for identity in blocks if identity is not None)
-            if any(_has(card, "menace") and counts[card["instance_id"]] == 1 for card in attacking):
+            if any(
+                card["instance_id"] in has_menace_ids and counts[card["instance_id"]] == 1
+                for card in attacking
+            ):
                 continue
             damage = Counter()
             poison_given = 0
@@ -407,45 +482,67 @@ def _search(state: dict, raw: list[dict], budget: int, deadline_s: float) -> Com
             attack_life_gain = 0
             ends_game = False
             dead_attackers, dead_blockers = set(), set()
+            open_mana_left = our_open_mana
             for attacker in attacking:
+                atk_id = attacker["instance_id"]
                 assigned = [
-                    blocker
-                    for blocker, identity in zip(blockers, blocks, strict=True)
-                    if identity == attacker["instance_id"]
+                    blocker for blocker, identity in zip(blockers, blocks, strict=True) if identity == atk_id
                 ]
-                outcome = _resolve_attacker(attacker, assigned)
+                res_key = (atk_id, tuple(b["instance_id"] for b in assigned))
+                outcome = resolve_cache.get(res_key)
+                if outcome is None:
+                    outcome = _resolve_attacker(attacker, assigned)
+                    resolve_cache[res_key] = outcome
                 if gain_allowed:
                     attack_life_gain += outcome.life_gained
-                recipient = recipient_key(mapping[attacker["instance_id"]])
-                damage[recipient] += outcome.damage_through
-                if recipient == ("player", opponent_id):
-                    poison_given += outcome.poison_given
-                    cards_milled += outcome.cards_milled
-                    ends_game |= outcome.player_loses
+                recipient = recipient_key(mapping[atk_id])
+                if recipient == ("player", opponent_id) and player_dmg_prevented_by_id.get(atk_id, False):
+                    if gain_allowed and atk_id in has_lifelink_ids and outcome.damage_through > 0:
+                        attack_life_gain -= outcome.damage_through
+                else:
+                    damage[recipient] += outcome.damage_through
+                    if recipient == ("player", opponent_id):
+                        poison_given += outcome.poison_given
+                        cards_milled += outcome.cards_milled
+                        ends_game |= outcome.player_loses
                 if outcome.attacker_died:
-                    dead_attackers.add(attacker["instance_id"])
+                    dead_attackers.add(atk_id)
                 dead_blockers.update(card["instance_id"] for card in outcome.blockers_died)
+                if len(assigned) == 1 and not outcome.blockers_died:
+                    blk_id = assigned[0]["instance_id"]
+                    trigger_kill = trigger_kill_table.get((atk_id, blk_id))
+                    if trigger_kill is not None and trigger_kill.mana_spent <= open_mana_left:
+                        dead_blockers.add(blk_id)
+                        open_mana_left -= trigger_kill.mana_spent
             # Fleeting Effigy returns to hand at our end step: no blocker next
             # turn, so its attack is free (2026-10-19 T10, match 92c09c7a).
             defenders = [
                 card
-                for card in yours
-                if not card.get("is_tapped")
-                and card["instance_id"] not in dead_attackers
+                for card in defend_eligible_yours
+                if card["instance_id"] not in dead_attackers
                 and card["instance_id"] not in payment.tapped_creatures
-                and (card["instance_id"] not in mapping or _has(card, "vigilance"))
-                and not leaves_at_our_end_step(card)
+                and (card["instance_id"] not in mapping or card["instance_id"] in has_vigilance_ids)
             ]
             died = True if (dead_attackers or dead_blockers) else None
+            can_crack_ids = can_attack_next_by_died[died]
             survivors = [
                 card
                 for card in theirs
-                if card["instance_id"] not in dead_blockers and can_attack_next_turn(card, creature_died=died)
+                if card["instance_id"] not in dead_blockers and card["instance_id"] in can_crack_ids
             ]
             life_after_attack = your_life + attack_life_gain
-            response = guarded_block_plan(
-                survivors, defenders, life_after_attack, max_options=2000, defender=our_loss
+            resp_key = (
+                tuple(card["instance_id"] for card in survivors),
+                tuple(card["instance_id"] for card in defenders),
+                life_after_attack,
             )
+            if resp_key in response_cache:
+                response = response_cache[resp_key]
+            else:
+                response = guarded_block_plan(
+                    survivors, defenders, life_after_attack, max_options=2000, defender=our_loss
+                )
+                response_cache[resp_key] = response
             crackback = response.damage_through if response else 0
             block_life_gain = response.blocker_life_gained if response and gain_allowed else 0
             net_counterattack = crackback - block_life_gain
@@ -469,10 +566,9 @@ def _search(state: dict, raw: list[dict], budget: int, deadline_s: float) -> Com
             # staying permanently gone, so trading into it is worth less
             # material credit than permanently removing a non-commander card
             # (2026-11-22 match 639f4fba T15: Titan of Industry into Aerid).
-            material = sum(
-                _material(cards[identity]) * (0.6 if identity in opp_commanders else 1.0)
-                for identity in dead_blockers
-            ) - sum(_material(cards[identity]) for identity in dead_attackers)
+            material = sum(live_material_by_id.get(identity, 0.0) for identity in dead_blockers) - sum(
+                live_material_by_id.get(identity, 0.0) for identity in dead_attackers
+            )
             # A clean/favorable forced trade (dead_blockers non-empty, material >= 0) carries
             # initiative value: opponent must either trade equal/better material or take face damage.
             # Keep the conservative face-damage weight (5) when throwing away an attacker for zero
@@ -481,9 +577,7 @@ def _search(state: dict, raw: list[dict], budget: int, deadline_s: float) -> Com
             survival_tap_bonus = sum(
                 0.3
                 for card in attacking
-                if card["instance_id"] not in dead_attackers
-                and _has_survival(card)
-                and not _has(card, "vigilance")
+                if card["instance_id"] not in dead_attackers and card["instance_id"] in has_survival_ids
             )
             dmg_weight = 5 if (dead_attackers and not dead_blockers) else 10
             score = (
@@ -556,6 +650,15 @@ def _search(state: dict, raw: list[dict], budget: int, deadline_s: float) -> Com
             if identity in cards
         ):
             best.explanation += " Attacking taps Survival creatures to trigger Survival in Main 2."
+        trigger_notes = [
+            kill.advisory
+            for identity in best.assignments
+            if identity in cards
+            for blocker in blockers
+            if (kill := trigger_kill_table.get((identity, blocker["instance_id"]))) is not None
+        ]
+        if trigger_notes:
+            best.explanation += " " + trigger_notes[0]
     return best
 
 
@@ -1246,6 +1349,8 @@ def _answers(
     if not outcome.attacker_died or outcome.damage_through != 0:
         return False
     if not outcome.blockers_died:
+        if len(group) == 1 and combat_damage_trigger_kill(attacker, group[0], battlefield) is not None:
+            return False
         return True
     if _TRADE_INTENT_RE.search(strategy_text or ""):
         return False
@@ -1832,6 +1937,11 @@ def _attacker_rules_notes(state: dict, identities: list[int]) -> str:
             "Passing without attacking will NOT trigger Survival; attacking (when it survives) is how you "
             "tap it to trigger Survival (do not force suicide into lethal blockers)."
         )
+    for advisory in combat_damage_trigger_advisories(state, identities):
+        notes.append(f"- COMBAT-DAMAGE TRIGGER FINISHER: {advisory}")
+    for kill in evasive_planeswalker_kills(state):
+        if kill.attacker_id in identities:
+            notes.append(f"- ON-BOARD EVASIVE WALKER KILL: {kill.advisory}")
     if not notes:
         return ""
     return "\nATTACKER KEYWORD / TRIGGER RULES:\n" + "\n".join(notes)
@@ -1871,6 +1981,11 @@ def losing_attack_prompt(state: dict, context: dict) -> str:
     rules = _attacker_rules_notes(state, identities)
     if rules:
         blocks.append(rules)
+    from arenamcp.combat_protection import protected_player_combat_warning
+
+    ring_warning = protected_player_combat_warning(state)
+    if ring_warning:
+        blocks.append("\nPLAYER PROTECTION:\n" + ring_warning)
     return "\n".join(blocks)
 
 
@@ -2254,6 +2369,26 @@ def losing_attackers(
             trade = _trade_note(attacker, blockers)
             if trade:
                 logger.info("Losing-attack guard: keeping %s: %s", attacker.get("name") or "attacker", trade)
+    if not all_in and blockers and remaining:
+        evasive_present = any(
+            _is_int(card.get("power"))
+            and int(card["power"]) > 0
+            and not any(_can_block(card, blk) for blk in blockers)
+            for card in remaining
+        )
+        if evasive_present:
+            for attacker in list(remaining):
+                identity = attacker["instance_id"]
+                if identity in forced or identity in walker_kills or identity in losing:
+                    continue
+                roles = set(live_engine_roles(attacker, battlefield))
+                if not (roles & {"hatebear", "target_engine"}):
+                    continue
+                if not any(_can_block(attacker, blk) for blk in blockers):
+                    continue
+                reason = _hatebear_unfavorable_trade_reason(attacker, blockers, battlefield)
+                if reason:
+                    losing[identity] = reason
     return losing
 
 
@@ -3978,3 +4113,1046 @@ def free_blocks(state: dict, pending: dict | None = None) -> dict[int, tuple[int
             f"kills it and survives{leaves if dies_anyway(attacker) else ''}",
         )
     return found
+
+
+# --- Live-stat / ability-loss valuation, hatebear preservation, indirect
+# enchantment removal, evasive walker kills, direct-damage reach, and
+# post-blockers patience ------------------------------------------------------
+
+_TRANSFORM_SUBTYPES = frozenset(
+    {
+        "elk",
+        "frog",
+        "toy",
+        "insect",
+        "treefolk",
+        "fish",
+        "ape",
+        "elephant",
+        "legitimate businessperson",
+    }
+)
+_LOSES_ALL_ABILITIES_RE = re.compile(r"\bloses all abilities\b", re.IGNORECASE)
+_GLOBAL_LOSE_ABILITIES_RE = re.compile(
+    r"(?:^|\n|\.\s*)(?:all\s+)?creatures\s+lose\s+all\s+abilities\b",
+    re.IGNORECASE,
+)
+_ABILITY_TRIGGER_PREFIX_RE = re.compile(
+    r"^\s*(?:when|whenever|at the beginning|if)\b",
+    re.IGNORECASE,
+)
+_HATEBEAR_RE = re.compile(
+    r"(?:each opponent|opponents|players) can't draw more than one card"
+    r"|(?:noncreature )?spells (?:your opponents cast )?cost \{[^}]+\} more to cast"
+    r"|(?:each player|opponents?) can't cast more than one spell"
+    r"|opponents? can't search librar"
+    r"|opponents? can't cast spells from anywhere other than"
+    r"|activated abilities of artifacts can't be activated"
+    r"|whenever an opponent draws a card,\s*(?:that player loses|they lose)",
+    re.IGNORECASE,
+)
+_TARGET_ENGINE_RE = re.compile(
+    r"whenever (?:this creature|a creature you control|you or a permanent you control) "
+    r"becomes the target of a spell or ability",
+    re.IGNORECASE,
+)
+_DRAW_ENGINE_RE = re.compile(
+    r"whenever [^.\n]*?\b(?:you may )?draw a card\b"
+    r"|whenever you discard (?:a|one or more) cards?,\s*exile the top card"
+    r"|at the beginning of your upkeep,\s*(?:draw a card|reveal the top card)"
+    r"|you may play lands from the top of your library",
+    re.IGNORECASE,
+)
+_SCALING_THREAT_RE = re.compile(
+    r"\blevel up\s*\{|:\s*put (?:a|an|one|\d+) \+1/\+1 counters? on (?:this creature|it|~)",
+    re.IGNORECASE,
+)
+_EXALTED_RE = re.compile(r"\bexalted\b", re.IGNORECASE)
+_EVASIVE_PROTECTIVE_KWS = ("flying", "menace", "indestructible", "hexproof", "protection")
+
+
+def _live_pt(card: dict) -> tuple[int, int]:
+    """Return live modified (power, toughness), falling back to current power/toughness."""
+    raw_p = card.get("modified_power") if _is_int(card.get("modified_power")) else card.get("power")
+    raw_t = (
+        card.get("modified_toughness") if _is_int(card.get("modified_toughness")) else card.get("toughness")
+    )
+    power = int(raw_p) if _is_int(raw_p) else 0
+    toughness = int(raw_t) if _is_int(raw_t) else 0
+    return power, toughness
+
+
+def _perm_self_stripped(perm: dict) -> bool:
+    """True when ``perm`` itself directly lost all abilities (non-recursive)."""
+    if perm.get("lost_all_abilities") or perm.get("abilities_removed"):
+        return True
+    removed = perm.get("removed_abilities")
+    if removed:
+        tokens = {str(item).strip().lower() for item in removed}
+        if tokens & {"all", "all abilities", "*"}:
+            return True
+    return False
+
+
+def _has_static_ability_loss_line(rules: str, pattern: re.Pattern[str]) -> bool:
+    """True when ``pattern`` matches a standalone static ability line (not activated or triggered)."""
+    for raw_line in rules.splitlines():
+        line = raw_line.strip().strip('"“”')
+        if not line or ":" in line or _ABILITY_TRIGGER_PREFIX_RE.match(line):
+            continue
+        if pattern.search(line):
+            return True
+    return False
+
+
+def has_lost_all_abilities(card: dict, battlefield: list[dict] | None = None) -> bool:
+    """True when live game state or an active battlefield effect stripped ``card``'s abilities."""
+    if not isinstance(card, dict):
+        return False
+    if _perm_self_stripped(card):
+        return True
+    has_printed_text = bool((card.get("oracle_text") or "").strip())
+    if (
+        "ability_grp_ids" in card
+        and not card.get("ability_grp_ids")
+        and not card.get("granted_abilities")
+        and not card.get("keywords")
+        and not card.get("native_abilities_incomplete")
+        and has_printed_text
+    ):
+        return True
+    # Detect live subtype transformations (e.g. Elk/Frog/Toy overrides) when empty ability_grp_ids was omitted.
+    raw_subtypes = [str(s).strip().lower() for s in (card.get("subtypes") or ()) if str(s).strip()]
+    printed_type_line = str(card.get("type_line") or "").lower()
+    if (
+        raw_subtypes
+        and all(sub in _TRANSFORM_SUBTYPES and sub not in printed_type_line for sub in raw_subtypes)
+        and not card.get("keywords")
+        and not card.get("ability_grp_ids")
+        and not card.get("granted_abilities")
+        and (
+            card.get("modified_power") is not None
+            or card.get("modified_toughness") is not None
+            or bool(card.get("modified_types"))
+            or bool(card.get("modified_name"))
+        )
+    ):
+        return True
+    if battlefield:
+        host_id = card.get("instance_id")
+        card_is_creature = is_creature_now(card)
+        for perm in battlefield:
+            if (
+                not isinstance(perm, dict)
+                or perm is card
+                or perm.get("is_phased_out")
+                or _perm_self_stripped(perm)
+            ):
+                continue
+            rules = _rules_text(perm)
+            if not rules:
+                continue
+            if card_is_creature and _has_static_ability_loss_line(rules, _GLOBAL_LOSE_ABILITIES_RE):
+                return True
+            att_id = perm.get("attached_to_id")
+            if att_id is None:
+                att_id = perm.get("parent_instance_id")
+            if (
+                host_id is not None
+                and att_id == host_id
+                and _has_static_ability_loss_line(rules, _LOSES_ALL_ABILITIES_RE)
+            ):
+                return True
+    return False
+
+
+def live_engine_roles(card: dict, battlefield: list[dict] | None = None) -> tuple[str, ...]:
+    """Return active ongoing engine/hatebear roles from live rules text (empty if abilities stripped)."""
+    if has_lost_all_abilities(card, battlefield):
+        return ()
+    text = _rules_text(card)
+    roles: set[str] = set(combat_solver.combat_resource_roles(card))
+    if _HATEBEAR_RE.search(text):
+        roles.add("hatebear")
+    if _TARGET_ENGINE_RE.search(text):
+        roles.add("target_engine")
+    if _DRAW_ENGINE_RE.search(text):
+        roles.add("draw_engine")
+    if _SCALING_THREAT_RE.search(text):
+        roles.add("scaling_threat")
+    return tuple(sorted(roles))
+
+
+def _shield_counter_count(card: dict) -> int:
+    counters = card.get("counters") or {}
+    if not isinstance(counters, dict):
+        return 0
+    total = 0
+    for key, val in counters.items():
+        if isinstance(val, bool):
+            continue
+        if "shield" in str(key).lower():
+            try:
+                total += max(0, int(val))
+            except (TypeError, ValueError):
+                continue
+    return total
+
+
+def live_creature_value(card: dict, battlefield: list[dict] | None = None) -> int:
+    """Evaluate a creature strictly by live modified stats and live abilities, never printed CMC."""
+    if dies_anyway(card):
+        return 0
+    power, toughness = _live_pt(card)
+    base = max(1, power + toughness) + 2
+    if has_lost_all_abilities(card, battlefield):
+        return base
+    roles = set(live_engine_roles(card, battlefield))
+    bonus = 0
+    if "hatebear" in roles:
+        bonus += 6
+    if "target_engine" in roles:
+        bonus += 7
+    if "draw_engine" in roles:
+        bonus += 5
+    elif "card draw" in roles:
+        bonus += 3
+    if "scaling_threat" in roles:
+        bonus += 4
+        counters = card.get("counters") or {}
+        if isinstance(counters, dict) and any(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and v > 0 for v in counters.values()
+        ):
+            bonus += 2
+    if "mana production" in roles:
+        bonus += 4
+    if "mana scaling" in roles:
+        bonus += 2
+    if "token production" in roles:
+        bonus += 3
+    if "recursion" in roles:
+        bonus += 3
+    text = _rules_text(card)
+    kws = " ".join(str(k).lower() for k in (card.get("keywords") or ()))
+    if _EXALTED_RE.search(text) or "exalted" in kws:
+        bonus += 2
+    if any(_has(card, kw) for kw in _EVASIVE_PROTECTIVE_KWS):
+        bonus += 2
+    if _shield_counter_count(card) > 0:
+        bonus += 2
+    engine = int(round(float(card.get("_engine_value") or 0)))
+    return base + bonus + max(0, engine)
+
+
+def _live_material(
+    card: dict,
+    battlefield: list[dict] | None = None,
+    *,
+    evasive_clock: bool = False,
+    is_ours: bool = False,
+) -> int:
+    """Combat material valuation that respects ability loss and protects live hatebears/engines."""
+    if has_lost_all_abilities(card, battlefield):
+        if dies_anyway(card):
+            return 0
+        power, toughness = _live_pt(card)
+        return max(1, power + toughness) + 2
+    base = _material(card)
+    roles = set(live_engine_roles(card, battlefield))
+    extra = 0
+    if "hatebear" in roles:
+        extra += 6
+    if "target_engine" in roles:
+        extra += 6
+    if is_ours and evasive_clock and (roles & {"hatebear", "target_engine"}):
+        extra += 4
+    return base + extra
+
+
+def rank_sacrifice_candidates(
+    creatures: list[dict],
+    battlefield: list[dict] | None = None,
+) -> list[dict]:
+    """Order creatures cheapest-to-sacrifice first using live modified stats and live abilities."""
+
+    def _sort_key(card: dict) -> tuple[int, int, int, int]:
+        val = live_creature_value(card, battlefield)
+        is_non_token = (
+            0 if card.get("is_token") or "token" in str(card.get("object_kind") or "").lower() else 1
+        )
+        power, toughness = _live_pt(card)
+        iid = int(card.get("instance_id") or 0)
+        return (val, is_non_token, power + toughness, iid)
+
+    return sorted(creatures, key=_sort_key)
+
+
+def _hatebear_unfavorable_trade_reason(
+    attacker: dict,
+    blockers: list[dict],
+    battlefield: list[dict],
+) -> str:
+    """Return a hold reason when ground blockers kill a live hatebear/engine at a material loss."""
+    atk_val = _live_material(attacker, battlefield, evasive_clock=True, is_ours=True)
+    atk_name = str(attacker.get("name") or f"creature [{attacker.get('instance_id')}]")
+    atk_p, atk_t = _live_pt(attacker)
+    eligible = [b for b in blockers if _can_block(attacker, b)]
+    for size in (1, 2):
+        for group in combinations(eligible, size):
+            grp = list(group)
+            if not _group_can_block(attacker, grp):
+                continue
+            outcome = _resolve_attacker(attacker, grp)
+            if not outcome.attacker_died or outcome.damage_through > 0:
+                continue
+            killed_val = sum(_live_material(b, battlefield) for b in outcome.blockers_died)
+            if atk_val > killed_val:
+                blk_desc = " and ".join(
+                    f"{b.get('name') or 'a creature'} {b['power']}/{b['toughness']}" for b in grp
+                )
+                return (
+                    f"{blk_desc} can block and kill live hatebear/engine {atk_name} {atk_p}/{atk_t} "
+                    f"(losing {atk_val} live value for {killed_val}) while your evasive clock already "
+                    "pressures safely: preserve the engine"
+                )
+    return ""
+
+
+def combat_damage_trigger_advisories(
+    state: dict,
+    attacker_ids: list[int] | None = None,
+) -> list[str]:
+    """Return advisory notes for attackers that can kill a larger blocker via a combat-damage trigger."""
+    local = _local_player(state)
+    opponent = next((p for p in state.get("players") or [] if not p.get("is_local")), None)
+    if local is None or opponent is None:
+        return []
+    battlefield = [c for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+    if not battlefield:
+        return []
+    enriched = with_attached_keywords(battlefield, battlefield)
+    cards = {c.get("instance_id"): c for c in enriched if c.get("instance_id") is not None}
+    if attacker_ids is None:
+        attackers = able_attackers(state)
+        attacker_ids = [c["instance_id"] for c in attackers if c.get("instance_id") is not None]
+    blockers = _eligible_blockers(state, opponent.get("seat_id"))
+    if not blockers:
+        return []
+    mana = _untapped_mana(state, local)
+    advisories: list[str] = []
+    seen: set[tuple[int | None, int | None]] = set()
+    for iid in attacker_ids:
+        attacker = cards.get(iid)
+        if attacker is None or _controller(attacker) != local.get("seat_id"):
+            continue
+        for blocker in blockers:
+            if not _can_block(attacker, blocker):
+                continue
+            kill: TriggerKillLine | None = combat_damage_trigger_kill(
+                attacker, blocker, battlefield, available_mana=mana
+            )
+            if kill is None:
+                continue
+            key = (kill.attacker_id, kill.blocker_id)
+            if key not in seen:
+                seen.add(key)
+                advisories.append(kill.advisory)
+    return advisories
+
+
+# --- Indirect enchantment removal & engine shielding (#22) -------------------
+
+_SUSTAINING_ENCHANTMENT_RE = re.compile(
+    r"when (?:this (?:enchantment|aura)|~|cardname|[^,.\n]+) leaves the battlefield,\s*"
+    r"(?:that creature's controller sacrifices it|sacrifice (?:enchanted|that) creature)",
+    re.IGNORECASE,
+)
+_EXILE_UNTIL_LEAVES_RE = re.compile(
+    r"exile (?:up to one )?target [^.\n]*?\buntil\b[^.\n]*?\bleaves the battlefield\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class IndirectEnchantmentTarget:
+    """An opposing enchantment whose removal kills a sustained creature or recovers an exiled permanent."""
+
+    enchantment_id: int | None
+    enchantment_name: str
+    kind: str  # "kills_sustained_creature" | "recovers_exiled_permanent"
+    linked_name: str
+    linked_id: int | None
+    effective_value: int
+    advisory: str
+
+
+def indirect_enchantment_targets(state: dict) -> list[IndirectEnchantmentTarget]:
+    """Annotate opposing enchantments sustaining creatures (Necromancy/Animate Dead) or exiling ours (O-Rings)."""
+    local = _local_player(state)
+    if local is None:
+        return []
+    local_seat = local.get("seat_id")
+    battlefield = [c for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+    by_id = {c.get("instance_id"): c for c in battlefield if c.get("instance_id") is not None}
+    exile = [c for c in (state.get("exile") or []) if isinstance(c, dict)]
+    found: list[IndirectEnchantmentTarget] = []
+
+    for perm in battlefield:
+        if perm.get("is_phased_out") or _controller(perm) == local_seat:
+            continue
+        if "enchantment" not in _types(perm) and "aura" not in _types(perm):
+            continue
+        rules = _rules_text(perm)
+        if not rules:
+            continue
+        ename = str(perm.get("name") or f"enchantment [{perm.get('instance_id')}]")
+        eid = perm.get("instance_id")
+
+        # 1. Reanimation Aura sustaining an opposing creature (Necromancy / Animate Dead / Dance of the Dead).
+        if _SUSTAINING_ENCHANTMENT_RE.search(rules):
+            host_id = perm.get("attached_to_id")
+            if host_id is None:
+                host_id = perm.get("parent_instance_id")
+            host = by_id.get(host_id) if host_id is not None else None
+            if host is not None and _controller(host) != local_seat and is_creature_now(host):
+                hname = str(host.get("name") or f"creature [{host_id}]")
+                val = live_creature_value(host, battlefield)
+                hp, ht = _live_pt(host)
+                found.append(
+                    IndirectEnchantmentTarget(
+                        enchantment_id=eid,
+                        enchantment_name=ename,
+                        kind="kills_sustained_creature",
+                        linked_name=hname,
+                        linked_id=host_id,
+                        effective_value=val,
+                        advisory=(
+                            f"Destroying {ename} forces opponent to sacrifice {hname} ({hp}/{ht}) "
+                            f"— effective creature removal (value {val})."
+                        ),
+                    )
+                )
+                continue
+
+        # 2. Oblivion-Ring / Leyline Binding / Ossification holding our exiled permanent.
+        if _EXILE_UNTIL_LEAVES_RE.search(rules):
+            linked_ids = set(perm.get("linked_exile_ids") or ())
+            if perm.get("exiled_card_id") is not None:
+                linked_ids.add(perm.get("exiled_card_id"))
+            local_exile = [ex for ex in exile if ex.get("owner_seat_id") == local_seat]
+            recovered: dict | None = None
+            for ex in local_exile:
+                if ex.get("exiled_by_id") == eid or ex.get("instance_id") in linked_ids:
+                    recovered = ex
+                    break
+            if recovered is not None:
+                rname = str(recovered.get("name") or f"card [{recovered.get('instance_id')}]")
+                val = live_creature_value(recovered, battlefield) if is_creature_now(recovered) else 10
+                found.append(
+                    IndirectEnchantmentTarget(
+                        enchantment_id=eid,
+                        enchantment_name=ename,
+                        kind="recovers_exiled_permanent",
+                        linked_name=rname,
+                        linked_id=recovered.get("instance_id"),
+                        effective_value=val,
+                        advisory=(
+                            f"Destroying {ename} immediately returns your exiled {rname} "
+                            f"to the battlefield (recovery value {val})."
+                        ),
+                    )
+                )
+            elif local_exile:
+                found.append(
+                    IndirectEnchantmentTarget(
+                        enchantment_id=eid,
+                        enchantment_name=ename,
+                        kind="recovers_exiled_permanent",
+                        linked_name="exiled permanent",
+                        linked_id=None,
+                        effective_value=9,
+                        advisory=(f"Destroying {ename} recovers the permanent exiled under it."),
+                    )
+                )
+
+    found.sort(key=lambda item: item.effective_value, reverse=True)
+    return found
+
+
+def protection_target_score(card: dict, battlefield: list[dict] | None = None) -> int:
+    """Priority score for placing a protective counter (Shield/Hexproof) on our creature."""
+    if has_lost_all_abilities(card, battlefield):
+        power, toughness = _live_pt(card)
+        return max(1, power + toughness)
+    power, toughness = _live_pt(card)
+    score = max(1, power + toughness) + 2
+    roles = set(live_engine_roles(card, battlefield))
+    if "target_engine" in roles:
+        score += 16
+    if "hatebear" in roles:
+        score += 16
+    if "draw_engine" in roles:
+        score += 10
+    if "scaling_threat" in roles:
+        score += 8
+    if roles & {"mana production", "token production", "recursion"}:
+        score += 6
+    if _has(card, "flying") or _has(card, "menace"):
+        score += 2
+    # Avoid stacking redundant protection when another unshielded engine needs it.
+    if _shield_counter_count(card) > 0 or _has(card, "indestructible") or _has(card, "hexproof"):
+        score -= 6
+    return score
+
+
+def best_shield_target(state: dict, candidates: list[dict] | None = None) -> dict | None:
+    """Return our highest-priority creature for a Shield or protective counter (engines > beatsticks)."""
+    local = _local_player(state)
+    if local is None:
+        return None
+    local_seat = local.get("seat_id")
+    battlefield = [c for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+    pool = (
+        list(candidates)
+        if candidates is not None
+        else [
+            c
+            for c in battlefield
+            if _controller(c) == local_seat and is_creature_now(c) and not c.get("is_phased_out")
+        ]
+    )
+    if not pool:
+        return None
+    return max(
+        pool,
+        key=lambda c: (
+            protection_target_score(c, battlefield),
+            live_creature_value(c, battlefield),
+            -int(c.get("instance_id") or 0),
+        ),
+    )
+
+
+# --- On-board evasive planeswalker kills (#36) -------------------------------
+
+_EVASION_CHECK_KWS = ("flying", "shadow", "horsemanship")
+
+
+@dataclass(frozen=True)
+class EvasiveWalkerKill:
+    """An on-board evasive creature that cleanly kills an opposing planeswalker unblocked."""
+
+    attacker_id: int | None
+    attacker_name: str
+    walker_id: int | None
+    walker_name: str
+    walker_loyalty: int
+    attacker_damage: int
+    kills_even_after_plus_one: bool
+    advisory: str
+
+
+def evasive_planeswalker_kills(state: dict) -> list[EvasiveWalkerKill]:
+    """Identify opposing planeswalkers that an on-board evasive creature already cleanly kills."""
+    local = _local_player(state)
+    opponent = next((p for p in state.get("players") or [] if not p.get("is_local")), None)
+    if local is None or opponent is None:
+        return []
+    local_seat, opp_seat = local.get("seat_id"), opponent.get("seat_id")
+    battlefield = [c for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+    if not battlefield:
+        return []
+    annotate_cant_be_blocked(battlefield)
+    enriched = with_attached_keywords(battlefield, battlefield)
+    limits = attached_combat_limits(battlefield)
+
+    opp_walkers = [
+        c
+        for c in enriched
+        if _controller(c) == opp_seat
+        and not c.get("is_phased_out")
+        and "planeswalker" in _types(c)
+        and (loyalty(c) or 0) > 0
+    ]
+    if not opp_walkers:
+        return []
+
+    opp_creatures = [
+        c
+        for c in enriched
+        if _controller(c) == opp_seat
+        and not c.get("is_phased_out")
+        and is_creature_now(c)
+        and not limits.get(c.get("instance_id"), (False, False))[1]
+        and not _CANT_BLOCK.search(_rules_text(c))
+    ]
+
+    found: list[EvasiveWalkerKill] = []
+    for card in enriched:
+        if _controller(card) != local_seat or not is_creature_now(card) or card.get("is_phased_out"):
+            continue
+        if limits.get(card.get("instance_id"), (False, False))[0]:
+            continue
+        rules = _rules_text(card)
+        if _DEFENDER.search(rules) or _CANT_ATTACK_TEXT.search(rules) or _has(card, "defender"):
+            continue
+        power, _toughness = _live_pt(card)
+        if power <= 0:
+            continue
+        has_evasion = (
+            bool(card.get("cant_be_blocked"))
+            or any(_has(card, kw) for kw in _EVASION_CHECK_KWS)
+            or bool(_UNBLOCKABLE_TEXT.search(rules))
+        )
+        if not has_evasion:
+            continue
+        # Must remain unblockable by ALL opposing creatures on board (even once they untap next turn).
+        if any(_can_block(card, blocker) for blocker in opp_creatures):
+            continue
+        dmg = power * (2 if _has(card, "double strike") else 1)
+        aname = str(card.get("name") or f"creature [{card.get('instance_id')}]")
+        ap, at = _live_pt(card)
+        for walker in opp_walkers:
+            loy = loyalty(walker)
+            if loy is None or loy <= 0 or dmg < loy:
+                continue
+            wname = str(walker.get("name") or f"planeswalker [{walker.get('instance_id')}]")
+            after_plus = dmg >= loy + 1
+            advisory = (
+                f"{aname} ({ap}/{at}) cleanly kills {wname} (loyalty {loy}) unblocked"
+                + (" even after a +1 activation" if after_plus else "")
+                + f" — prefer splitting removal onto opposing blockers or pumped tokens rather than spending removal on {wname}."
+            )
+            found.append(
+                EvasiveWalkerKill(
+                    attacker_id=card.get("instance_id"),
+                    attacker_name=aname,
+                    walker_id=walker.get("instance_id"),
+                    walker_name=wname,
+                    walker_loyalty=loy,
+                    attacker_damage=dmg,
+                    kills_even_after_plus_one=after_plus,
+                    advisory=advisory,
+                )
+            )
+    return found
+
+
+def evasive_walker_kill_advisories(state: dict) -> list[str]:
+    """Return human-readable advisories for on-board evasive planeswalker kills."""
+    return [item.advisory for item in evasive_planeswalker_kills(state)]
+
+
+# --- Unblockable direct-damage / fling reach & modal lifegain (#18) ----------
+
+_BROADSIDE_FLING_RE = re.compile(
+    r"sacrifice (?:another )?(?P<kind>creature or artifact|artifact or creature|creature|permanent)\s*:"
+    r"[^.\n]*?deals? damage equal to (?P<base>\d+) plus [^.\n]*?mana value to "
+    r"(?:any target|target player|target opponent|each opponent)",
+    re.IGNORECASE,
+)
+_POWER_FLING_RE = re.compile(
+    r"sacrifice (?:a|an|another) creature\s*:[^.\n]*?deals? damage equal to [^.\n]*?power to "
+    r"(?:any target|target player|target opponent|each opponent)",
+    re.IGNORECASE,
+)
+_SAC_PING_RE = re.compile(
+    r"(?P<cost>[^:\n]*sacrifice (?:a|an|another) (?:creature|permanent|artifact)[^:\n]*):\s*"
+    r"[^.\n]*?deals? (?P<dmg>\d+) damage to (?:any target|target player|target opponent|each opponent)",
+    re.IGNORECASE,
+)
+_MAYHEM_SAC_TRIGGER_RE = re.compile(
+    r"whenever (?:a player|you) sacrifices? a permanent,\s*[^.\n]*?deals? (?P<dmg>\d+) damage to "
+    r"(?:any target|target player|target opponent|each opponent)",
+    re.IGNORECASE,
+)
+_DIRECT_BURN_ABILITY_RE = re.compile(
+    r"deals? (?P<dmg>\d+) damage to (?:any target|target player|target opponent|each opponent)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class DirectDamageReach:
+    """Estimated unblockable direct-damage / fling reach threatening our life total."""
+
+    board_reach: int
+    red_mana_reach: int
+    total_reach: int
+    sources: tuple[str, ...]
+    elevate_lifegain: bool
+    advisory: str
+
+
+def _card_mana_value(card: dict) -> int:
+    for key in ("cmc", "mana_value"):
+        val = card.get(key)
+        if _is_int(val) and int(val) >= 0:
+            return int(val)
+        if isinstance(val, float) and val >= 0:
+            return int(val)
+    return _mana_value(str(card.get("mana_cost") or ""))
+
+
+def _produces_red_mana(card: dict) -> bool:
+    if "R" in {str(c).upper() for c in (card.get("produced_mana") or ())}:
+        return True
+    tl = _types(card)
+    subtypes = " ".join(str(s) for s in (card.get("subtypes") or ())).lower()
+    if "land" in tl and ("mountain" in tl or "mountain" in subtypes):
+        return True
+    rules = _rules_text(card)
+    for clause in re.findall(r"\badd\b[^.\n]*", rules):
+        if (
+            "{r}" in clause
+            or "{or}" in clause
+            or "any color" in clause
+            or "any one color" in clause
+            or "chosen color" in clause
+        ):
+            return True
+    return False
+
+
+def _opponent_hand_count(state: dict, opponent: dict) -> int | None:
+    for container in (opponent, state, state.get("zones") or {}):
+        if not isinstance(container, dict):
+            continue
+        for key in ("hand_count", "opponent_hand_count", "opp_hand_count"):
+            val = container.get(key)
+            if _is_int(val):
+                return int(val)
+    return None
+
+
+def visible_direct_damage_reach(
+    state: dict,
+    *,
+    local_life: int | None = None,
+) -> DirectDamageReach:
+    """Estimate visible unblockable direct-damage/fling reach and whether to elevate lifegain modes."""
+    local = _local_player(state)
+    opponent = next((p for p in state.get("players") or [] if not p.get("is_local")), None)
+    if local is None or opponent is None:
+        return DirectDamageReach(0, 0, 0, (), False, "")
+    life = int(local_life) if _is_int(local_life) else int(local.get("life_total", 20))
+    local_seat, opp_seat = local.get("seat_id"), opponent.get("seat_id")
+    battlefield = [c for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+
+    from arenamcp.line_search_moves import life_gain_prevented
+
+    gain_prevented = life_gain_prevented(battlefield, local_seat, opp_seat)
+
+    opp_perms = [c for c in battlefield if _controller(c) == opp_seat and not c.get("is_phased_out")]
+    opp_creatures = [c for c in opp_perms if is_creature_now(c)]
+    opp_mana_sources = sum(
+        1
+        for c in opp_perms
+        if "land" in _types(c) or bool(re.search(r"\badd\b[^.]*?(?:\{|\bmana\b)", _rules_text(c)))
+    )
+
+    board_reach = 0
+    sources: list[str] = []
+    sac_fodder_count = sum(
+        1
+        for c in opp_perms
+        if any(tok in _types(c) for tok in ("treasure", "clue", "food"))
+        or ("land" in _types(c) and re.search(r"sacrifice [^:]*: search your library", _rules_text(c)))
+    )
+
+    for perm in opp_perms:
+        if has_lost_all_abilities(perm, battlefield):
+            continue
+        rules = _rules_text(perm)
+        if not rules:
+            continue
+        pname = str(perm.get("name") or f"permanent [{perm.get('instance_id')}]")
+        matched_special = False
+
+        # 1. Broadside Bombardiers-class: sacrifice creature/artifact -> 2 + sacrificed mana value.
+        bm = _BROADSIDE_FLING_RE.search(rules)
+        if bm:
+            matched_special = True
+            kind = bm.group("kind").lower()
+            base_dmg = int(bm.group("base"))
+            fodder = [
+                other
+                for other in opp_perms
+                if other is not perm
+                and (
+                    ("creature" in kind and is_creature_now(other))
+                    or ("artifact" in kind and "artifact" in _types(other))
+                    or kind == "permanent"
+                )
+            ]
+            if fodder:
+                max_mv = max(_card_mana_value(other) for other in fodder)
+                dmg = base_dmg + max_mv
+                board_reach += dmg
+                sources.append(f"{pname} (up to {dmg} unblockable fling dmg)")
+
+        # 2. Power-based Fling outlet on board.
+        if not matched_special and _POWER_FLING_RE.search(rules):
+            matched_special = True
+            fodder = [other for other in opp_creatures if other is not perm]
+            if fodder:
+                max_p = max(max(0, _live_pt(other)[0]) for other in fodder)
+                if max_p > 0:
+                    board_reach += max_p
+                    sources.append(f"{pname} (up to {max_p} sac-power dmg)")
+
+        # 3. Goblin Bombardment-class repeatable creature sacrifice ping.
+        if not matched_special:
+            sm = _SAC_PING_RE.search(rules)
+            if sm:
+                matched_special = True
+                per_sac = int(sm.group("dmg"))
+                cost_part = sm.group("cost")
+                cost_mana = _mana_value(cost_part)
+                needs_tap = "t" in _mana_symbols(cost_part)
+                if needs_tap:
+                    uses = 1 if opp_creatures and cost_mana <= opp_mana_sources else 0
+                elif cost_mana > 0:
+                    uses = min(len(opp_creatures), opp_mana_sources // cost_mana)
+                else:
+                    uses = len(opp_creatures)
+                dmg = per_sac * uses
+                if dmg > 0:
+                    board_reach += dmg
+                    sources.append(f"{pname} ({dmg} dmg across {uses} sac(s))")
+
+        # 4. Mayhem Devil-class sacrifice trigger.
+        mm = _MAYHEM_SAC_TRIGGER_RE.search(rules)
+        if mm:
+            matched_special = True
+            per_sac = int(mm.group("dmg"))
+            trigger_uses = max(1, sac_fodder_count) if (sac_fodder_count > 0 or board_reach > 0) else 0
+            if trigger_uses > 0:
+                dmg = per_sac * trigger_uses
+                board_reach += dmg
+                sources.append(f"{pname} ({dmg} sacrifice-trigger dmg)")
+
+        # 5. Direct activated pinger / burn ability on board.
+        if not matched_special:
+            for cost, effect in _activated_abilities(perm):
+                dm = _DIRECT_BURN_ABILITY_RE.search(effect)
+                if not dm:
+                    continue
+                cost_mana = _mana_value(cost)
+                if cost_mana > opp_mana_sources:
+                    continue
+                dmg = int(dm.group("dmg"))
+                if dmg > 0:
+                    board_reach += dmg
+                    sources.append(f"{pname} ({dmg} activated direct dmg)")
+                    break
+
+    # 6. Open Red mana burn reach when opponent holds cards in hand.
+    # On our own turn, opponent's tapped Red lands/mana rocks will untap on their upcoming turn.
+    opp_hand = _opponent_hand_count(state, opponent)
+    red_mana_reach = 0
+    if opp_hand is None or opp_hand > 0:
+        turn = state.get("turn") or {}
+        is_our_turn = turn.get("active_player") == local_seat
+
+        def _untaps_next_turn(perm: dict) -> bool:
+            if perm.get("doesnt_untap"):
+                return False
+            counters = perm.get("counters") or {}
+            if isinstance(counters, dict) and any(
+                "stun" in str(k).lower() and not isinstance(v, bool) and isinstance(v, (int, float)) and v > 0
+                for k, v in counters.items()
+            ):
+                return False
+            if re.search(
+                r"doesn't untap during (?:your|its controller's) (?:next )?untap step", _rules_text(perm)
+            ):
+                return False
+            tl = _types(perm)
+            return "land" in tl or "artifact" in tl
+
+        untapped_red = sum(
+            1
+            for c in opp_perms
+            if _produces_red_mana(c) and (not c.get("is_tapped") or (is_our_turn and _untaps_next_turn(c)))
+        )
+        pool = opponent.get("mana_pool") or {}
+        if isinstance(pool, dict) and int(pool.get("R") or 0) > 0:
+            untapped_red += int(pool.get("R") or 0)
+        if untapped_red >= 2 and opp_mana_sources >= 3:
+            red_mana_reach = 4
+            sources.append("open Red mana (up to 4 burn reach)")
+        elif untapped_red >= 1:
+            red_mana_reach = 3
+            sources.append("open Red mana (up to 3 burn reach)")
+
+    total_reach = board_reach + red_mana_reach
+    elevate = (not gain_prevented) and total_reach > 0 and life <= total_reach + 2
+    advisory = ""
+    if elevate:
+        src_str = "; ".join(sources)
+        advisory = (
+            f"MODAL LIFEGAIN PRIORITY: At {life} life vs {total_reach} visible unblockable reach "
+            f"({src_str}), life <= reach + 2 ({total_reach + 2}) — prioritize lifegain modes "
+            "(e.g. +5 life / Jitte life mode) over pure board expansion."
+        )
+    return DirectDamageReach(
+        board_reach=board_reach,
+        red_mana_reach=red_mana_reach,
+        total_reach=total_reach,
+        sources=tuple(sources),
+        elevate_lifegain=elevate,
+        advisory=advisory,
+    )
+
+
+# --- Post-blockers patience on free instant debuffs/pingers (#11) ------------
+
+_PRE_COMBAT_KILL_URGENT_RE = re.compile(
+    r"at the beginning of combat"
+    r"|whenever [^.\n]*?\battacks?\b"
+    r"|\b(?:exalted|battle cry|mentor|training|mobilize)\b",
+    re.IGNORECASE,
+)
+_FREE_SHRINK_RE = re.compile(r"target (?:[a-z]+ )*?creature gets? [\-−](\d+)/[\-−](\d+)", re.IGNORECASE)
+_FREE_PING_RE = re.compile(
+    r"deals? (\d+) damage to (?:any target|target (?:[a-z]+ )*?creature)", re.IGNORECASE
+)
+_REMOVE_COUNTER_COST_RE = re.compile(
+    r"remove (?P<n>a|an|one|two|three|\d+) (?P<kind>[a-z0-9+/\- ]+?) counters? from ",
+    re.IGNORECASE,
+)
+
+
+def _free_instant_debuff_or_ping(card: dict, battlefield: list[dict]) -> tuple[int, int]:
+    """Return ``(max_free_shrink, max_free_ping)`` available right now at 0 mana on ``card``."""
+    if has_lost_all_abilities(card, battlefield) or card.get("is_phased_out"):
+        return 0, 0
+    raw = re.sub(r"<[^>]*>", "", str(card.get("oracle_text") or "")).replace("’", "'").replace("−", "-")
+    if not raw.strip():
+        return 0, 0
+    # Group modal bullets with their activation header.
+    blocks: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if blocks and (s.startswith(("•", "-", "*")) or blocks[-1].rstrip().endswith(("—", "-"))):
+            blocks[-1] = f"{blocks[-1]}\n{s}"
+        else:
+            blocks.append(s)
+    max_shrink = 0
+    max_ping = 0
+    for block in blocks:
+        header = block.splitlines()[0].lower()
+        if ":" not in header or re.match(r"(?:when|whenever|at the beginning|if|as long as)\b", header):
+            continue
+        cost_part, effect_part = block.lower().split(":", 1)
+        if re.match(r"\s*[+\-−–]?\s*(?:\d+|x)\s*$", cost_part):
+            continue  # loyalty ability
+        if "activate only as a sorcery" in effect_part:
+            continue
+        if _mana_value(cost_part) > 0:
+            continue
+        if "t" in _mana_symbols(cost_part):
+            if card.get("is_tapped"):
+                continue
+            if is_creature_now(card) and card.get("summoning_sickness") and not _has(card, "haste"):
+                continue
+        shrink_vals = [int(m.group(2)) for m in _FREE_SHRINK_RE.finditer(effect_part)]
+        ping_vals = [int(m.group(1)) for m in _FREE_PING_RE.finditer(effect_part)]
+        per_shrink = max(shrink_vals, default=0)
+        per_ping = max(ping_vals, default=0)
+        if per_shrink <= 0 and per_ping <= 0:
+            continue
+        # If activation consumes counters, check live counter count on the permanent.
+        rem = _REMOVE_COUNTER_COST_RE.search(cost_part)
+        if rem:
+            need_word = rem.group("n").strip().lower()
+            need = int(need_word) if need_word.isdigit() else _COUNT_WORDS.get(need_word, 1)
+            kind = rem.group("kind").strip().lower()
+            counters = card.get("counters") or {}
+            have = 0
+            if isinstance(counters, dict):
+                for ck, cv in counters.items():
+                    if isinstance(cv, bool):
+                        continue
+                    ck_norm = str(ck).lower().removeprefix("countertype_")
+                    if ck_norm == kind or ck_norm.endswith(kind) or kind in ck_norm:
+                        try:
+                            have += max(0, int(cv))
+                        except (TypeError, ValueError):
+                            continue
+            uses = have // max(1, need)
+            if uses <= 0:
+                continue
+        else:
+            uses = 1
+        max_shrink += per_shrink * uses
+        max_ping += per_ping * uses
+    return max_shrink, max_ping
+
+
+def post_blockers_debuff_patience_advisory(state: dict) -> str:
+    """Advise holding free instant-speed -1/-1 or ping abilities until after Declare Blockers.
+
+    Applies during Opponent's Main 1, Begin Combat, or Declare Attackers (before blockers are
+    declared) when holding a free instant debuff/ping (e.g. Umezawa's Jitte counters, pingers)
+    and no pre-combat kill is required to stop an attack/begin-combat trigger.
+    """
+    local = _local_player(state)
+    opponent = next((p for p in state.get("players") or [] if not p.get("is_local")), None)
+    if local is None or opponent is None:
+        return ""
+    local_seat, opp_seat = local.get("seat_id"), opponent.get("seat_id")
+    turn = state.get("turn") or {}
+    if turn.get("active_player") == local_seat:
+        return ""
+
+    from arenamcp.board_model import canonical_phase_step
+
+    phase, step = canonical_phase_step(turn)
+    pre_blockers = phase == "Phase_Main1" or step in ("Step_BeginCombat", "Step_DeclareAttack")
+    if not pre_blockers:
+        return ""
+    battlefield = [c for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+    if any(c.get("is_blocking") for c in battlefield):
+        return ""
+
+    sources: list[str] = []
+    total_shrink = 0
+    total_ping = 0
+    for card in battlefield:
+        if _controller(card) != local_seat:
+            continue
+        sh, pg = _free_instant_debuff_or_ping(card, battlefield)
+        if sh > 0 or pg > 0:
+            total_shrink += sh
+            total_ping += pg
+            sources.append(str(card.get("name") or f"permanent [{card.get('instance_id')}]"))
+    if not sources:
+        return ""
+
+    # Check if an opposing creature requires an immediate pre-combat kill (e.g. attack/begin-combat trigger).
+    for enemy in battlefield:
+        if _controller(enemy) != opp_seat or not is_creature_now(enemy) or enemy.get("is_phased_out"):
+            continue
+        _ep, et = _live_pt(enemy)
+        if et <= 0:
+            continue
+        marked = int(enemy.get("damage") or 0) if _is_int(enemy.get("damage")) else 0
+        eff_t = et - total_shrink
+        can_kill = eff_t <= 0 or (not _has(enemy, "indestructible") and marked + total_ping >= eff_t)
+        if not can_kill:
+            continue
+        erules = _rules_text(enemy)
+        if _PRE_COMBAT_KILL_URGENT_RE.search(erules):
+            return ""
+
+    src_list = ", ".join(dict.fromkeys(sources))
+    return (
+        f"POST-BLOCKERS PATIENCE ({src_list}): No pre-combat kill is required during Opponent's "
+        "Main 1 / Begin Combat / Declare Attackers — hold free instant-speed -1/-1 or ping "
+        "activations until after Declare Blockers so you preserve information and pair debuffs "
+        "with combat blocks."
+    )

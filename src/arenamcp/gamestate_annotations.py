@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from arenamcp.gamestate_models import GameObjectKind
+from arenamcp.gamestate_models import GameObjectKind, ZoneType
 from arenamcp.gamestate_transforms import (
     _coerce_int,
     _coerce_optional_int,
@@ -20,8 +20,54 @@ from arenamcp.player_protection import PLAYER_PROTECTION_ABILITIES
 logger = logging.getLogger(__name__)
 
 
+def _extract_ability_grp_ids(details: list[dict], detail_map: dict) -> list[int]:
+    """Extract positive integer ability grpIds from AddAbility/RemoveAbility details."""
+    found: list[int] = []
+    for d in details:
+        key = str(d.get("key") or "").lower()
+        if key not in ("grpid", "abilitygrpid", "ability_grp_id"):
+            continue
+        raw = d.get("valueInt32")
+        if raw in (None, [], ""):
+            raw = d.get("valueInt64")
+        if raw in (None, [], ""):
+            raw = d.get("valueString")
+        if raw in (None, [], ""):
+            raw = d.get("value")
+        for val in _ensure_int_list(raw):
+            if val > 0 and val not in found:
+                found.append(val)
+    if not found:
+        for fallback_key in ("grpId", "grpid", "abilityGrpId", "ability"):
+            if fallback_key in detail_map:
+                for val in _ensure_int_list(detail_map[fallback_key]):
+                    if val > 0 and val not in found:
+                        found.append(val)
+                if found:
+                    break
+    return found
+
+
 class _GameStateAnnotationsMixin:
     """Processes GRE message annotations (damage, targets, zone transfers, etc.)."""
+
+    def _is_battlefield_zone_dest(self, zone_dest: object, obj: object) -> bool:
+        """True when a ZoneTransfer destination names the battlefield zone."""
+        if isinstance(zone_dest, str) and zone_dest:
+            if zone_dest in (ZoneType.BATTLEFIELD.value, ZoneType.BATTLEFIELD.name):
+                return True
+            dest_id = _coerce_optional_int(zone_dest)
+        else:
+            dest_id = _coerce_optional_int(zone_dest)
+        if dest_id is not None:
+            dest_zone = self.zones.get(dest_id)
+            if dest_zone is not None:
+                return dest_zone.zone_type == ZoneType.BATTLEFIELD
+        if zone_dest in (None, ""):
+            cur_zone = self.zones.get(getattr(obj, "zone_id", 0))
+            if cur_zone is not None:
+                return cur_zone.zone_type == ZoneType.BATTLEFIELD
+        return False
 
     def _record_life_gain(self, ann: dict, affected_ids: list[int], detail_map: dict) -> None:
         """Add a ModifiedLife gain to the affected seats' life-gained counters.
@@ -92,6 +138,8 @@ class _GameStateAnnotationsMixin:
                         raw = d.get("valueString")
                     if raw in (None, [], ""):
                         raw = d.get("valueInt64")
+                    if raw in (None, [], ""):
+                        raw = d.get("value")
                     detail_map[key] = _collapse_gre_value(raw)
 
             for ann_type in ann_types:
@@ -150,6 +198,9 @@ class _GameStateAnnotationsMixin:
                         if obj:
                             if category == "PlayLand":
                                 obj.entered_via_play_land = True
+                            category_str = str(category or "").strip()
+                            if category_str and self._is_battlefield_zone_dest(zone_dest, obj):
+                                obj.entered_from_cast = category_str == "Resolve"
                             event_payload = {
                                 "type": "zone_transfer",
                                 "card": self._resolve_card_name(obj.grp_id),
@@ -601,8 +652,27 @@ class _GameStateAnnotationsMixin:
                     )
 
                 elif ann_type in ("AnnotationType_AddAbility", "AnnotationType_DynamicAbility"):
+                    ability_grp_ids = _extract_ability_grp_ids(details, detail_map)
                     ability = detail_map.get("abilityGrpId", detail_map.get("ability", ""))
+                    if not ability and ability_grp_ids:
+                        ability = ability_grp_ids[0]
+                    ann_id = _coerce_int(ann.get("id", 0), 0)
+                    player_seats = [seat for seat in affected_ids if seat in self.players]
+                    if player_seats and ability_grp_ids:
+                        if ann_id > 0:
+                            existing_seats, existing_gids = self._player_ability_annotations.get(
+                                ann_id, ([], [])
+                            )
+                            merged_seats = sorted(set(existing_seats) | set(player_seats))
+                            merged_gids = sorted(set(existing_gids) | set(ability_grp_ids))
+                            self._player_ability_annotations[ann_id] = (merged_seats, merged_gids)
+                        else:
+                            for seat in player_seats:
+                                self._player_direct_abilities.setdefault(seat, set()).update(ability_grp_ids)
+                        self._sync_player_abilities_locked()
                     for obj_id in affected_ids:
+                        if obj_id in self.players:
+                            continue
                         obj = self.game_objects.get(obj_id)
                         if obj and ability:
                             ability_str = str(ability)
@@ -617,8 +687,40 @@ class _GameStateAnnotationsMixin:
                     )
 
                 elif ann_type == "AnnotationType_RemoveAbility":
+                    ability_grp_ids = _extract_ability_grp_ids(details, detail_map)
                     ability = detail_map.get("abilityGrpId", detail_map.get("ability", ""))
+                    if not ability and ability_grp_ids:
+                        ability = ability_grp_ids[0]
+                    player_seats = [seat for seat in affected_ids if seat in self.players]
+                    if player_seats and ability_grp_ids:
+                        remove_set = set(ability_grp_ids)
+                        for seat in player_seats:
+                            direct = self._player_direct_abilities.get(seat)
+                            if direct:
+                                direct.difference_update(remove_set)
+                        for tracked_id in list(self._player_ability_annotations):
+                            tracked_seats, tracked_gids = self._player_ability_annotations[tracked_id]
+                            if not (set(tracked_seats) & set(player_seats)):
+                                continue
+                            remaining_gids = [g for g in tracked_gids if g not in remove_set]
+                            if not remaining_gids:
+                                remaining_seats = [s for s in tracked_seats if s not in player_seats]
+                                if remaining_seats:
+                                    self._player_ability_annotations[tracked_id] = (
+                                        remaining_seats,
+                                        tracked_gids,
+                                    )
+                                else:
+                                    del self._player_ability_annotations[tracked_id]
+                            elif set(tracked_seats).issubset(set(player_seats)):
+                                self._player_ability_annotations[tracked_id] = (
+                                    tracked_seats,
+                                    remaining_gids,
+                                )
+                        self._sync_player_abilities_locked()
                     for obj_id in affected_ids:
+                        if obj_id in self.players:
+                            continue
                         obj = self.game_objects.get(obj_id)
                         if obj and ability:
                             ability_str = str(ability)

@@ -27,7 +27,21 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-SUBJECTS = frozenset({"commander", "vehicle", "animation", "equipment", "library", "set_mechanics"})
+SUBJECTS = frozenset(
+    {
+        "commander",
+        "vehicle",
+        "animation",
+        "equipment",
+        "library",
+        "set_mechanics",
+        "mana_float",
+        "hand_size",
+        "burst_mana",
+        "cantrip",
+        "free_cast",
+    }
+)
 _ZONES = ("hand", "battlefield", "stack", "command", "graveyard", "exile")
 # The Secrets of Strixhaven keywords the coach prompt explains (coach_prompts):
 # present on any visible card, either side.
@@ -40,6 +54,75 @@ _ANIMATION = re.compile(
     re.I,
 )
 _EQUIPMENT = re.compile(r"\bequip", re.I)
+_MANA_FLOAT = re.compile(
+    r"\breturn all permanents to their owners['’] hands\b"
+    r"|\buntap up to (?:two|three|four|five|six|seven|\d+|all) lands\b"
+    r"|\buntap (?:two|three|four|five|six|seven|\d+|all) lands(?: you control)?\b"
+    r"|\buntap all tapped permanents\b"
+    r"|\bdestroy all lands\b"
+    r"|\bchooses a number of lands they control equal to the number of lands controlled by\b",
+    re.I,
+)
+_HAND_SIZE = re.compile(
+    r"\b(?:activate|use this ability) only if you have (?:exactly )?(?:seven|7|no|zero|one or fewer) cards? in hand\b"
+    r"|\bhellbent\b"
+    r"|\b(?:as long as|if) you have no cards in hand\b"
+    r"|\bgreater than the number of cards in your hand\b",
+    re.I,
+)
+_BURST_MANA = re.compile(
+    r"(?:^|\n)\s*(?:"
+    r"(?:\{o?t\}\s*,\s*|discard your hand\s*,\s*)sacrifice (?!this token\b)[^:\n]+"
+    r"|sacrifice (?!this token\b)[^:,\n]+\s*,\s*discard your hand"
+    r"):\s*add (?:one|two|three) mana of any(?: one)? colou?r\b",
+    re.I,
+)
+_CANTRIP = re.compile(
+    r"\bdraw three cards,\s*then put two cards from your hand on top of your library\b",
+    re.I,
+)
+_FREE_CAST = re.compile(
+    r"\byou may cast (?:spells|nonland cards|a spell) from your hand(?: or [^.\n]+)? without paying (?:their|its) mana costs?\b",
+    re.I,
+)
+
+
+def _strip_reminder(text: str) -> str:
+    return re.sub(r"\([^)]*\)", "", text)
+
+
+def _is_zero_mana_burst_artifact(card: dict[str, Any]) -> bool:
+    """True for consumable 0-mana burst-mana artifacts (e.g. Lotus-class), excluding tokens."""
+    if card.get("is_token"):
+        return False
+    ct = " ".join(str(t).removeprefix("CardType_") for t in (card.get("card_types") or ()))
+    type_line = f"{card.get('type_line') or ''} {ct}".lower()
+    if "artifact" not in type_line or any(t in type_line for t in ("token", "creature", "land")):
+        return False
+    raw_cost = str(card.get("mana_cost") or "").strip().lower().replace("{o", "{")
+    if raw_cost and raw_cost != "{0}":
+        return False
+    cmc = card.get("cmc")
+    if isinstance(cmc, (int, float)) and cmc != 0:
+        return False
+    oracle = _strip_reminder(str(card.get("oracle_text") or ""))
+    return bool(_BURST_MANA.search(oracle))
+
+
+def _card_extra_subjects(card: dict[str, Any], card_text: str) -> set[str]:
+    """Card-scoped situational subjects derived purely from Oracle text and types."""
+    found: set[str] = set()
+    if _MANA_FLOAT.search(card_text):
+        found.add("mana_float")
+    if _HAND_SIZE.search(card_text):
+        found.add("hand_size")
+    if _is_zero_mana_burst_artifact(card):
+        found.add("burst_mana")
+    if _CANTRIP.search(card_text):
+        found.add("cantrip")
+    if _FREE_CAST.search(card_text):
+        found.add("free_cast")
+    return found
 
 
 def compose(parts: Sequence[tuple[str | None, str]], subjects: Iterable[str] = SUBJECTS) -> str:
@@ -85,6 +168,7 @@ def _subjects_in_play(state: dict, decision: Any, extra_text: Iterable[str]) -> 
                 continue
             if zone == "command":
                 found.add("commander")
+            found.update(_card_extra_subjects(card, card_text))
             texts.append(card_text)
     text = "\n".join(texts)
     if _SET_MECHANICS.search(text):
@@ -95,6 +179,14 @@ def _subjects_in_play(state: dict, decision: Any, extra_text: Iterable[str]) -> 
         found.add("animation")
     if _EQUIPMENT.search(text):
         found.add("equipment")
+    if _MANA_FLOAT.search(text):
+        found.add("mana_float")
+    if _HAND_SIZE.search(text):
+        found.add("hand_size")
+    if _CANTRIP.search(text):
+        found.add("cantrip")
+    if _FREE_CAST.search(text):
+        found.add("free_cast")
     from arenamcp.deck_strategy import commander_ids
     from arenamcp.match_context import library_in_play
 
@@ -167,6 +259,7 @@ def _deck_subjects(state: dict) -> frozenset[str]:
             found.add("equipment")
         if _LIBRARY_EFFECT_RE.search(card_text):
             found.add("library")
+        found.update(_card_extra_subjects(card, card_text))
     return frozenset(found)
 
 

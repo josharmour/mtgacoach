@@ -4,6 +4,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from arenamcp.combat_keywords import has_combat_keyword, is_creature_now
@@ -1413,7 +1414,7 @@ def _lacks_opposing_target(oracle: str, state: dict) -> bool:
             ctrl = permanent.get("owner_seat_id")
         if ctrl is None or ctrl == local_seat:
             continue
-        opposing.append(permanent)
+        opposing.append(_effective_type_line_view(permanent))
     if any(not permanent.get("type_line") for permanent in opposing):
         return False
     return not RulesEngine._match_battlefield_targets(opposing, local_seat, None, requirements)
@@ -1857,7 +1858,12 @@ def _has_cast_mode_when_modes_present(record: Any) -> bool:
 def each_opponent_damage(card: dict, state: dict | None = None) -> int:
     """Cast damage dealt directly to each opponent (record-first, regex fallback)."""
     from arenamcp.ability_synthesizer import Damage
+    from arenamcp.combat_protection import damage_to_player_prevented
 
+    if isinstance(state, dict) and damage_to_player_prevented(
+        state, _opponent_seat(state), card, confirmed_only=True
+    ):
+        return 0
     rec = record_for_card(card, state)
     if record_is_complete(rec):
         if not _has_cast_mode_when_modes_present(rec):
@@ -1882,7 +1888,12 @@ def each_opponent_damage(card: dict, state: dict | None = None) -> int:
 def face_burn_damage(card: dict, state: dict | None = None) -> int:
     """Cast burn damage reachable at an opponent's life total (record-first, regex fallback)."""
     from arenamcp.ability_synthesizer import Damage
+    from arenamcp.combat_protection import damage_to_player_prevented
 
+    if isinstance(state, dict) and damage_to_player_prevented(
+        state, _opponent_seat(state), card, confirmed_only=True
+    ):
+        return 0
     rec = record_for_card(card, state)
     if record_is_complete(rec):
         if not _has_cast_mode_when_modes_present(rec):
@@ -2101,12 +2112,18 @@ def our_stack_damage(state: dict, *, exclude: Any = None) -> StackDamage:
         iid = entry.get("instance_id")
         if (exclude is not None and iid == exclude) or iid in contested:
             continue  # a counter/answer aimed at this spell makes its damage uncertain
+        from arenamcp.combat_protection import damage_to_player_prevented
+
+        unprotected_opps = {
+            opp for opp in opponents if not damage_to_player_prevented(state, opp, entry, confirmed_only=True)
+        }
         rec = _record_for(entry, state)
         typed_entry = _typed_cast_damage(rec, allow_permanent=False) if rec is not None else None
         if typed_entry is not None:
             amt, scope, each_opponent = typed_entry
             if scope == "face":
-                face += each_opponent
+                if unprotected_opps:
+                    face += each_opponent
                 effects.append((iid, "face", [], True))
                 continue
             parsed = (amt, scope)
@@ -2119,12 +2136,14 @@ def our_stack_damage(state: dict, *, exclude: Any = None) -> StackDamage:
             parsed = damage_effect(entry, kicked=False)
             if parsed is None:
                 if each_opponent and len(lines) == 1 and _ONLY_EACH_OPPONENT.fullmatch(lines[0]):
-                    face += each_opponent  # "deals 3 damage to each opponent." (Boltwave)
+                    if unprotected_opps:
+                        face += each_opponent  # "deals 3 damage to each opponent." (Boltwave)
                     effects.append((iid, "face", [], True))
                 continue
             exact = damage_effect(entry, kicked=True) == parsed  # no kicker that could have added damage
         amount, scope = parsed
-        face += each_opponent
+        if unprotected_opps:
+            face += each_opponent
         if scope == "each":
             hit = [
                 target
@@ -2147,7 +2166,7 @@ def our_stack_damage(state: dict, *, exclude: Any = None) -> StackDamage:
             damage[target] += amount
         at_face = [target for target in targets if target in opponents]
         if scope == "any":
-            face += amount * len(at_face)
+            face += amount * sum(1 for target in at_face if target in unprotected_opps)
         whole = exact and bool(targets) and len(hit) + len(at_face) == len(targets)
         effects.append((iid, scope, hit, whole))
     doomed = frozenset(
@@ -4079,6 +4098,10 @@ def unsafe_play_reason(state: dict, card: dict, action_type: str, metadata: dict
 
         reason = (
             redundant_legend_cast(state, card)
+            or cascade_counter_wasted(card, state)
+            or destroy_removal_targets_indestructible_only(card, state, activation=False, metadata=metadata)
+            or protected_player_damage_wasted(card, state, activation=False, metadata=metadata)
+            or empty_hand_looting_wasted(card, state)
             or damage_removal_kills_nothing(card, state)
             or card_facts_removal_reason(card, state, metadata)
             or power_only_debuff_wasted(card, state)
@@ -4095,6 +4118,8 @@ def unsafe_play_reason(state: dict, card: dict, action_type: str, metadata: dict
 
         return (
             activation_payment_reason(state, card, metadata)
+            or destroy_removal_targets_indestructible_only(card, state, activation=True, metadata=metadata)
+            or protected_player_damage_wasted(card, state, activation=True, metadata=metadata)
             or temporary_shrink_wasted(card, state, activation=True, metadata=metadata)
             or castable_discard_for_minor_effect(card, state, metadata)
             or pointless_self_animation(state, card, metadata)
@@ -4545,3 +4570,1344 @@ def loyalty_minus_exposes_walker(label: str, source: dict, state: dict) -> str:
     )
     logger.info("Loyalty floor: %s", reason)
     return reason
+
+
+# --- Pro play stack & board safety guardrails ---------------------------------
+
+INDESTRUCTIBLE_ABILITY_GRP_ID = 104
+
+_PURE_SPELL_COUNTER_RE = re.compile(r"\bcounter target\b[^.\n]*?\bspell\b", re.IGNORECASE)
+_ABILITY_COUNTER_RE = re.compile(
+    r"\bcounter target\b[^.\n]*?\b(?:triggered |activated )?abilit(?:y|ies)\b",
+    re.IGNORECASE,
+)
+
+_CREATURES_LOSE_ALL_RE = re.compile(
+    r"\b(?:all\s+)?creatures\s+lose\s+all\s+abilities\b",
+    re.IGNORECASE,
+)
+_QUALIFIED_CREATURES_LOSE_RE = re.compile(
+    r"\b(?:attacking|blocking|blocked|tapped|untapped|other|non[a-z]+)\s+creatures\s+lose\s+all\s+abilities\b",
+    re.IGNORECASE,
+)
+_OPP_CREATURES_LOSE_ALL_RE = re.compile(
+    r"\bcreatures\s+your\s+opponents\s+control\s+lose\s+all\s+abilities\b",
+    re.IGNORECASE,
+)
+_OWN_CREATURES_LOSE_ALL_RE = re.compile(
+    r"\bcreatures\s+you\s+control\s+lose\s+all\s+abilities\b",
+    re.IGNORECASE,
+)
+_STATIC_NON_TRIGGER_PREFIX_RE = re.compile(
+    r"^(?:when|whenever|at the beginning|if)\b",
+    re.IGNORECASE,
+)
+_STATIC_END_STEP_EXPIRE_LINE_RE = re.compile(
+    r"^at the beginning of (?:the|each|the next) end step,\s*(?:sacrifice|exile|return)\b",
+    re.IGNORECASE,
+)
+_UNTIL_EOT_LOSE_ALL_RE = re.compile(
+    r"\blose all abilities until end of turn\b",
+    re.IGNORECASE,
+)
+_DOWNSIDE_ETB_EFFECT_RE = re.compile(
+    r"\b(?:"
+    r"you lose\b"
+    r"|skip your next\b"
+    r"|(?:target |an |each )?opponent(?:s)?\s+(?:creates?|draws?|gains?)\b"
+    r"|(?<!opponent\s)(?<!opponents\s)(?<!player\s)sacrifice\s+"
+    r"(?:it|this\b|a\b|an\b|two\b|three\b|\d+\b|another\b|all\b|each\b)"
+    r"|you sacrifice\b"
+    r")",
+    re.IGNORECASE,
+)
+_TRANSFORM_SUBTYPES = frozenset(
+    {"elk", "frog", "toy", "fish", "ape", "boar", "insect", "legitimate businessperson"}
+)
+_LOSE_INDESTRUCTIBLE_TAIL = r"\blose\s+(?:[a-z, ]+\band\s+)?indestructible\b"
+_OPP_PERMS_LOSE_INDESTRUCTIBLE_RE = re.compile(
+    r"\bpermanents?\s+(?:your\s+opponents?|an\s+opponent)\s+controls?\s+" + _LOSE_INDESTRUCTIBLE_TAIL,
+    re.IGNORECASE,
+)
+_OPP_CREATURES_LOSE_INDESTRUCTIBLE_RE = re.compile(
+    r"\bcreatures?\s+(?:your\s+opponents?|an\s+opponent)\s+controls?\s+" + _LOSE_INDESTRUCTIBLE_TAIL,
+    re.IGNORECASE,
+)
+_ALL_PERMS_LOSE_INDESTRUCTIBLE_RE = re.compile(
+    r"\b(?:all\s+)?permanents\s+" + _LOSE_INDESTRUCTIBLE_TAIL,
+    re.IGNORECASE,
+)
+_ALL_CREATURES_LOSE_INDESTRUCTIBLE_RE = re.compile(
+    r"\b(?:all\s+)?creatures\s+" + _LOSE_INDESTRUCTIBLE_TAIL,
+    re.IGNORECASE,
+)
+_ATTACHED_LOSES_ABILITIES_OR_INDESTRUCTIBLE_RE = re.compile(
+    r"\bloses?\s+(?:all abilities|(?:[a-z, ]*\band\s+)?indestructible)\b",
+    re.IGNORECASE,
+)
+_END_STEP_TEMP_EXPIRE_RE = re.compile(
+    r"\bat the beginning of (?:the|each|the next) end step,\s*(?:sacrifice|exile|return)\b"
+    r"|\blose all abilities until end of turn\b",
+    re.IGNORECASE,
+)
+_POSITIVE_ENTERS_COUNTERS_RE = re.compile(
+    r"\benters(?: the battlefield)? with (?:a|an|one|two|three|four|five|six|seven|x|\d+)\s+"
+    r"(?:\+1/\+1|shield|charge|oil|loyalty|energy|divinity|time|lore)\s+counters?\b",
+    re.IGNORECASE,
+)
+
+_DESTROY_CLAUSE_RE = re.compile(r"\bdestroy\s+(?:up to (?:one|two|\d+)\s+)?target\b", re.IGNORECASE)
+_DESTROY_SECONDARY_VALUE_RE = re.compile(
+    r"\b(?:draw (?:a|an|one|two|three|\d+) cards?|create (?:a|an|one|two|\d+)|"
+    r"you gain \d+ life|deals? (?:\d+|x) damage|scry \d+|surveil \d+|exile target)\b",
+    re.IGNORECASE,
+)
+
+_PLAYER_ONLY_DAMAGE_RE = re.compile(
+    r"\bdeals?\s+(?:\d+|x|damage equal to [^.\n]*?)\s+damage to "
+    r"(?:target opponent|target player|each opponent)\b"
+    r"|\bdeals?\s+damage equal to [^.\n]*? to (?:target opponent|target player|each opponent)\b",
+    re.IGNORECASE,
+)
+_TARGET_OPPONENT_ONLY_LOSS_RE = re.compile(
+    r"\btarget (?:opponent|player) loses (?:\d+|x) life\b",
+    re.IGNORECASE,
+)
+_ANY_TARGET_FLING_RE = re.compile(
+    r"\bsacrifice a creature\b[\s\S]*?\bdeals?\s+(?:damage equal to|x damage)\b[^.\n]*\bto any target\b",
+    re.IGNORECASE,
+)
+_NON_DAMAGE_SPELL_VALUE_RE = re.compile(
+    r"\b(?:draws? (?:a|an|one|two|three|x|\d+) cards?|create (?:a|an|one|two|\d+)|"
+    r"you gain (?:\d+|x) life|destroy target|exile target|scry \d+|surveil \d+|"
+    r"put [^.\n]*counters? on|return [^.\n]*to (?:your|its owner'?s?) hand)\b",
+    re.IGNORECASE,
+)
+
+_NUMBER_WORDS: dict[str, int] = {
+    "a": 1,
+    "an": 1,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+_LOOT_LINE_RE = re.compile(
+    r"^(?:you\s+)?draw\s+(?P<draw>a|an|one|two|three|four|five|\d+)\s+cards?"
+    r"(?:,\s*|\s+)then\s+discard\s+(?P<disc>a|an|one|two|three|four|five|\d+|that many)\s+cards?\.?$",
+    re.IGNORECASE,
+)
+_LOOT_IGNORED_KEYWORD_LINE_RE = re.compile(
+    r"^(?:flashback|jump-start|retrace|cycling|flash|split second|storm|cascade|buyback|overload|cleave|harmonize)\b",
+    re.IGNORECASE,
+)
+_GRAVEYARD_FUEL_PAYOFF_RE = re.compile(
+    r"\bhas escape\b"
+    r"|\bescape\s*[—–-]"
+    r"|\bdelve\b"
+    r"|\bdelirium\b"
+    r"|\bfour or more card types among cards in your graveyard\b"
+    r"|\bthreshold\b"
+    r"|\bseven or more cards in your graveyard\b"
+    r"|\bdredge\s+\d+\b"
+    r"|\bequal to the number of (?:card types among cards|[a-z ]*cards?) in (?:your graveyard|all graveyards)\b"
+    r"|\bfor each [^.\n]*?\bcards? in (?:your graveyard|all graveyards)\b",
+    re.IGNORECASE,
+)
+_GRAVEYARD_FUEL_KEYWORDS = frozenset({"escape", "delve", "delirium", "threshold", "dredge"})
+_HAND_SYNERGY_KEYWORDS = frozenset(
+    {"madness", "flashback", "escape", "unearth", "disturb", "embalm", "eternalize", "delve", "dredge"}
+)
+_OWN_DISCARD_PAYOFF_RE = re.compile(
+    r"\bwhenever you (?:cycle or )?discard\b"
+    r"|\bwhenever a player discards\b"
+    r"|\bif you would discard\b"
+    r"|\bwhenever one or more cards? (?:is|are) put into your graveyard\b"
+    r"|\bwhenever you draw\b"
+    r"|\bif you would draw\b"
+    r"|\byou may cast\b[^.\n]*\bfrom your graveyard\b",
+    re.IGNORECASE,
+)
+_HAND_DISCARD_SYNERGY_RE = re.compile(
+    r"\bmadness\b|\bflashback\b|\bescape\s*[—–-]|\bunearth\b|\bdisturb\b|\bembalm\b|\beternalize\b"
+    r"|\breturn target creature card from (?:a|your) graveyard to the battlefield\b",
+    re.IGNORECASE,
+)
+_GY_FLASHBACK_REANIMATION_RE = re.compile(
+    r"\bflashback\b[\s\S]*\breturn target creature card from (?:a|your) graveyard to the battlefield\b"
+    r"|\breturn target creature card from (?:a|your) graveyard to the battlefield\b[\s\S]*\bflashback\b",
+    re.IGNORECASE,
+)
+
+_DRAW_PUNISHER_FORMAT_RE = re.compile(
+    r"\b(?:timeless|historic|cube|eternal|legacy|vintage|modern)\b",
+    re.IGNORECASE,
+)
+_RAW_DRAW_RE = re.compile(
+    r"\b(?:draws?)\s+(?P<n>a|an|one|two|three|four|five|six|seven|\d+|x)\s+cards?\b",
+    re.IGNORECASE,
+)
+_NON_DRAW_SELECTION_RE = re.compile(
+    r"\b(?:look at|reveal)\s+the\s+top\s+(?:two|three|four|five|six|seven|eight|nine|ten|\d+|x)\s+cards?\s+"
+    r"of\s+your\s+library\b[^.\n]*\.?\s*[^.\n]*\bput\b[^.\n]*\binto your hand\b",
+    re.IGNORECASE,
+)
+_CREATURE_UNUSABLE_MANA_RE = re.compile(
+    r"\bspend this mana only to (?:activate abilities|cast (?:noncreature|instant|sorcery|artifact|enchantment))\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class DrawPunisherAdvisory:
+    """Structured advisory when an opponent holds open {1}{B} in a draw-punisher format."""
+
+    open_mana: int
+    multi_draw_spells: tuple[str, ...]
+    non_draw_selection_spells: tuple[str, ...]
+    format_label: str
+    opponent_passed_open: bool
+
+
+def _clean_text_no_parens(text: Any) -> str:
+    cleaned = _normalize_mana_symbols(re.sub(r"<[^>]*>", "", str(text or ""))).replace("’", "'")
+    while re.search(r"\([^()]*\)", cleaned):
+        cleaned = re.sub(r"\([^()]*\)", "", cleaned)
+    return cleaned
+
+
+def _self_subject_re_part(card: dict) -> str:
+    alts = ["this creature", "this permanent", "this", "it", "~", "cardname"]
+    name = str(card.get("name") or "").strip()
+    if name:
+        alts.append(re.escape(name))
+        short = name.split(",", 1)[0].strip()
+        if short and short != name:
+            alts.append(re.escape(short))
+        before_of = short.split(" of ", 1)[0].strip()
+        if len(before_of) >= 3 and before_of != short:
+            alts.append(re.escape(before_of))
+    return "(?:" + "|".join(dict.fromkeys(alts)) + ")"
+
+
+def _is_same_card(left: dict, right: dict) -> bool:
+    if left is right:
+        return True
+    lid = left.get("instance_id")
+    rid = right.get("instance_id")
+    return lid is not None and rid is not None and lid == rid
+
+
+def _parse_small_number(token: str) -> int | None:
+    low = str(token or "").strip().lower()
+    if low.isdigit():
+        return int(low)
+    return _NUMBER_WORDS.get(low)
+
+
+# --- 1. Cascade stack countermagic (#38) -------------------------------------
+
+
+def cascade_counter_wasted(card: dict, state: dict) -> str:
+    """Block casting a pure spell-counterspell while the only opposing spell has Cascade pending.
+
+    Countering a Cascade spell does NOT stop its Cascade triggered ability.
+    Allows ability-counters (which can counter the Cascade trigger itself),
+    modal spells with other live non-counter modes, and countering once Cascade
+    has resolved (for example, when the cascaded payoff spell is on the stack).
+    """
+    from arenamcp.stack_responses import _is_stack_ability, cascade_stack_warnings
+
+    if not isinstance(card, dict) or not isinstance(state, dict) or menu_proves_empty_stack(state):
+        return ""
+    warnings = cascade_stack_warnings(state)
+    if not warnings:
+        return ""
+
+    types = (
+        f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+    )
+    if not any(kind in types for kind in ("instant", "sorcery")):
+        return ""
+
+    cast_text = "\n".join(line for line in _rules_lines(card.get("oracle_text")) if ":" not in line)
+    if not cast_text or not _PURE_SPELL_COUNTER_RE.search(cast_text):
+        return ""
+    if _ABILITY_COUNTER_RE.search(cast_text):
+        return ""
+
+    # If modal with another live non-counter mode, leave the choice to the player/model.
+    if re.search(r"\bchoose (?:one|two|up to)\b", cast_text, re.IGNORECASE) or "•" in cast_text:
+        modes = [m for m in _cast_effects(card) if m]
+        non_counter_modes = [m for m in modes if not _PURE_SPELL_COUNTER_RE.search(m)]
+        live_other = [
+            m
+            for m in non_counter_modes
+            if not (_POWER_ONLY_MODE.match(m) and not power_debuff_has_combat_use(state))
+        ]
+        if live_other:
+            return ""
+
+    local = _local_seat(state)
+    cascade_ids = {w.spell_id for w in warnings if w.spell_id is not None}
+    cascade_names = {w.spell.lower() for w in warnings}
+    opp_spells = [
+        obj
+        for obj in (state.get("stack") or [])
+        if isinstance(obj, dict)
+        and (obj.get("controller_seat_id") or obj.get("owner_seat_id")) not in (None, local)
+        and not _is_stack_ability(obj)
+    ]
+    for spell in opp_spells:
+        sid = spell.get("instance_id")
+        sname = str(spell.get("name") or "").lower()
+        is_cascade_parent = (sid is not None and sid in cascade_ids) or (
+            sid is None and sname in cascade_names
+        )
+        if not is_cascade_parent:
+            return ""
+
+    spell_name = warnings[0].spell
+    return (
+        f"Do not counter {spell_name} while its Cascade trigger is still on the stack — "
+        "countering it does not stop Cascade; pass to let Cascade resolve and counter the cascaded spell instead"
+    )
+
+
+# --- 2. Temporary ETB / ability suppression guard (#30) -----------------------
+
+
+def _permanent_lost_all_abilities(permanent: dict) -> bool:
+    """Whether ``permanent`` itself shows stripped/overridden abilities (e.g. Oko Elk)."""
+    if not isinstance(permanent, dict):
+        return False
+    if permanent.get("lost_all_abilities") or permanent.get("abilities_removed"):
+        return True
+    removed = {str(r).strip().lower() for r in (permanent.get("removed_abilities") or ())}
+    if removed & {"all abilities", "all", "*"}:
+        return True
+    has_printed_text = bool(str(permanent.get("oracle_text") or "").strip())
+    if (
+        "ability_grp_ids" in permanent
+        and not permanent.get("ability_grp_ids")
+        and not permanent.get("granted_abilities")
+        and not permanent.get("keywords")
+        and not permanent.get("native_abilities_incomplete")
+        and has_printed_text
+    ):
+        return True
+    raw_subtypes = [
+        str(s).strip().lower().removeprefix("subtype_")
+        for s in (permanent.get("subtypes") or ())
+        if str(s).strip()
+    ]
+    printed_type_line = str(permanent.get("type_line") or "").lower()
+    if (
+        raw_subtypes
+        and all(sub in _TRANSFORM_SUBTYPES and sub not in printed_type_line for sub in raw_subtypes)
+        and not permanent.get("keywords")
+        and not permanent.get("ability_grp_ids")
+        and not permanent.get("granted_abilities")
+        and (
+            permanent.get("modified_power") is not None
+            or permanent.get("modified_toughness") is not None
+            or bool(permanent.get("modified_types"))
+            or bool(permanent.get("modified_name"))
+            or bool(permanent.get("card_types"))
+        )
+    ):
+        return True
+    return False
+
+
+def _standalone_static_lines(text: str) -> list[str]:
+    """Return non-empty lowercase lines that are standalone static abilities (no ':' or trigger/if prefix)."""
+    out: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or ":" in line or '"' in line or _STATIC_NON_TRIGGER_PREFIX_RE.match(line):
+            continue
+        out.append(line)
+    return out
+
+
+def temporary_creature_ability_suppressors(state: dict) -> list[dict]:
+    """Active battlefield permanents removing all creature abilities temporarily (until end step/EOT).
+
+    Only matches standalone static ability lines (ignoring unactivated ':' abilities
+    and triggered/conditional lines). Permanent static suppressors without an end-step
+    sacrifice or until-end-of-turn expiration are NOT included.
+    """
+    if not isinstance(state, dict):
+        return []
+    local = _local_seat(state)
+    found: list[dict] = []
+    for perm in state.get("battlefield") or ():
+        if not isinstance(perm, dict) or perm.get("is_phased_out"):
+            continue
+        if _permanent_lost_all_abilities(perm):
+            continue
+        text = _clean_text_no_parens(perm.get("oracle_text") or "").lower()
+        if not text:
+            continue
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        has_end_step_expire = any(
+            ":" not in line and _STATIC_END_STEP_EXPIRE_LINE_RE.match(line) for line in lines
+        )
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        affects_ours = False
+        for line in _standalone_static_lines(text):
+            line_affects_ours = False
+            if _OPP_CREATURES_LOSE_ALL_RE.search(line):
+                line_affects_ours = local is None or ctrl != local
+            elif _OWN_CREATURES_LOSE_ALL_RE.search(line):
+                line_affects_ours = local is None or ctrl == local
+            elif _CREATURES_LOSE_ALL_RE.search(line) and not _QUALIFIED_CREATURES_LOSE_RE.search(line):
+                line_affects_ours = True
+            if line_affects_ours and (has_end_step_expire or _UNTIL_EOT_LOSE_ALL_RE.search(line)):
+                affects_ours = True
+                break
+        if affects_ours:
+            found.append(perm)
+    return found
+
+
+def creature_relies_on_entry_abilities(card: dict) -> bool:
+    """Whether a creature has an ETB trigger, 'as ~ enters' replacement, or positive enters-with counters.
+
+    Excludes vanilla/keyword-only creatures, 'enters tapped' only, pure 'enters or attacks'
+    value bodies, self-sacrifice ETB drawbacks, and downside-ETB lines ('you lose',
+    'skip your next', 'opponent creates', self-sacrifice).
+    """
+    if not isinstance(card, dict):
+        return False
+    types = (
+        f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+    )
+    if "creature" not in types:
+        return False
+    text = _clean_text_no_parens(card.get("oracle_text") or "")
+    if not text:
+        return False
+    subject = _self_subject_re_part(card)
+    self_sac_etb = re.compile(
+        rf"\b(?:when\s+{subject}\s+enters(?: the battlefield)?|"
+        rf"if\s+{subject}\s+would\s+enter(?: the battlefield)?),\s*sacrifice\s+(?:it|{subject})\b",
+        re.IGNORECASE,
+    )
+    if self_sac_etb.search(text):
+        return False
+    as_enters = re.compile(
+        rf"\bas\s+{subject}\s+enters(?: the battlefield)?\b"
+        rf"|\byou may have\s+{subject}\s+enter(?: the battlefield)?\s+as\s+a\s+copy\b",
+        re.IGNORECASE,
+    )
+    when_enters = re.compile(
+        rf"\bwhen(?:ever)?\s+{subject}\s+enters(?: the battlefield)?,\s*(?P<effect>.+)",
+        re.IGNORECASE,
+    )
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or ":" in line:
+            continue
+        if as_enters.search(line) and not _DOWNSIDE_ETB_EFFECT_RE.search(line):
+            return True
+        if _POSITIVE_ENTERS_COUNTERS_RE.search(line):
+            return True
+        match = when_enters.search(line)
+        if match and not _DOWNSIDE_ETB_EFFECT_RE.search(match.group("effect")):
+            return True
+    return False
+
+
+def temporary_etb_suppression_reason(card: dict, state: dict) -> str:
+    """Guard against casting an ETB / as-enters creature while a temporary ability suppressor is active."""
+    if not creature_relies_on_entry_abilities(card):
+        return ""
+    suppressors = temporary_creature_ability_suppressors(state)
+    if not suppressors:
+        return ""
+    supp_names = ", ".join(dict.fromkeys(str(p.get("name") or "ability suppressor") for p in suppressors))
+    card_name = str(card.get("name") or "this creature")
+    return (
+        f"Temporary ability suppressor ({supp_names}) removes all creature abilities until end step — "
+        f"casting {card_name} now blanks its entry abilities; wait until next turn"
+    )
+
+
+def temporary_etb_suppression_note(state: dict) -> str:
+    """Prompt advisory when a temporary ability suppressor is on board and hand holds entry creatures."""
+    suppressors = temporary_creature_ability_suppressors(state)
+    if not suppressors:
+        return ""
+    affected = list(
+        dict.fromkeys(
+            str(c.get("name") or "?")
+            for c in (state.get("hand") or ())
+            if isinstance(c, dict) and creature_relies_on_entry_abilities(c)
+        )
+    )
+    supp_names = ", ".join(dict.fromkeys(str(p.get("name") or "ability suppressor") for p in suppressors))
+    if affected:
+        return (
+            f"TEMPORARY ABILITY SUPPRESSION: {supp_names} removes all creature abilities until end step. "
+            f"Hold entry-ability creatures ({', '.join(affected)}) until next turn so their ETB/as-enters abilities work."
+        )
+    return (
+        f"TEMPORARY ABILITY SUPPRESSION: {supp_names} removes all creature abilities until end step — "
+        "avoid casting creatures that rely on ETB or as-enters abilities this turn."
+    )
+
+
+# --- 3. Player protection-from-everything & indestructible target discipline (#26) ---
+
+
+def _board_strips_indestructible(permanent: dict, battlefield: list[dict] | None) -> bool:
+    """Whether an active board permanent strips ``permanent``'s abilities or Indestructible."""
+    if not battlefield:
+        return False
+    perm_ctrl = permanent.get("controller_seat_id")
+    if perm_ctrl is None:
+        perm_ctrl = permanent.get("owner_seat_id")
+    perm_id = permanent.get("instance_id")
+    perm_is_creature = is_creature_now(permanent)
+
+    for source in battlefield:
+        if not isinstance(source, dict) or source is permanent or source.get("is_phased_out"):
+            continue
+        if _permanent_lost_all_abilities(source):
+            continue
+        rules = _clean_text_no_parens(source.get("oracle_text") or "").lower()
+        if not rules:
+            continue
+        if (
+            "indestructible" not in rules
+            and "lose all abilities" not in rules
+            and "loses all abilities" not in rules
+        ):
+            continue
+        src_ctrl = source.get("controller_seat_id")
+        if src_ctrl is None:
+            src_ctrl = source.get("owner_seat_id")
+
+        # Attached Aura/Equipment stripping abilities or indestructible.
+        att_id = source.get("attached_to_id")
+        if att_id is None:
+            att_id = source.get("parent_instance_id")
+        if perm_id is not None and att_id == perm_id:
+            if any(
+                _ATTACHED_LOSES_ABILITIES_OR_INDESTRUCTIBLE_RE.search(line)
+                for line in _standalone_static_lines(rules)
+            ):
+                return True
+
+        # Standalone static "creatures lose all abilities" (Dress Down / Humility) — creatures only.
+        if perm_is_creature:
+            for line in _standalone_static_lines(rules):
+                if _OPP_CREATURES_LOSE_ALL_RE.search(line):
+                    if perm_ctrl is None or src_ctrl is None or perm_ctrl != src_ctrl:
+                        return True
+                elif _OWN_CREATURES_LOSE_ALL_RE.search(line):
+                    if perm_ctrl is None or src_ctrl is None or perm_ctrl == src_ctrl:
+                        return True
+                elif _CREATURES_LOSE_ALL_RE.search(line) and not _QUALIFIED_CREATURES_LOSE_RE.search(line):
+                    return True
+
+        # Board "lose hexproof and indestructible" / "lose indestructible" effects (e.g. Shadowspear).
+        if "indestructible" in rules:
+            if _OPP_PERMS_LOSE_INDESTRUCTIBLE_RE.search(rules):
+                if perm_ctrl is None or src_ctrl is None or perm_ctrl != src_ctrl:
+                    return True
+            if perm_is_creature and _OPP_CREATURES_LOSE_INDESTRUCTIBLE_RE.search(rules):
+                if perm_ctrl is None or src_ctrl is None or perm_ctrl != src_ctrl:
+                    return True
+            for line in _standalone_static_lines(rules):
+                if (
+                    _ALL_PERMS_LOSE_INDESTRUCTIBLE_RE.search(line)
+                    and "opponents control" not in line
+                    and "you control" not in line
+                ):
+                    return True
+                if (
+                    perm_is_creature
+                    and _ALL_CREATURES_LOSE_INDESTRUCTIBLE_RE.search(line)
+                    and "opponents control" not in line
+                    and "you control" not in line
+                ):
+                    return True
+    return False
+
+
+def is_permanent_indestructible(
+    permanent: dict,
+    battlefield: list[dict] | None = None,
+) -> bool:
+    """Whether ``permanent`` (creature, artifact, enchantment, planeswalker) currently has Indestructible."""
+    if not isinstance(permanent, dict):
+        return False
+    bf = battlefield.get("battlefield") if isinstance(battlefield, dict) else battlefield
+    if _board_strips_indestructible(permanent, bf):
+        return False
+    ability_ids = permanent.get("ability_grp_ids") or ()
+    has_id = any(
+        isinstance(gid, int) and not isinstance(gid, bool) and gid == INDESTRUCTIBLE_ABILITY_GRP_ID
+        for gid in ability_ids
+    )
+    granted = any("indestructible" in str(g).lower() for g in (permanent.get("granted_abilities") or ()))
+    removed = {str(r).strip().lower() for r in (permanent.get("removed_abilities") or ())}
+    if (removed & {"all abilities", "all", "*", "indestructible"}) and not (has_id or granted):
+        return False
+    if has_id or granted:
+        return True
+    if _permanent_lost_all_abilities(permanent):
+        return False
+    return has_combat_keyword(permanent, "indestructible")
+
+
+def can_destroy_permanent(
+    permanent: dict,
+    battlefield: list[dict] | None = None,
+) -> bool:
+    """Whether a 'destroy' effect can actually destroy ``permanent`` (False when Indestructible)."""
+    return not is_permanent_indestructible(permanent, battlefield=battlefield)
+
+
+def _state_with_normalized_basic_lands(state: dict) -> dict:
+    if "battlefield" not in state:
+        return state
+    normalized_bf = [
+        (
+            {**p, "oracle_text": ""}
+            if isinstance(p, dict) and p.get("oracle_text") is None and _is_basic_land(p)
+            else p
+        )
+        for p in (state.get("battlefield") or ())
+    ]
+    return {**state, "battlefield": normalized_bf}
+
+
+def _has_storm_card_in_hand(state: dict, *, exclude_card: dict | None = None) -> bool:
+    for held in state.get("hand") or ():
+        if not isinstance(held, dict):
+            continue
+        if exclude_card is not None and _is_same_card(held, exclude_card):
+            continue
+        if any(
+            str(k).strip().lower().removeprefix("keyword_") == "storm" for k in (held.get("keywords") or ())
+        ):
+            return True
+        cleaned = _clean_text_no_parens(held.get("oracle_text") or "")
+        if any(re.match(r"^storm\b", line.strip(), re.IGNORECASE) for line in cleaned.splitlines()):
+            return True
+    return False
+
+
+_SUPERTYPE_WORDS = frozenset({"legendary", "basic", "snow", "world", "ongoing"})
+
+
+def _effective_type_line_view(perm: dict) -> dict:
+    """Shallow view with live ``card_types`` reflected in ``type_line`` for target matching."""
+    ctypes = perm.get("card_types")
+    if isinstance(ctypes, list) and ctypes:
+        printed = str(perm.get("type_line") or "")
+        printed_left, _sep, printed_subs = printed.partition("—")
+        supers = [str(s).removeprefix("SuperType_") for s in (perm.get("super_types") or ()) if s]
+        if not supers and printed_left:
+            supers = [tok for tok in printed_left.split() if tok.lower() in _SUPERTYPE_WORDS]
+        live_types = [str(t).removeprefix("CardType_") for t in ctypes if t]
+        live_left = " ".join([*supers, *live_types])
+        subtypes = [str(s).removeprefix("SubType_") for s in (perm.get("subtypes") or ()) if s]
+        if subtypes:
+            live = f"{live_left} — {' '.join(subtypes)}"
+        elif printed_subs.strip():
+            live = f"{live_left} — {printed_subs.strip()}"
+        else:
+            live = live_left
+        return {**perm, "type_line": live}
+    return perm
+
+
+def destroy_removal_targets_indestructible_only(
+    card: dict,
+    state: dict,
+    *,
+    activation: bool = False,
+    metadata: dict | None = None,
+) -> str:
+    """Block pure 'destroy target ...' instant/sorcery removal or activation when every matching opposing target is Indestructible."""
+    if not isinstance(card, dict) or not isinstance(state, dict):
+        return ""
+    local_seat = _local_seat(state)
+    if local_seat is None:
+        return ""
+    if activation:
+        _cost, effect = _offered_ability(card, metadata)
+        oracle = _clean_text_no_parens(effect).lower()
+        if not oracle:
+            return ""
+    else:
+        types = f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+        if not any(kind in types for kind in ("instant", "sorcery")):
+            return ""
+        if any(
+            perm in types
+            for perm in ("creature", "artifact", "enchantment", "planeswalker", "land", "battle")
+        ):
+            return ""
+        if _has_spell_cast_payoff(_state_with_normalized_basic_lands(state), card) or _has_storm_card_in_hand(
+            state, exclude_card=card
+        ):
+            return ""
+        oracle = _clean_text_no_parens(
+            "\n".join(line for line in _rules_lines(card.get("oracle_text")) if ":" not in line)
+        ).lower()
+    if not _DESTROY_CLAUSE_RE.search(oracle) or re.search(r"\bexile\b", oracle):
+        return ""
+    if any(
+        phrase in oracle
+        for phrase in (
+            "choose ",
+            "you may",
+            "up to",
+            "any target",
+            "target player",
+            "return it",
+            "return that",
+        )
+    ):
+        return ""
+    # Allow if there is an unconditional non-destroy payoff (draw, tokens, life gain, burn).
+    without_if_destroyed = re.sub(r"\bif [^.\n]*destroyed this way[^.\n]*\.?", "", oracle)
+    if _DESTROY_SECONDARY_VALUE_RE.search(without_if_destroyed):
+        return ""
+
+    requirements = RulesEngine._infer_target_requirements(oracle)
+    if requirements["player_target"] or requirements["must_control"] == "you":
+        return ""
+    if requirements["zones"] - {"battlefield"} or not (
+        requirements["types"] or requirements["permanent_target"]
+    ):
+        return ""
+
+    bf = list(state.get("battlefield") or ())
+    opposing_pairs: list[tuple[dict, dict]] = []
+    for permanent in bf:
+        if not isinstance(permanent, dict) or permanent.get("is_phased_out"):
+            continue
+        ctrl = permanent.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = permanent.get("owner_seat_id")
+        if ctrl is None or ctrl == local_seat:
+            continue
+        opposing_pairs.append((permanent, _effective_type_line_view(permanent)))
+    if not opposing_pairs or any(not view.get("type_line") for _orig, view in opposing_pairs):
+        return ""
+
+    orig_by_view = {id(view): orig for orig, view in opposing_pairs}
+    matched_views = RulesEngine._match_battlefield_targets(
+        [view for _orig, view in opposing_pairs], local_seat, None, requirements
+    )
+    if not matched_views:
+        return ""
+    matched = [orig_by_view[id(v)] for v in matched_views]
+    if all(is_permanent_indestructible(p, battlefield=bf) for p in matched):
+        names = ", ".join(dict.fromkeys(str(p.get("name") or "permanent") for p in matched))
+        return f"all matching opposing target(s) ({names}) are indestructible; 'destroy' will not remove them"
+    return ""
+
+
+def indestructible_destroy_target_warning(
+    source: dict,
+    target: dict,
+    *,
+    activation: bool = False,
+    metadata: dict | None = None,
+    battlefield: list[dict] | None = None,
+) -> str:
+    """Warn before targeting an Indestructible permanent with any 'destroy' ETB, mode, or removal."""
+    if not isinstance(source, dict) or not isinstance(target, dict):
+        return ""
+    if not is_permanent_indestructible(target, battlefield=battlefield):
+        return ""
+    if activation:
+        _cost, raw = _offered_ability(source, metadata)
+    else:
+        raw = str(source.get("oracle_text") or "")
+    text = _clean_text_no_parens(raw).lower()
+    if not _DESTROY_CLAUSE_RE.search(text):
+        return ""
+    # If the same sentence/effect also exiles instead of destroying, do not warn.
+    destroy_sentences = [
+        s for s in re.split(r"[.\n•]+", text) if _DESTROY_CLAUSE_RE.search(s) and "exile" not in s
+    ]
+    if not destroy_sentences:
+        return ""
+    tname = str(target.get("name") or "target permanent")
+    sname = str(source.get("name") or "this destroy effect")
+    return f"{tname} is indestructible — {sname}'s destroy effect will not destroy it"
+
+
+def destroy_etb_indestructible_note(state: dict) -> str:
+    """Advisory warning when hand holds a destroy ETB/modal card and all matching opposing targets are indestructible."""
+    if not isinstance(state, dict):
+        return ""
+    local_seat = _local_seat(state)
+    if local_seat is None:
+        return ""
+    bf = list(state.get("battlefield") or ())
+    opposing_pairs = [
+        (p, _effective_type_line_view(p))
+        for p in bf
+        if isinstance(p, dict)
+        and not p.get("is_phased_out")
+        and (
+            p.get("controller_seat_id") if p.get("controller_seat_id") is not None else p.get("owner_seat_id")
+        )
+        not in (None, local_seat)
+    ]
+    if not opposing_pairs or any(not view.get("type_line") for _orig, view in opposing_pairs):
+        return ""
+    orig_by_view = {id(view): orig for orig, view in opposing_pairs}
+    opposing_views = [view for _orig, view in opposing_pairs]
+    notes: list[str] = []
+    for card in state.get("hand") or ():
+        if not isinstance(card, dict):
+            continue
+        text = _clean_text_no_parens(card.get("oracle_text") or "").lower()
+        if not _DESTROY_CLAUSE_RE.search(text):
+            continue
+        destroy_clauses = [
+            s.strip() for s in re.split(r"[.\n•]+", text) if _DESTROY_CLAUSE_RE.search(s) and "exile" not in s
+        ]
+        if not destroy_clauses:
+            continue
+        for clause in destroy_clauses:
+            norm_clause = re.sub(r"\bdestroy\s+up to (?:one|two|\d+)\s+target\b", "destroy target", clause)
+            reqs = RulesEngine._infer_target_requirements(norm_clause)
+            if reqs["player_target"] or reqs["must_control"] == "you" or reqs["zones"] - {"battlefield"}:
+                continue
+            if not (reqs["types"] or reqs["permanent_target"]):
+                continue
+            matched_views = RulesEngine._match_battlefield_targets(opposing_views, local_seat, None, reqs)
+            matched = [orig_by_view[id(v)] for v in matched_views]
+            if matched and all(is_permanent_indestructible(p, battlefield=bf) for p in matched):
+                t_names = ", ".join(dict.fromkeys(str(p.get("name") or "permanent") for p in matched))
+                c_name = str(card.get("name") or "destroy effect")
+                notes.append(
+                    f"INDESTRUCTIBLE TARGET WARNING: Opposing {t_names} has Indestructible — "
+                    f"{c_name}'s destroy effect will not destroy it."
+                )
+                break
+    return "\n".join(dict.fromkeys(notes))
+
+
+def protected_player_damage_wasted(
+    card: dict,
+    state: dict,
+    *,
+    activation: bool = False,
+    metadata: dict | None = None,
+) -> str:
+    """Block player-only damage/burn/fling against an opponent with confirmed protection from everything.
+
+    Never blocks:
+    - unconfirmed Path C protection fallbacks (advisory-only via ``player_protection_advisory_note``),
+    - untargeted life loss ('each opponent loses N life', which bypasses protection),
+    - unpreventable damage ('damage can't be prevented'),
+    - spells/activations with secondary non-damage payoffs (draw, tokens, life gain),
+    - 'any target' damage/fling when an opposing creature or planeswalker can be targeted.
+    """
+    from arenamcp.combat_protection import damage_to_player_prevented, unprotected_opponent_planeswalkers
+    from arenamcp.player_protection import opponent_has_protection_from_everything
+
+    if not isinstance(card, dict) or not isinstance(state, dict):
+        return ""
+    opp = _opponent_seat(state)
+    if opp is None or not opponent_has_protection_from_everything(state, confirmed_only=True):
+        return ""
+    if activation:
+        _cost, raw = _offered_ability(card, metadata)
+        text = _clean_text_no_parens(raw).lower()
+    else:
+        types = f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+        if not any(kind in types for kind in ("instant", "sorcery")):
+            return ""
+        text = _clean_text_no_parens(
+            "\n".join(line for line in _rules_lines(card.get("oracle_text")) if ":" not in line)
+        ).lower()
+    if not text or _NON_DAMAGE_SPELL_VALUE_RE.search(text) or "choose " in text:
+        return ""
+
+    # Targeted opponent life loss is still illegal because protection prevents targeting.
+    if _TARGET_OPPONENT_ONLY_LOSS_RE.search(text) and "any target" not in text and "creature" not in text:
+        return "opponent has protection from everything and cannot be targeted"
+
+    if not damage_to_player_prevented(state, opp, card, confirmed_only=True):
+        return ""
+
+    if _PLAYER_ONLY_DAMAGE_RE.search(text) and not re.search(
+        r"\b(?:creature|planeswalker|any target)\b", text
+    ):
+        return "opponent has protection from everything — player-only damage deals 0 damage"
+
+    # Sacrifice-creature fling aimed at any target with zero opposing creatures/planeswalkers.
+    if _ANY_TARGET_FLING_RE.search(text):
+        has_opp_target = bool(_opposing_creatures(state) or unprotected_opponent_planeswalkers(state, opp))
+        if not has_opp_target:
+            return (
+                "opponent has protection from everything and no opposing creatures or planeswalkers — "
+                "flinging at a protected player sacrifices your creature for 0 damage"
+            )
+    return ""
+
+
+def player_protection_advisory_note(state: dict) -> str:
+    """Concise prompt warning when the opponent has active protection from everything."""
+    from arenamcp.combat_protection import protected_player_combat_warning
+
+    return protected_player_combat_warning(state)
+
+
+# --- 4. Exiling self-sacrificing recursive creatures on the stack (#31) -------
+
+
+def target_worth_exiling_before_self_sacrifice(target: dict, state: dict) -> bool:
+    """True when ``target`` has a self-sacrifice ETB on the stack AND graveyard recursion.
+
+    Control: returns False for non-recursive self-sacrificing creatures so they
+    do not receive exile-in-response urgency.
+    """
+    from arenamcp.stack_responses import creature_graveyard_recursion, self_sacrifice_etb_on_stack
+
+    return bool(creature_graveyard_recursion(target)) and self_sacrifice_etb_on_stack(target, state)
+
+
+def should_preserve_exile_on_stack_sacrifice(card: dict, state: dict) -> bool:
+    """True when ``card`` exiles a creature/permanent and an opposing recursive self-sacrificer is on board."""
+    from arenamcp.stack_responses import _can_exile_creature_at_instant_speed, recursive_sacrifice_targets
+
+    if not isinstance(card, dict) or not isinstance(state, dict):
+        return False
+    targets = recursive_sacrifice_targets(state)
+    if not targets:
+        return False
+    return any(_can_exile_creature_at_instant_speed(card, target) for target, _kind in targets)
+
+
+# --- 5. Empty-hand looting guard with discard-payoff exception (#16) ----------
+
+
+def looting_draw_discard_counts(card: dict) -> tuple[int, int] | None:
+    """Return ``(draw_n, discard_n)`` for a pure net-negative ``draw N, discard M`` (M >= N) spell."""
+    if not isinstance(card, dict):
+        return None
+    types = (
+        f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+    )
+    if not any(kind in types for kind in ("instant", "sorcery")):
+        return None
+    if any(
+        perm in types for perm in ("creature", "artifact", "enchantment", "planeswalker", "land", "battle")
+    ):
+        return None
+    cleaned = _clean_text_no_parens(card.get("oracle_text") or "")
+    if not cleaned:
+        return None
+    effect_lines = [
+        line.strip()
+        for line in cleaned.splitlines()
+        if line.strip() and ":" not in line and not _LOOT_IGNORED_KEYWORD_LINE_RE.match(line.strip())
+    ]
+    if len(effect_lines) != 1:
+        return None
+    line = effect_lines[0]
+    if re.search(r"\b(?:may|unless|choose|target)\b", line, re.IGNORECASE):
+        return None
+    match = _LOOT_LINE_RE.fullmatch(line)
+    if not match:
+        return None
+    draw_n = _parse_small_number(match.group("draw"))
+    disc_raw = match.group("disc").strip().lower()
+    disc_n = draw_n if disc_raw == "that many" else _parse_small_number(disc_raw)
+    if draw_n is None or disc_n is None or draw_n < 1 or disc_n < draw_n:
+        return None
+    return draw_n, disc_n
+
+
+def _is_basic_land(perm: dict) -> bool:
+    tl = str(perm.get("type_line") or "").lower()
+    if "basic" in tl and "land" in tl:
+        return True
+    supers = {str(s).lower().removeprefix("supertype_") for s in (perm.get("super_types") or ())}
+    return "basic" in supers and _is_land_card(perm)
+
+
+def has_active_discard_payoff(state: dict, *, exclude_card: dict | None = None) -> bool:
+    """Whether our board, remaining hand, or graveyard provides a payoff for looting/discarding."""
+    if not isinstance(state, dict):
+        return False
+    local = _local_seat(state)
+    if local is None:
+        return True
+    check_state = _state_with_normalized_basic_lands(state)
+    if exclude_card and _has_spell_cast_payoff(check_state, exclude_card):
+        return True
+    for perm in check_state.get("battlefield") or ():
+        if not isinstance(perm, dict) or perm.get("is_phased_out"):
+            continue
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        if ctrl != local:
+            continue
+        if _permanent_lost_all_abilities(perm):
+            continue
+        if any(
+            str(k).strip().lower().removeprefix("keyword_") in _GRAVEYARD_FUEL_KEYWORDS
+            for k in (perm.get("keywords") or ())
+        ):
+            return True
+        raw = perm.get("oracle_text")
+        if raw is None:
+            return True
+        text = _clean_text_no_parens(raw)
+        if _OWN_DISCARD_PAYOFF_RE.search(text) or _GRAVEYARD_FUEL_PAYOFF_RE.search(text):
+            return True
+    for held in state.get("hand") or ():
+        if not isinstance(held, dict):
+            continue
+        if exclude_card is not None and _is_same_card(held, exclude_card):
+            continue
+        if any(
+            str(k).strip().lower().removeprefix("keyword_") in _HAND_SYNERGY_KEYWORDS
+            for k in (held.get("keywords") or ())
+        ):
+            return True
+        htext = _clean_text_no_parens(held.get("oracle_text") or "")
+        if _HAND_DISCARD_SYNERGY_RE.search(htext) or _GRAVEYARD_FUEL_PAYOFF_RE.search(htext):
+            return True
+    for gy in state.get("graveyard") or ():
+        if not isinstance(gy, dict):
+            continue
+        owner = gy.get("owner_seat_id")
+        if owner is not None and owner != local:
+            continue
+        if exclude_card is not None and _is_same_card(gy, exclude_card):
+            continue
+        if any(
+            str(k).strip().lower().removeprefix("keyword_") in _GRAVEYARD_FUEL_KEYWORDS
+            for k in (gy.get("keywords") or ())
+        ):
+            return True
+        gtext = _clean_text_no_parens(gy.get("oracle_text") or "")
+        if _GY_FLASHBACK_REANIMATION_RE.search(gtext) or _GRAVEYARD_FUEL_PAYOFF_RE.search(gtext):
+            return True
+    return False
+
+
+def empty_hand_looting_wasted(card: dict, state: dict) -> str:
+    """Block casting net-negative looting (draw N, discard M >= N) that empties hand with no payoff."""
+    if not isinstance(card, dict) or not isinstance(state, dict) or "hand" not in state:
+        return ""
+    if state.get("hand_complete") is False:
+        return ""
+    if (state.get("hand_coverage") or {}).get("complete") is False:
+        return ""
+    hand_cards = state.get("hand") or ()
+    hand_count = state.get("hand_count")
+    if isinstance(hand_count, int) and not isinstance(hand_count, bool) and hand_count > len(hand_cards):
+        return ""
+    counts = looting_draw_discard_counts(card)
+    if counts is None:
+        return ""
+    draw_n, disc_n = counts
+    other_hand = [c for c in hand_cards if isinstance(c, dict) and not _is_same_card(c, card)]
+    if len(other_hand) + draw_n - disc_n > 0:
+        return ""
+    if has_active_discard_payoff(state, exclude_card=card):
+        return ""
+    name = str(card.get("name") or "this looting spell")
+    return (
+        f"{name} draws {draw_n} and discards {disc_n} with {len(other_hand)} other card(s) in hand, "
+        "leaving 0 cards in hand and no active discard payoff"
+    )
+
+
+# --- 6. Open {1}{B} draw-punisher warning & non-draw selection (#39) ----------
+
+
+def is_draw_punisher_format(state: dict) -> bool:
+    """True for Eternal/Cube/Timeless/Historic formats where flash {1}{B} draw punishers exist."""
+    if not isinstance(state, dict):
+        return False
+    raw = " ".join(
+        str(state.get(k) or "") for k in ("format_name", "event_id", "event_name", "format")
+    ).strip()
+    if not raw:
+        return False
+    if _DRAW_PUNISHER_FORMAT_RE.search(raw):
+        return True
+    # Also match compound Arena event IDs like "CubeDraft_Powered_20261215" or "Timeless_Ladder".
+    low = raw.lower()
+    return any(
+        tok in low for tok in ("timeless", "historic", "cube", "eternal", "legacy", "vintage", "modern")
+    )
+
+
+def _format_label(state: dict) -> str:
+    for key in ("format_name", "event_id", "event_name", "format"):
+        val = str(state.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def opponent_has_open_1b(state: dict) -> tuple[bool, int]:
+    """Return ``(has_open_1b, total_open_mana)`` for an opponent with Black sources & >=2 open mana."""
+    if not isinstance(state, dict):
+        return False, 0
+    opp = _opponent_seat(state)
+    if opp is None:
+        return False, 0
+    zones = state.get("zones") or {}
+    opp_hand = zones.get("opponent_hand_count")
+    opp_hand_src = zones.get("opponent_hand_count_source")
+    if (
+        isinstance(opp_hand, int)
+        and not isinstance(opp_hand, bool)
+        and opp_hand <= 0
+        and opp_hand_src != "unknown"
+    ):
+        return False, 0
+
+    from arenamcp.mulligan_policy import _land_colors
+
+    total_open = 0
+    has_black = False
+    turn_num = (state.get("turn") or {}).get("turn_number")
+
+    for player in state.get("players") or ():
+        if not isinstance(player, dict) or player.get("seat_id") != opp:
+            continue
+        pool = player.get("mana_pool") or {}
+        if isinstance(pool, dict):
+            for color, amount in pool.items():
+                if isinstance(amount, int) and not isinstance(amount, bool) and amount > 0:
+                    total_open += amount
+                    if str(color).strip().upper() in ("B", "BLACK"):
+                        has_black = True
+
+    for perm in state.get("battlefield") or ():
+        if not isinstance(perm, dict) or perm.get("is_phased_out") or perm.get("is_tapped"):
+            continue
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        if ctrl != opp:
+            continue
+        oracle = _clean_text_no_parens(perm.get("oracle_text") or "")
+        if _CREATURE_UNUSABLE_MANA_RE.search(oracle):
+            continue
+        tline = str(perm.get("type_line") or "").lower()
+        ctypes = {str(t).lower().removeprefix("cardtype_") for t in (perm.get("card_types") or ())}
+        is_land = "land" in tline or "land" in ctypes
+        is_creature = "creature" in tline or "creature" in ctypes
+        if is_creature:
+            sick = bool(
+                perm.get("summoning_sickness")
+                or (
+                    isinstance(turn_num, int)
+                    and not isinstance(turn_num, bool)
+                    and perm.get("turn_entered_battlefield") == turn_num
+                )
+            )
+            if sick and not has_combat_keyword(perm, "haste"):
+                continue
+        if not is_land:
+            if not (re.search(r":\s*add\b", oracle, re.IGNORECASE) or perm.get("color_production")):
+                continue
+        colors = set(_land_colors(perm))
+        for raw_c in perm.get("color_production") or ():
+            tok = str(raw_c).strip().upper().removeprefix("MANACOLOR_").removeprefix("COLOR_")
+            if tok in ("B", "BLACK"):
+                colors.add("B")
+            elif tok in ("W", "U", "R", "G", "C", "ANY"):
+                colors.add(tok)
+        if not colors and re.search(r"\bswamp\b|\{b\}|mana of any color", oracle, re.IGNORECASE):
+            colors.add("B")
+        if (
+            is_land
+            and not colors
+            and oracle
+            and not re.search(r"\badd\b|search your library", oracle, re.IGNORECASE)
+        ):
+            continue
+        if "B" in colors or "ANY" in colors:
+            has_black = True
+        total_open += 1
+
+    return (total_open >= 2 and has_black), total_open
+
+
+_IMMEDIATE_PERMANENT_DRAW_LINE_RE = re.compile(
+    r"^(?:when(?:ever)?\s+[^,\n]*?\b(?:enters(?: the battlefield)?|you cast)\b|i\s*[—–-])",
+    re.IGNORECASE,
+)
+_LATER_SAGA_CHAPTER_RE = re.compile(r"^(?:ii|iii|iv|v|vi)\s*[—–-]", re.IGNORECASE)
+
+
+def _line_raw_draw_count(line: str) -> int:
+    total = 0
+    for match in _RAW_DRAW_RE.finditer(line):
+        tok = match.group("n").strip().lower()
+        if tok == "x":
+            total += 2
+        else:
+            parsed = _parse_small_number(tok)
+            if parsed:
+                total += parsed
+    return total
+
+
+def spell_raw_draw_count(card: dict) -> int:
+    """Count cards explicitly drawn by casting ``card`` (0 for non-draw 'put into hand' selection).
+
+    For permanents, never sums separate triggers across lines (e.g. an ETB draw
+    plus a dies draw counts only the immediate cast/ETB draw event, not 2).
+    """
+    if not isinstance(card, dict):
+        return 0
+    lines = [
+        cleaned.strip()
+        for raw in _rules_lines(card.get("oracle_text"))
+        if ":" not in raw and (cleaned := _clean_text_no_parens(raw)).strip()
+    ]
+    if not lines:
+        return 0
+    types = (
+        f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
+    )
+    is_permanent = any(
+        perm in types for perm in ("creature", "artifact", "enchantment", "planeswalker", "land", "battle")
+    )
+    if is_permanent:
+        immediate_counts = [
+            _line_raw_draw_count(line)
+            for line in lines
+            if _IMMEDIATE_PERMANENT_DRAW_LINE_RE.match(line)
+            or (not _STATIC_NON_TRIGGER_PREFIX_RE.match(line) and not _LATER_SAGA_CHAPTER_RE.match(line))
+        ]
+        return max(immediate_counts, default=0)
+    bullet_counts: list[int] = []
+    non_bullet_total = 0
+    for line in lines:
+        if line.startswith("•"):
+            bullet_counts.append(_line_raw_draw_count(line))
+        else:
+            non_bullet_total += _line_raw_draw_count(line)
+    return non_bullet_total + max(bullet_counts, default=0)
+
+
+def is_non_draw_card_selection(card: dict) -> bool:
+    """True when ``card`` looks at/reveals library cards and puts cards into hand WITHOUT drawing."""
+    if not isinstance(card, dict) or spell_raw_draw_count(card) > 0:
+        return False
+    text = _clean_text_no_parens(
+        "\n".join(line for line in _rules_lines(card.get("oracle_text")) if ":" not in line)
+    )
+    return bool(text and _NON_DRAW_SELECTION_RE.search(text))
+
+
+def classify_draw_punisher_exposure(card: dict, state: dict) -> str:
+    """Classify ``card`` under open {1}{B} draw-punisher risk.
+
+    Returns ``'immune_non_draw_selection'`` for non-draw library-to-hand selection
+    (immune to draw triggers), ``'multi_draw_risk'`` for raw multi-draw spells when
+    an Eternal/Cube/Timeless/Historic opponent holds {1}{B} open, or ``''``.
+    """
+    if is_non_draw_card_selection(card):
+        return "immune_non_draw_selection"
+    if not is_draw_punisher_format(state):
+        return ""
+    has_1b, _open_mana = opponent_has_open_1b(state)
+    if not has_1b:
+        return ""
+    if spell_raw_draw_count(card) >= 2:
+        return "multi_draw_risk"
+    return ""
+
+
+def draw_punisher_advisory(state: dict) -> DrawPunisherAdvisory | None:
+    """Return structured advisory when opponent holds {1}{B} open in a draw-punisher format and we hold multi-draw."""
+    if not is_draw_punisher_format(state):
+        return None
+    has_1b, open_mana = opponent_has_open_1b(state)
+    if not has_1b:
+        return None
+    hand = [c for c in (state.get("hand") or ()) if isinstance(c, dict)]
+    multi_draws = tuple(
+        dict.fromkeys(str(c.get("name") or "?") for c in hand if spell_raw_draw_count(c) >= 2)
+    )
+    if not multi_draws:
+        return None
+    non_draws = tuple(dict.fromkeys(str(c.get("name") or "?") for c in hand if is_non_draw_card_selection(c)))
+    turn = state.get("turn") or {}
+    local = _local_seat(state)
+    phase = str(turn.get("phase") or "").lower()
+    step = str(turn.get("step") or "").lower()
+    opp_passed_open = local is not None and (
+        turn.get("active_player") == local or "end" in phase or "end" in step
+    )
+    return DrawPunisherAdvisory(
+        open_mana=open_mana,
+        multi_draw_spells=multi_draws,
+        non_draw_selection_spells=non_draws,
+        format_label=_format_label(state),
+        opponent_passed_open=opp_passed_open,
+    )
+
+
+def draw_punisher_warning_note(state: dict) -> str:
+    """Concise advisory warning before firing raw multi-draw into open {1}{B} in Eternal/Cube/Timeless/Historic."""
+    adv = draw_punisher_advisory(state)
+    if adv is None:
+        return ""
+    draws = ", ".join(adv.multi_draw_spells)
+    posture = "passed with" if adv.opponent_passed_open else "has"
+    if adv.non_draw_selection_spells:
+        immune = ", ".join(adv.non_draw_selection_spells)
+        return (
+            f"OPEN {{1}}{{B}} DRAW-PUNISHER WARNING: Opponent {posture} {{1}}{{B}} open "
+            f"({adv.open_mana} open mana with Black) in {adv.format_label} — firing raw multi-draw "
+            f"({draws}) risks a flash draw-punisher. Non-draw selection ({immune}) puts cards into "
+            "your hand without drawing and is immune to draw triggers."
+        )
+    return (
+        f"OPEN {{1}}{{B}} DRAW-PUNISHER WARNING: Opponent {posture} {{1}}{{B}} open "
+        f"({adv.open_mana} open mana with Black) in {adv.format_label} — firing raw multi-draw "
+        f"({draws}) risks a flash draw-punisher (unlike non-draw 'put into your hand' selection, "
+        "raw draws trigger draw punishers)."
+    )
+
+
+def board_safety_advisories(state: dict) -> str:
+    """Aggregated non-blocking board/hand advisories (player protection, Dress Down-class, indestructible, open {1}{B})."""
+    notes = [
+        note
+        for note in (
+            player_protection_advisory_note(state),
+            temporary_etb_suppression_note(state),
+            destroy_etb_indestructible_note(state),
+            draw_punisher_warning_note(state),
+        )
+        if note
+    ]
+    return "\n".join(notes)

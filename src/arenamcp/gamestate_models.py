@@ -9,7 +9,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from arenamcp.player_protection import active_player_protection
+from arenamcp.player_protection import (
+    PROTECTION_FROM_EVERYTHING_ABILITY_GRP_IDS,
+    active_player_protection,
+)
 
 
 class ZoneType(Enum):
@@ -76,6 +79,10 @@ class GameObject:
     # spells/abilities (Rampant Growth → "Put", Goldspan → "Resolve" cast,
     # etc.) leave this False so they aren't counted as the turn's land drop.
     entered_via_play_land: bool = False
+    # Whether this permanent entered the battlefield via resolving a cast spell
+    # (ZoneTransfer category == "Resolve") vs being put/returned/flickered onto
+    # the battlefield (False). None when battlefield entry provenance is unknown.
+    entered_from_cast: bool | None = None
     # Combat status
     is_attacking: bool = False
     is_blocking: bool = False
@@ -216,6 +223,8 @@ class GameObject:
             result["is_phased_out"] = True
         if self.entered_via_play_land:
             result["entered_via_play_land"] = True
+        if self.entered_from_cast is not None:
+            result["entered_from_cast"] = self.entered_from_cast
         if self.class_level is not None:
             result["class_level"] = self.class_level
         if self.copied_from_grp_id is not None:
@@ -277,8 +286,12 @@ class Player:
     life_gained_this_game: int = 0
     counters: dict[str, int] = field(default_factory=dict)
     has_enduring_story: bool | None = None  # public persistent Storied designation
+    # Player-targeted abilities granted by GRE AnnotationType_AddAbility
+    # (e.g. grpId 266 = Protection from Everything).
+    ability_grp_ids: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict:
+        ability_grp_ids = sorted(self.ability_grp_ids)
         return {
             "seat_id": self.seat_id,
             "life_total": self.life_total,
@@ -291,6 +304,10 @@ class Player:
             "team_id": self.team_id,
             "status": self.status,
             "controller_seat_id": self.controller_seat_id,
+            "ability_grp_ids": ability_grp_ids,
+            "protection_from_everything": bool(
+                PROTECTION_FROM_EVERYTHING_ABILITY_GRP_IDS.intersection(ability_grp_ids)
+            ),
         }
 
 

@@ -121,7 +121,28 @@ SHARED_TACTICAL_RULES_PARTS: tuple[tuple[str | None, str], ...] = (
     (
         "equipment",
         "For haste-granting equipment, weigh equipping summoning-sick creatures for attacks or tap abilities; "
-        "equip only when offered and avoid shuffling equipment without concrete gain (note shroud blocks targeting). ",
+        "equip only when offered and avoid shuffling equipment without concrete gain (note shroud blocks targeting), "
+        "except when a target-trigger engine rewards cheap/free re-equips across creatures. ",
+    ),
+    (
+        "mana_float",
+        "Before casting mass-bounce/mass-sacrifice spells or mass land-untappers, consider floating excess mana first so it carries across resolution. ",
+    ),
+    (
+        "hand_size",
+        "Respect exact hand-size engine thresholds (hold to reach 7 on draw step, or drop from 8 to 7 before activating). ",
+    ),
+    (
+        "burst_mana",
+        "Hold consumable zero-mana burst rocks when you have no immediate payoff unless emptying your hand for a symmetrical reset or hand-size threshold. ",
+    ),
+    (
+        "cantrip",
+        "Prefer scry/look cantrips before draw-then-put-back cantrips; hold draw-then-put-back cantrips to pair with shuffle/fetch effects unless forced. ",
+    ),
+    (
+        "free_cast",
+        "When an effect lets you cast spells without paying mana costs, prefer the free alternate cast over tapping mana. ",
     ),
     (
         None,

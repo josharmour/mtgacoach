@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 from arenamcp.board_model import our_commanders
 from arenamcp.land_mana import basic_types, enters_tapped, land_colors
@@ -19,6 +21,15 @@ _LANDFALL = re.compile(
     r"(?:you may )?add one mana of any colou?r\.",
     re.I,
 )
+_DOMAIN_RE = re.compile(r"\bdomain\b|for each basic land type among lands you control", re.I)
+_TRIGGER_PREFIX_RE = re.compile(r"^\s*(?:when|whenever|at the beginning|if|as|enchant|level)\b", re.I)
+_COLORED_PIP_RE = re.compile(r"\{([WUBRG](?:/[WUBRG2P])?)\}", re.I)
+
+
+def _card_type_text(card: dict[str, Any]) -> str:
+    tl = str(card.get("type_line") or "")
+    ct = " ".join(str(t).removeprefix("CardType_") for t in (card.get("card_types") or ()))
+    return f"{tl} {ct}".lower()
 
 
 def _rules(card):
@@ -88,20 +99,202 @@ class LandLine:
     reason: str
 
 
-def _wanted_kinds(hand, commanders, priority=()):
-    """Basic land types ranked by what the hand and command zone actually need.
+def _activated_ability_costs(permanents: Sequence[dict[str, Any]]) -> list[str]:
+    """Extract mana-cost strings from activated abilities on active controlled permanents."""
+    costs: list[str] = []
+    for card in permanents:
+        if not isinstance(card, dict) or card.get("is_phased_out") or card.get("removed_abilities"):
+            continue
+        text = re.sub(r"\([^)]*\)", "", _rules(card))
+        for line in text.splitlines():
+            if ":" not in line:
+                continue
+            cost_part, _ = line.split(":", 1)
+            cost_part = cost_part.strip().strip('"“”')
+            if not cost_part or _TRIGGER_PREFIX_RE.match(cost_part):
+                continue
+            if len(cost_part.split()) > 10:
+                continue
+            pips = _COLORED_PIP_RE.findall(cost_part)
+            if pips:
+                normalized = "".join(
+                    "{" + sym + "}" for pip in pips for sym in pip.upper().split("/") if sym in "WUBRG"
+                )
+                if normalized:
+                    costs.append(normalized)
+    return costs
 
-    A type whose colour appears in those mana costs is tried first; when the
-    deck profile supplies a colour priority it leads the ranking, so a choice
-    land becomes the variant the deck's plan wants next.
+
+def _has_domain_card(cards: Sequence[Any]) -> bool:
+    """True when any card in hand, battlefield, or command zone has Domain."""
+    for card in cards:
+        if isinstance(card, dict):
+            text = _rules(card)
+        else:
+            raw = getattr(card, "card", None)
+            text = _rules(raw) if isinstance(raw, dict) else ""
+        if text and _DOMAIN_RE.search(text):
+            return True
+    return False
+
+
+def _wanted_kinds(hand, commanders, priority=(), *, battlefield=()):
+    """Basic land types ranked by hand, command zone, battlefield activated abilities, and Domain.
+
+    Scans spell mana costs in hand/command zone, activated ability mana costs on
+    controlled battlefield permanents (e.g. WUBRG activations), and Domain cards
+    seeking missing basic land types. When the deck profile supplies a colour
+    priority it leads the ranking.
     """
-    costs = [c.get("mana_cost") or "" for c in hand] + [c.cost for c in commanders]
-    need = {
-        kind: sum(_normalize_mana_symbols(cost).count("{" + symbol + "}") for cost in costs)
+    spell_costs = [c.get("mana_cost") or "" for c in hand if isinstance(c, dict)] + [
+        c.cost for c in commanders
+    ]
+    ability_costs = _activated_ability_costs(battlefield)
+    spell_need = {
+        kind: sum(_normalize_mana_symbols(cost).count("{" + symbol + "}") for cost in spell_costs)
         for kind, symbol in _TYPES.items()
     }
+    ability_need = {
+        kind: sum(cost.count("{" + symbol + "}") for cost in ability_costs) for kind, symbol in _TYPES.items()
+    }
+    board_lands = [
+        c
+        for c in battlefield
+        if isinstance(c, dict) and not c.get("is_phased_out") and "land" in _card_type_text(c)
+    ]
+    controlled_colors: set[str] = set()
+    controlled_types: set[str] = set()
+    for land in board_lands:
+        controlled_colors.update(_produces(land, board_lands))
+        controlled_types.update(basic_types(land))
+    has_domain = _has_domain_card((*hand, *battlefield, *commanders))
+
     lead = {symbol: index for index, symbol in enumerate(priority)}
-    return tuple(sorted(_TYPES, key=lambda kind: (lead.get(_TYPES[kind], len(lead)), -need[kind], kind)))
+
+    def _rank(kind: str) -> tuple[int, int, int, int, str]:
+        symbol = _TYPES[kind]
+        missing_ability = int(ability_need[kind] > 0 and symbol not in controlled_colors)
+        missing_domain = int(has_domain and kind.lower() not in controlled_types)
+        missing_spell = int(spell_need[kind] > 0 and symbol not in controlled_colors)
+        total_pips = spell_need[kind] + ability_need[kind]
+        return (
+            lead.get(symbol, len(lead)),
+            -(missing_ability + missing_domain),
+            -missing_spell,
+            -total_pips,
+            kind,
+        )
+
+    return tuple(sorted(_TYPES, key=_rank))
+
+
+def rank_tutor_lands(candidates: Sequence[dict[str, Any]], state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rank land-tutor candidates by activated-ability colors, Domain types, and hand/commander needs."""
+    local = get_local_seat_id(state)
+    board = state.get("battlefield") or []
+    own = [
+        c
+        for c in board
+        if isinstance(c, dict)
+        and not c.get("is_phased_out")
+        and (local is None or (c.get("controller_seat_id") or c.get("owner_seat_id")) == local)
+    ]
+    own_lands = [c for c in own if "land" in _card_type_text(c)]
+    hand = [c for c in state.get("hand") or [] if isinstance(c, dict)]
+    commanders = [c for c in our_commanders(state) if not c.blocked_by and c.cost]
+
+    controlled_colors: set[str] = set()
+    controlled_types: set[str] = set()
+    for land in own_lands:
+        controlled_colors.update(_produces(land, own_lands))
+        controlled_colors.update(land_colors(land, own_lands))
+        controlled_types.update(basic_types(land))
+
+    ability_costs = _activated_ability_costs(own)
+    spell_costs = [c.get("mana_cost") or "" for c in hand] + [c.cost for c in commanders]
+    ability_colors = {s for cost in ability_costs for s in "WUBRG" if f"{{{s}}}" in cost}
+    spell_colors = {
+        s for cost in spell_costs for s in "WUBRG" if f"{{{s}}}" in _normalize_mana_symbols(cost).upper()
+    }
+    missing_ability_colors = ability_colors - controlled_colors
+    missing_spell_colors = spell_colors - controlled_colors
+    has_domain = _has_domain_card((*hand, *own, *commanders))
+    pip_weights = {
+        s: sum(
+            _normalize_mana_symbols(cost).upper().count(f"{{{s}}}") for cost in (*spell_costs, *ability_costs)
+        )
+        for s in "WUBRG"
+    }
+
+    def _score(cand: dict[str, Any]) -> tuple[int, int, int, int, int, int, str]:
+        after = [*own_lands, cand]
+        colors = set(_produces(cand, after)) | set(land_colors(cand, after))
+        btypes = basic_types(cand)
+        unlocks_ability = len(colors & missing_ability_colors)
+        unlocks_domain = len(btypes - controlled_types) if has_domain else 0
+        unlocks_spell = len(colors & missing_spell_colors)
+        enables_existing = sum(len(_produces(c, after) - _produces(c, own_lands)) for c in own_lands)
+        pip_value = sum(pip_weights[s] for s in colors if s in pip_weights)
+        return (
+            -(unlocks_ability + unlocks_domain),
+            -unlocks_ability,
+            -unlocks_spell,
+            -enables_existing,
+            -pip_value,
+            -len(colors),
+            str(cand.get("name") or ""),
+        )
+
+    return sorted(candidates, key=_score)
+
+
+def tutor_land_note(candidates: Sequence[dict[str, Any]], state: dict[str, Any]) -> str:
+    """Summarize why the top tutored land unlocks activated-ability colors or Domain."""
+    if not candidates:
+        return ""
+    local = get_local_seat_id(state)
+    board = state.get("battlefield") or []
+    own = [
+        c
+        for c in board
+        if isinstance(c, dict)
+        and not c.get("is_phased_out")
+        and (local is None or (c.get("controller_seat_id") or c.get("owner_seat_id")) == local)
+    ]
+    own_lands = [c for c in own if "land" in _card_type_text(c)]
+    hand = [c for c in state.get("hand") or [] if isinstance(c, dict)]
+    commanders = [c for c in our_commanders(state) if not c.blocked_by and c.cost]
+
+    controlled_colors: set[str] = set()
+    controlled_types: set[str] = set()
+    for land in own_lands:
+        controlled_colors.update(_produces(land, own_lands))
+        controlled_colors.update(land_colors(land, own_lands))
+        controlled_types.update(basic_types(land))
+
+    ability_costs = _activated_ability_costs(own)
+    ability_colors = {s for cost in ability_costs for s in "WUBRG" if f"{{{s}}}" in cost}
+    missing_ability = ability_colors - controlled_colors
+    has_domain = _has_domain_card((*hand, *own, *commanders))
+    if not missing_ability and not has_domain:
+        return ""
+
+    ranked = rank_tutor_lands(candidates, state)
+    best = ranked[0]
+    after = [*own_lands, best]
+    best_colors = set(_produces(best, after)) | set(land_colors(best, after))
+    best_types = basic_types(best)
+    reasons: list[str] = []
+    added_ability = sorted(best_colors & missing_ability)
+    if added_ability:
+        reasons.append(f"unlocks missing activated-ability color(s) {'/'.join(added_ability)}")
+    if has_domain:
+        added_types = sorted(t.capitalize() for t in (best_types - controlled_types))
+        if added_types:
+            reasons.append(f"adds Domain basic type(s) {'/'.join(added_types)}")
+    if not reasons:
+        return ""
+    return f"LAND TUTOR PRIORITY: {best.get('name') or 'Land'} {' and '.join(reasons)}."
 
 
 def _profile_colour_priority(state, playbook_fn=None):
@@ -138,15 +331,13 @@ def commander_land_line(decision, state, playbook_fn=None):
         return None
     board = state.get("battlefield") or []
     # Build development lines on quiet boards. Use Arena’s current price when a cost modifier is present.
-    if any(
-        "creature" in str(c.get("type_line")).lower() and c.get("controller_seat_id") != local for c in board
-    ):
+    if any("creature" in _card_type_text(c) and c.get("controller_seat_id") != local for c in board):
         return None
     if any(re.search(r"lands?[^.]*your opponents control enter tapped", _rules(c), re.I) for c in board):
         return None
     modified_costs = any(re.search(r"spells?[^.]*cost[^.]*\b(?:more|less)\b", _rules(c), re.I) for c in board)
     own = [c for c in board if c.get("controller_seat_id") == local and not c.get("is_phased_out")]
-    lands = [c for c in own if "land" in str(c.get("type_line")).lower()]
+    lands = [c for c in own if "land" in _card_type_text(c)]
     untapped = [c for c in lands if not c.get("is_tapped")]
     hand = state.get("hand") or []
     engines = [c for c in hand if _engine(c)]
@@ -165,7 +356,7 @@ def commander_land_line(decision, state, playbook_fn=None):
     for o in decision.options:
         if o.meta.get("actionType") == "ActionType_Play":
             card = find_source(state, o.meta)
-            if card and "land" in str(card.get("type_line")).lower():
+            if card and "land" in _card_type_text(card):
                 offered.append((o.option_id, card))
         if o.meta.get("actionType") == "ActionType_Cast" and o.payable is True:
             card = find_source(state, o.meta)
@@ -178,20 +369,29 @@ def commander_land_line(decision, state, playbook_fn=None):
     # need, led by the deck profile's colour priority when one is available:
     # a type whose colour the profile wants next is tried first, so the
     # profile drives which variant a choice land becomes.
-    wanted_kinds = _wanted_kinds(hand, commanders, _profile_colour_priority(state, playbook_fn=playbook_fn))
+    wanted_kinds = _wanted_kinds(
+        hand,
+        commanders,
+        _profile_colour_priority(state, playbook_fn=playbook_fn),
+        battlefield=own,
+    )
+    ability_costs = _activated_ability_costs(own)
+    controlled_types = set().union(*(basic_types(c) for c in lands)) if lands else set()
+    has_domain = _has_domain_card((*hand, *own, *commanders))
     for oid, land in offered:
         for first, tapped, pay, kind in _variants(land, lands, life=life, kinds=wanted_kinds):
             field = [*lands, first]
             sources = [_produces(c, field) for c in untapped + ([] if tapped else [first])]
             sources += [set("WUBRG")] * triggers
             label = land["name"] + (f" as a {kind}" if kind else "") + (f" (pay {pay} life)" if pay else "")
-            # Break ties between basic land types by which spells in the
-            # actual hand/command zone need the color and which lands it enables.
+            # Break ties between basic land types by hand/commander/activated-ability
+            # colour demand, Domain types, and which existing lands it enables.
             symbol = _TYPES.get(kind, "")
-            costs = [c.get("mana_cost") or "" for c in hand] + [c.cost for c in commanders]
+            costs = [c.get("mana_cost") or "" for c in hand] + [c.cost for c in commanders] + ability_costs
             fixing = (
                 (
                     sum(_normalize_mana_symbols(cost).count("{" + symbol + "}") for cost in costs)
+                    + (2 if has_domain and kind.lower() not in controlled_types else 0)
                     + sum(len(_produces(c, field) - _produces(c, lands)) for c in lands)
                 )
                 if kind
@@ -274,13 +474,13 @@ def landfall_color(decision, state):
     player = next((p for p in state.get("players") or [] if p.get("seat_id") == local), {})
     if (player.get("life_total") or 0) < 6:
         return None
-    lands = [c for c in own if "land" in str(c.get("type_line")).lower()]
+    lands = [c for c in own if "land" in _card_type_text(c)]
     mana = [_produces(c, lands) for c in lands if not c.get("is_tapped")]
     spells = [(c.name, c.cost, True) for c in our_commanders(state) if not c.blocked_by]
     spells += [
         (c.get("name"), c.get("mana_cost"), False)
         for c in state.get("hand") or []
-        if re.search(r"creature|planeswalker|artifact|enchantment", str(c.get("type_line")), re.I)
+        if re.search(r"creature|planeswalker|artifact|enchantment", _card_type_text(c), re.I)
     ]
     pool = player.get("mana_pool") or {}
     floated = [

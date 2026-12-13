@@ -37,6 +37,7 @@ from typing import Any
 
 __all__ = [
     "CardData",
+    "ComboPair",
     "FormatContext",
     "PickGuidance",
     "PoolNeeds",
@@ -45,6 +46,8 @@ __all__ = [
     "format_context_from_pair_stats",
     "compute_lane",
     "analyze_pool",
+    "is_power_locked_pool",
+    "detect_two_card_combos",
     "evaluate_pack",
     "is_ordinary_basic",
     "opening_pick",
@@ -205,6 +208,7 @@ class CardData:
     games: int = 0  # GIH sample size
     limited_role: dict | None = field(default=None, compare=False, hash=False)
     fixing_colors: tuple[str, ...] = ()  # WUBRG colors fixed/fetched by a fixing land
+    oracle_text: str = field(default="", compare=False, hash=False)
 
     @property
     def is_creature(self) -> bool:
@@ -267,6 +271,19 @@ class PoolNeeds:
     heavy_drops: int = 0  # cmc>=5 nonland
     fixing: int = 0  # nonbasic lands with 2+ colors / fixing tag
     splash_targets: set[str] = field(default_factory=set)  # off-lane bomb colors
+    power_cards: int = 0  # high-impact bombs / fast mana / planeswalkers already secured
+
+
+@dataclass(frozen=True)
+class ComboPair:
+    """Verified 2-card Cube/Limited combo pairing a pack candidate with an owned pool card."""
+
+    pack_grp_id: int
+    pack_name: str
+    pool_grp_id: int
+    pool_name: str
+    combo_type: str
+    reason: str
 
 
 @dataclass
@@ -585,6 +602,7 @@ def normalize_card(source: Any, stats: Any = None) -> CardData:
         games=int(games or 0),
         limited_role=role,
         fixing_colors=fixing_colors,
+        oracle_text=oracle_text,
     )
 
 
@@ -663,6 +681,79 @@ def compute_lane(pool: Sequence[CardData], fmt: FormatContext) -> LaneState:
     return LaneState(main_colors=tuple(main[:3]), weights=weights, counts=counts)
 
 
+def _clean_oracle_text(raw: str) -> str:
+    text = html.unescape(re.sub(r"<[^>]*>", "", str(raw or ""))).replace("’", "'").lower()
+    symbols = re.findall(r"\{[^}]*\}", text)
+    masked = re.sub(r"\{[^}]*\}", lambda _m, n=iter(range(len(symbols))): f"\x00{next(n)}\x00", text)
+    while re.search(r"\([^()]*\)", masked):
+        masked = re.sub(r"\([^()]*\)", "", masked)
+    return re.sub(r"\x00(\d+)\x00", lambda m: symbols[int(m.group(1))], masked)
+
+
+def _max_same_color_pips(mana_cost: str) -> int:
+    """Highest count of non-hybrid pips of any single color in ``mana_cost``."""
+    counts: dict[str, int] = {}
+    for pip in _PIP_RE.findall((mana_cost or "").split(" // ", 1)[0]):
+        if "/" in pip:
+            continue  # hybrid or Phyrexian pip is flexible
+        sym = pip.strip().upper().lstrip("O")
+        if sym in COLOR_LETTERS:
+            counts[sym] = counts.get(sym, 0) + 1
+    return max(counts.values(), default=0)
+
+
+def _color_pip_counts(mana_cost: str) -> dict[str, int]:
+    """Count non-hybrid colored pips per WUBRG color in ``mana_cost``."""
+    counts: dict[str, int] = {}
+    for pip in _PIP_RE.findall((mana_cost or "").split(" // ", 1)[0]):
+        if "/" in pip:
+            continue
+        sym = pip.strip().upper().lstrip("O")
+        if sym in COLOR_LETTERS:
+            counts[sym] = counts.get(sym, 0) + 1
+    return counts
+
+
+_POWER_LAND_RE = re.compile(
+    r"seven cards in hand[^.\n]*draw a card"
+    r"|add \{o?g\} for each creature"
+    r"|add \{o?u\} for each artifact"
+    r"|add \{o?c\}\{o?c\}\{o?c\}",
+    re.IGNORECASE,
+)
+
+
+def _is_power_card(card: CardData, fmt: FormatContext) -> bool:
+    """Whether ``card`` counts toward Pack 2-3 high-power / bomb density."""
+    if card.gih_wr_pct is not None:
+        if card.gih_wr_pct >= fmt.mean_gih_wr_pct + 1.0 * fmt.std_gih_wr_pct:
+            return True
+        if card.iwd_pct is not None and card.iwd_pct >= IWD_PREMIUM_PCT:
+            return True
+        return False
+    if "free_repeatable_mana" in card.tags:
+        return True
+    if "Planeswalker" in card.types:
+        return True
+    ot = _clean_oracle_text(card.oracle_text)
+    if card.is_land:
+        return bool(_POWER_LAND_RE.search(ot))
+    if card.rarity == "mythic":
+        return True
+    if card.rarity == "rare" and bool(card.tags & {"removal", "card_advantage", "evasion"}):
+        return True
+    if "draws seven cards" in ot or "draw seven cards" in ot:
+        return True
+    if "add three mana of any one color" in ot and card.cmc == 0:
+        return True
+    return False
+
+
+def is_power_locked_pool(pool: Sequence[CardData], needs: PoolNeeds, pack_number: int) -> bool:
+    """True in Pack 2-3 when the pool already has high power/bomb density and needs fixing."""
+    return pack_number >= 2 and len(pool) >= 8 and needs.power_cards >= 4 and needs.fixing < 6
+
+
 def analyze_pool(pool: Sequence[CardData], fmt: FormatContext, lane: LaneState) -> PoolNeeds:
     """Census the pool for composition pressure (unrealities ``_analyze_pool``,
     trimmed to the roles our tag derivation can actually see)."""
@@ -683,6 +774,8 @@ def analyze_pool(pool: Sequence[CardData], fmt: FormatContext, lane: LaneState) 
                 needs.early_plays += 1
         if "fixing" in card.tags or (card.is_land and len(card.colors) > 1):
             needs.fixing += 1
+        if _is_power_card(card, fmt):
+            needs.power_cards += 1
         # Off-lane bombs already in the pool define splash targets: fixing
         # that enables casting them gets a composition boost.
         wr = card.gih_wr_pct
@@ -690,6 +783,12 @@ def analyze_pool(pool: Sequence[CardData], fmt: FormatContext, lane: LaneState) 
             for c in card.colors:
                 if c not in main:
                     needs.splash_targets.add(c)
+        elif wr is None and main and not card.is_land and _is_power_card(card, fmt):
+            pip_counts = _color_pip_counts(card.mana_cost)
+            off_colors = [c for c in card.colors if c not in main]
+            # Only splashable single-pip off-lane bombs define splash targets (not triple-pip {B}{B}{B}).
+            if len(off_colors) == 1 and pip_counts.get(off_colors[0], 1) <= 1:
+                needs.splash_targets.add(off_colors[0])
 
     return needs
 
@@ -951,6 +1050,22 @@ def _composition(
         if any(c in needs.splash_targets for c in land_fix) or (not land_fix and "fixing" in card.tags):
             return 1.3, "Fixing that lets you splash the bomb already in your pool"
 
+    # 3b. Power-locked Pack 2-3 pool: elevate dual, rainbow, and fetchland fixing
+    if (
+        pack_number >= 2
+        and pool_size >= 8
+        and needs.power_cards >= 4
+        and needs.fixing < 6
+        and card.is_land
+        and ("fixing" in card.tags or "true_fetchland" in card.tags or len(land_fix) >= 2)
+    ):
+        boost = 1.32 if needs.fixing < 3 else 1.24
+        return (
+            boost,
+            f"Power-locked pool ({needs.power_cards} high-impact cards) — "
+            f"prioritize dual/rainbow/fetch fixing in Pack {pack_number}",
+        )
+
     # 4. Removal quota / saturation
     if "removal" in card.tags:
         if pack_number >= 2 and needs.removal < TARGET_HARD_REMOVAL:
@@ -1004,6 +1119,335 @@ def _wheel_probability(
             (f"Likely wheels (~{prob:.0f}%) — you can take something else and still get it back"),
         )
     return 1.0, prob, None
+
+
+def _is_narrow_wheel_candidate(card: CardData) -> bool:
+    """True for narrow high-CMC or heavy-pip nonland payoffs that often wheel in Cube/Limited."""
+    if card.is_land or "free_repeatable_mana" in card.tags:
+        return False
+    if "removal" in card.tags and card.cmc <= 2:
+        return False
+    max_pips = _max_same_color_pips(card.mana_cost)
+    if max_pips >= 3:
+        return True
+    if card.cmc >= 6 and max_pips >= 2:
+        return True
+    if len(card.colors) >= 3 and card.cmc >= 5:
+        return True
+    return False
+
+
+def _is_contested_early_card(card: CardData) -> bool:
+    """True for broadly contested 1-mana interaction, fast mana, and dual/fetch fixing."""
+    if "free_repeatable_mana" in card.tags:
+        return True
+    if not card.is_land and "removal" in card.tags and card.cmc <= 1:
+        return True
+    if card.is_land and ("fixing" in card.tags or "true_fetchland" in card.tags):
+        return True
+    return False
+
+
+def _structural_wheel_adjustment(
+    card: CardData,
+    pack: Sequence[CardData],
+    pick_number: int,
+    pack_number: int,
+) -> tuple[float, float, str | None]:
+    """Wheel-aware ordering for unrated/Cube early picks (especially Pack 1 and Pack 3 picks 1-5).
+
+    Prefers contested 1-mana interaction and dual/fetch fixing early over narrow high-CMC or
+    heavy-pip payoffs likely to wheel back around the table.
+    """
+    if card.alsa is not None or pick_number >= 6:
+        return 1.0, 0.0, None
+    others = [other for other in pack if other.grp_id != card.grp_id]
+    if _is_narrow_wheel_candidate(card):
+        heavy_pips = _max_same_color_pips(card.mana_cost) >= 3
+        est_prob = max(45.0, (78.0 if heavy_pips else 68.0) - (pick_number - 1) * 5.0)
+        if any(_is_contested_early_card(other) for other in others):
+            return (
+                0.82,
+                est_prob,
+                f"Narrow high-CMC/heavy-pip payoff likely to wheel (~{est_prob:.0f}%) — "
+                "take contested 1-mana interaction or fixing first",
+            )
+        return 1.0, est_prob, None
+    if card.gih_wr_pct is not None:
+        return 1.0, 0.0, None
+    if not card.is_land and "removal" in card.tags and card.cmc <= 1:
+        return (
+            1.12,
+            5.0,
+            "Contested 1-mana interaction — rarely wheels; prioritize over narrow high-CMC payoffs",
+        )
+    if (
+        pack_number in (1, 3)
+        and card.is_land
+        and ("fixing" in card.tags or "true_fetchland" in card.tags)
+        and any(_is_narrow_wheel_candidate(other) for other in others)
+    ):
+        return (
+            1.08,
+            10.0,
+            "Contested dual/fetch fixing — rarely wheels; prioritize over narrow payoffs",
+        )
+    return 1.0, 0.0, None
+
+
+# ---------------------------------------------------------------------------
+# 2-Card Cube / Limited Combo Synergy Detector
+# ---------------------------------------------------------------------------
+
+_DRAW7_WHEEL_RE = re.compile(
+    r"each player (?:discards their hand|shuffles their (?:hand and graveyard|graveyard and hand) into their library|"
+    r"exiles their hand)[^.\n]*?draws? seven cards"
+    r"|each player draws seven cards",
+    re.IGNORECASE,
+)
+_DRAW_LOCK_RE = re.compile(
+    r"(?:each opponent|opponents?) can't draw more than one card each turn"
+    r"|if an opponent would draw a card except the first one they draw in each of their draw steps"
+    r"|whenever an opponent draws a card(?: except the first one they draw in each of their draw steps)?,\s*"
+    r"(?:that player loses|they lose|[^.\n]*?deals? \d+ damage|amass|create)",
+    re.IGNORECASE,
+)
+_TARGET_TRIGGER_ENGINE_RE = re.compile(
+    r"whenever (?:this creature|a creature you control) becomes the target of a spell or ability",
+    re.IGNORECASE,
+)
+_NEGATIVE_TARGET_TRIGGER_RE = re.compile(
+    r"becomes the target of [^,.\n]+,\s*[^\n]*?\b(?:"
+    r"counter (?:that|it|the) (?:spell|ability)"
+    r"|destroy (?:that creature|it|this creature)"
+    r"|sacrifice (?:that creature|it|this creature)"
+    r"|return (?:that creature|it|this creature) to (?:its|their) owner['’]s hand"
+    r")\b",
+    re.IGNORECASE,
+)
+_OPPONENT_ONLY_TARGET_TRIGGER_RE = re.compile(
+    r"becomes the target of (?:a )?(?:spell|ability|spells or abilities|spell or ability) an opponent controls",
+    re.IGNORECASE,
+)
+_CHEAP_EQUIP_RE = re.compile(r"\bequip\b(?:\s*[—–-]\s*|\s+)\{o?[01]\}", re.IGNORECASE)
+_EQUIP_TUTOR_RE = re.compile(
+    r"search your library for an equipment card"
+    r"|put an equipment card from your hand onto the battlefield",
+    re.IGNORECASE,
+)
+_SHOW_AND_TELL_RE = re.compile(
+    r"each player may put an artifact, creature, enchantment, or land card from their hand onto the battlefield",
+    re.IGNORECASE,
+)
+_CREATURE_CHEAT_RE = re.compile(
+    r"put a creature card from your hand onto the battlefield",
+    re.IGNORECASE,
+)
+_GREEN_CHEAT_RE = re.compile(
+    r"search your library for a green creature card,\s*put it onto the battlefield",
+    re.IGNORECASE,
+)
+_OMNISCIENCE_PAYOFF_RE = re.compile(
+    r"you may cast spells from your hand without paying their mana costs",
+    re.IGNORECASE,
+)
+_FASTBOND_RE = re.compile(r"you may play any number of lands on each of your turns", re.IGNORECASE)
+_PLAY_LANDS_GY_RE = re.compile(r"you may play lands from your graveyard", re.IGNORECASE)
+_MASS_BOUNCE_RE = re.compile(r"return all permanents to their owners' hands", re.IGNORECASE)
+_GY_TUTOR_RE = re.compile(
+    r"search your library for (?:a|an|up to (?:two|three)) (?:creature )?cards?,\s*"
+    r"put (?:that card|them|it) into your graveyard",
+    re.IGNORECASE,
+)
+_CHEAP_REANIMATE_RE = re.compile(
+    r"(?:put|return) target creature card from (?:a|your) graveyard onto the battlefield",
+    re.IGNORECASE,
+)
+_COPY_CREATURE_TAP_RE = re.compile(
+    r"create a token that's a copy of another target (?:nonlegendary )?creature",
+    re.IGNORECASE,
+)
+_ETB_UNTAP_RE = re.compile(
+    r"when (?:this creature|~|cardname|[^,.\n]+) enters(?: the battlefield)?,\s*"
+    r"untap target (?:creature|permanent)",
+    re.IGNORECASE,
+)
+
+
+def _combo_roles(card: CardData) -> set[str]:
+    """Classify a card into Oracle-driven 2-card combo halves."""
+    ot = _clean_oracle_text(card.oracle_text)
+    tl_lower = " ".join(card.types).lower()
+    roles: set[str] = set()
+    if _DRAW7_WHEEL_RE.search(ot):
+        roles.add("draw7_wheel")
+    if _DRAW_LOCK_RE.search(ot):
+        roles.add("draw_lock")
+    if any(
+        _TARGET_TRIGGER_ENGINE_RE.search(line)
+        and not _NEGATIVE_TARGET_TRIGGER_RE.search(line)
+        and not _OPPONENT_ONLY_TARGET_TRIGGER_RE.search(line)
+        for line in ot.splitlines()
+    ):
+        roles.add("target_trigger_engine")
+    if "equipment" in tl_lower:
+        if _CHEAP_EQUIP_RE.search(ot):
+            roles.add("cheap_equip")
+        if (
+            "living weapon" in ot
+            or "for mirrodin" in ot
+            or "charge counter" in ot
+            or "combat damage" in ot
+            or "draw two cards" in ot
+            or card.cmc >= 3
+        ):
+            roles.add("payoff_equipment")
+    if _EQUIP_TUTOR_RE.search(ot):
+        roles.add("equipment_tutor")
+    if _SHOW_AND_TELL_RE.search(ot):
+        roles.add("show_and_tell")
+    if _CREATURE_CHEAT_RE.search(ot):
+        roles.add("creature_cheat")
+    if _GREEN_CHEAT_RE.search(ot):
+        roles.add("green_creature_cheat")
+    if _OMNISCIENCE_PAYOFF_RE.search(ot):
+        roles.add("omniscience_payoff")
+    if card.is_creature and card.cmc >= 7:
+        roles.add("huge_creature_payoff")
+    if card.is_creature and "G" in card.colors and card.cmc >= 6:
+        roles.add("huge_green_creature")
+    if _FASTBOND_RE.search(ot):
+        roles.add("fastbond_engine")
+    if _PLAY_LANDS_GY_RE.search(ot):
+        roles.add("play_lands_gy")
+    if _MASS_BOUNCE_RE.search(ot):
+        roles.add("mass_bounce_reset")
+    if _GY_TUTOR_RE.search(ot):
+        roles.add("gy_tutor")
+    if _CHEAP_REANIMATE_RE.search(ot) and card.cmc <= 3:
+        roles.add("cheap_reanimate")
+    if _COPY_CREATURE_TAP_RE.search(ot):
+        roles.add("copy_creature_tap")
+    if _ETB_UNTAP_RE.search(ot):
+        roles.add("etb_untap_creature")
+    return roles
+
+
+_COMBO_PAIRS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "draw7_wheel",
+        "draw_lock",
+        "draw7_lock",
+        "Draw-7 wheel + draw-lock/punisher strips the opponent's hand or drains them immediately",
+    ),
+    (
+        "target_trigger_engine",
+        "cheap_equip",
+        "target_equip_engine",
+        "Repeatable {0}/{1} equip farms target triggers for explosive card and land advantage",
+    ),
+    (
+        "equipment_tutor",
+        "payoff_equipment",
+        "equipment_tutor_package",
+        "Equipment tutor fetches and cheats high-impact Equipment directly onto the battlefield",
+    ),
+    (
+        "show_and_tell",
+        "omniscience_payoff",
+        "show_and_tell_combo",
+        "Show and Tell cheats a free-cast enchantment into play to win on the spot",
+    ),
+    (
+        "show_and_tell",
+        "huge_creature_payoff",
+        "show_and_tell_combo",
+        "Show and Tell cheats a game-ending high-CMC creature directly into play",
+    ),
+    (
+        "creature_cheat",
+        "huge_creature_payoff",
+        "creature_cheat_combo",
+        "Creature-cheat enabler puts a massive high-CMC finisher directly onto the battlefield",
+    ),
+    (
+        "green_creature_cheat",
+        "huge_green_creature",
+        "natural_order_combo",
+        "Green creature tutor cheats a massive green finisher directly from the library",
+    ),
+    (
+        "fastbond_engine",
+        "play_lands_gy",
+        "fastbond_land_loop",
+        "Unlimited land drops pair with graveyard land recursion for explosive mana/strip loops",
+    ),
+    (
+        "fastbond_engine",
+        "draw7_wheel",
+        "fastbond_wheel",
+        "Unlimited land drops immediately deploy lands drawn off a Draw-7",
+    ),
+    (
+        "fastbond_engine",
+        "mass_bounce_reset",
+        "fastbond_reset",
+        "Unlimited land drops redeploy your entire mana base immediately after mass bounce",
+    ),
+    (
+        "gy_tutor",
+        "cheap_reanimate",
+        "reanimator_combo",
+        "Graveyard tutor sets up early turn cheap reanimation",
+    ),
+    (
+        "copy_creature_tap",
+        "etb_untap_creature",
+        "twin_combo",
+        "Copy-creature tapper + ETB untapper creates an infinite combat loop",
+    ),
+)
+
+
+def _as_card_data(item: Any) -> CardData:
+    if isinstance(item, CardData):
+        return item
+    return normalize_card(item)
+
+
+def detect_two_card_combos(pack: Sequence[Any], pool: Sequence[Any]) -> list[ComboPair]:
+    """Detect Oracle-driven 2-card Cube/Limited combos between ``pack`` and ``pool``."""
+    if not pack or not pool:
+        return []
+    pack_cards = [_as_card_data(c) for c in pack]
+    pool_cards = [_as_card_data(c) for c in pool]
+    pool_roles = [(pc, _combo_roles(pc)) for pc in pool_cards]
+    found: list[ComboPair] = []
+    seen: set[tuple[int, int, str]] = set()
+
+    for pk in pack_cards:
+        pk_roles = _combo_roles(pk)
+        if not pk_roles:
+            continue
+        for pl, pl_roles in pool_roles:
+            if not pl_roles or pk.grp_id == pl.grp_id:
+                continue
+            for half_a, half_b, combo_type, reason in _COMBO_PAIRS:
+                if (half_a in pk_roles and half_b in pl_roles) or (half_b in pk_roles and half_a in pl_roles):
+                    key = (pk.grp_id, pl.grp_id, combo_type)
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(
+                            ComboPair(
+                                pack_grp_id=pk.grp_id,
+                                pack_name=pk.name,
+                                pool_grp_id=pl.grp_id,
+                                pool_name=pl.name,
+                                combo_type=combo_type,
+                                reason=reason,
+                            )
+                        )
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -1102,6 +1546,9 @@ def evaluate_pack(
         )
 
     lane_enablers = sum(1 for pc in pool if _counts_as_lane_enabler(pc))
+    combos_by_pack_id: dict[int, list[ComboPair]] = {}
+    for combo in detect_two_card_combos(pack, pool):
+        combos_by_pack_id.setdefault(combo.pack_grp_id, []).append(combo)
     results: list[PickGuidance] = []
     for card in pack:
         reasons: list[str] = []
@@ -1155,12 +1602,28 @@ def evaluate_pack(
         if comp_reason:
             reasons.append(comp_reason)
 
-        # 7. Wheel estimate
+        # 7. Wheel estimate (ALSA polynomial when rated, else structural Cube/Limited wheel awareness)
         wheel_mult, wheel_pct, wheel_reason = _wheel_probability(
             card, pick_number, pack_rank.get(card.grp_id, 99)
         )
+        if card.alsa is None:
+            s_mult, s_pct, s_reason = _structural_wheel_adjustment(card, pack, pick_number, pack_number)
+            wheel_mult = s_mult
+            wheel_pct = s_pct
+            wheel_reason = s_reason
         if wheel_reason:
             reasons.append(wheel_reason)
+
+        # 8. Verified 2-card Cube/Limited combo completion with cards already in the pool
+        card_combos = combos_by_pack_id.get(card.grp_id) or []
+        if card_combos:
+            bonus += 14.0
+            if cast_mult < 0.55 and (
+                needs.fixing >= 1 or len([c for c in card.colors if c not in main]) <= 1 or pack_number <= 2
+            ):
+                cast_mult = max(cast_mult, 0.65)
+            for combo in card_combos[:2]:
+                reasons.insert(0, f"2-card combo with {combo.pool_name}: {combo.reason}")
 
         if isinstance(card.limited_role, dict):
             # A verified link is a small tie-breaker once an actual pair has formed.

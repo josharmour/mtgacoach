@@ -215,7 +215,10 @@ class LogParser:
             "Player.log summarized a GreToClientEvent (%s); its details are missing from the log",
             ", ".join(types) or "no message types",
         )
-        messages = [{"type": f"GREMessageType_{name}", "_summarized": True} for name in requests]
+        messages = [
+            {"type": f"GREMessageType_{name}", "_summarized": True, "summarized_types": types}
+            for name in requests
+        ]
         if not messages:
             messages = [{"type": "GREMessageType_Summarized", "_summarized": True, "summarized_types": types}]
         self._emit_event("GreToClientEvent", {"greToClientEvent": {"greToClientMessages": messages}})

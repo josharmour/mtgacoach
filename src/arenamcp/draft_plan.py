@@ -17,7 +17,9 @@ names nothing, and alternatives joined by "or" count only for what they share
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from arenamcp.set_primer import PAIR_NAMES, normalize_colors
 
@@ -151,3 +153,159 @@ def plan_colors(plan: str, archetypes: list[dict] | None = None) -> PlanColors:
     else:
         main, splash = "", ""
     return PlanColors(main=main, splash=splash, archetype=archetype, uncommitted=bool(mentions) and not main)
+
+
+# --- Zero sunk-cost deckbuilding discipline ----------------------------------
+
+_MANA_PIP_RE = re.compile(r"\{([^}]+)\}")
+_WUBRG = frozenset("WUBRG")
+
+
+def _non_hybrid_pips(mana_cost: str) -> dict[str, int]:
+    """Count non-hybrid, non-Phyrexian colored mana pips on the front face of ``mana_cost``."""
+    counts: dict[str, int] = {}
+    front = str(mana_cost or "").split(" // ", 1)[0]
+    for raw in _MANA_PIP_RE.findall(front):
+        if "/" in raw:
+            continue
+        sym = raw.strip().upper().lstrip("O")
+        if sym in _WUBRG:
+            counts[sym] = counts.get(sym, 0) + 1
+    return counts
+
+
+def _estimated_cmc(card: dict[str, Any]) -> float:
+    for key in ("cmc", "mana_value"):
+        val = card.get(key)
+        if not isinstance(val, bool) and isinstance(val, (int, float)) and val >= 0:
+            return float(val)
+    front = str(card.get("mana_cost") or "").split(" // ", 1)[0]
+    total = 0.0
+    for raw in _MANA_PIP_RE.findall(front):
+        token = raw.strip().upper().lstrip("O")
+        if token.isdigit():
+            total += int(token)
+        elif token in {"X", "Y", "Z"}:
+            continue
+        elif token.startswith("2/"):
+            total += 2.0
+        else:
+            total += 1.0
+    return total
+
+
+def _is_land_card(card: dict[str, Any]) -> bool:
+    tl = str(card.get("type_line") or "").lower()
+    if "land" in tl:
+        return True
+    types = card.get("types") or card.get("card_types") or ()
+    return any("land" in str(t).lower() for t in types)
+
+
+def heavy_pip_cut_candidates(
+    pool: Sequence[dict[str, Any]],
+    primary_colors: str,
+    *,
+    splash_colors: str = "",
+    min_playables: int = 23,
+) -> dict[str, Any]:
+    """Identify heavy-pip or early off-primary spells to cut when core + easy splashes hit ``min_playables``.
+
+    Prevents sunk-cost deckbuilding (forcing early double-/triple-pip off-color picks like
+    ``{3}{B}{B}{B}`` or ``{B}{B}`` into a crisp 2-3 primary-color + light-splash mana base
+    once the deck already has 23+ strong playables).
+    """
+    primary = set(normalize_colors(primary_colors))
+    if not primary or not pool:
+        return {
+            "primary_colors": "",
+            "sufficient_core_playables": False,
+            "core_playable_count": 0,
+            "recommended_cuts": [],
+        }
+    splash = set(normalize_colors(splash_colors)) - primary
+
+    core_playables = 0
+    straining: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    for card in pool:
+        if not isinstance(card, dict) or _is_land_card(card):
+            continue
+        mana_cost = str(card.get("mana_cost") or "")
+        pips = _non_hybrid_pips(mana_cost)
+        off_pips = {c: cnt for c, cnt in pips.items() if c not in primary}
+        total_off = sum(off_pips.values())
+        max_single_off = max(off_pips.values(), default=0)
+        cmc = _estimated_cmc(card)
+
+        is_heavy_off = max_single_off >= 2 or total_off >= 2
+        is_early_off_one_drop = total_off == 1 and cmc <= 1.0
+
+        if is_heavy_off or is_early_off_one_drop:
+            gid = card.get("grp_id")
+            if isinstance(gid, int) and gid in seen_ids:
+                continue
+            if isinstance(gid, int):
+                seen_ids.add(gid)
+            if max_single_off >= 2:
+                pip_desc = "".join(f"{{{c}}}" * cnt for c, cnt in sorted(off_pips.items()))
+                why = f"heavy off-primary pips ({pip_desc}) strain the {normalize_colors(''.join(primary))} mana base"
+            elif total_off >= 2:
+                why = f"multiple off-primary pips ({mana_cost}) strain the {normalize_colors(''.join(primary))} mana base"
+            else:
+                why = f"off-primary 1-drop ({mana_cost}) strains turn-1 mana without belonging to primary colors"
+            straining.append(
+                {
+                    "grp_id": gid,
+                    "name": str(card.get("name") or f"card [{gid}]"),
+                    "mana_cost": mana_cost,
+                    "off_primary_pips": off_pips,
+                    "reason": why,
+                }
+            )
+            continue
+
+        # Primary-color, colorless, or easy single-pip splash playable.
+        if total_off == 0:
+            core_playables += 1
+        elif total_off == 1 and cmc >= 2.0:
+            off_color = next(iter(off_pips))
+            if not splash or off_color in splash or cmc >= 3.0:
+                core_playables += 1
+
+    sufficient = core_playables >= min_playables
+    return {
+        "primary_colors": normalize_colors("".join(primary)),
+        "sufficient_core_playables": sufficient,
+        "core_playable_count": core_playables,
+        "recommended_cuts": straining if sufficient else [],
+    }
+
+
+def deck_build_discipline_note(
+    pool: Sequence[dict[str, Any]],
+    primary_colors: str,
+    *,
+    splash_colors: str = "",
+    min_playables: int = 23,
+) -> str:
+    """Return a concise zero-sunk-cost cut advisory when primary + easy splashes supply 23+ playables."""
+    info = heavy_pip_cut_candidates(
+        pool,
+        primary_colors,
+        splash_colors=splash_colors,
+        min_playables=min_playables,
+    )
+    if not info["sufficient_core_playables"] or not info["recommended_cuts"]:
+        return ""
+    names = ", ".join(
+        f"{item['name']} ({item['mana_cost']})" if item["mana_cost"] else item["name"]
+        for item in info["recommended_cuts"]
+    )
+    return (
+        f"Zero sunk-cost discipline: your primary colors ({info['primary_colors']}) plus easy single-pip "
+        f"splashes already supply {info['core_playable_count']} playables (>={min_playables}). "
+        f"Cut straining heavy-pip / early off-color picks ({names}) rather than warping the mana base "
+        "for sunk-cost early draft picks."
+    )

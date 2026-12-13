@@ -131,7 +131,18 @@ def equipment_opportunity_note(decision, state):
             "it does not stop sacrifice or sweepers. Weigh losing protection on an existing wearer."
             + (" " + relay if relay else "")
         )
-    return "EQUIPMENT OPPORTUNITY: " + " ".join(lines) if lines else ""
+    from arenamcp.equipment_relay import target_trigger_pingpong_note
+
+    pingpong = target_trigger_pingpong_note(decision, state)
+    if lines:
+        if pingpong and pingpong not in " ".join(lines):
+            # Haste lines only ran ping-pong scoped to haste gear + summoning-sick targets;
+            # replace any narrower partial ping-pong suffix with the complete board-wide note.
+            cleaned_lines = [line.split(" TARGET-TRIGGER EQUIP PING-PONG:", 1)[0] for line in lines]
+            cleaned_lines.append(pingpong)
+            return "EQUIPMENT OPPORTUNITY: " + " ".join(cleaned_lines)
+        return "EQUIPMENT OPPORTUNITY: " + " ".join(lines)
+    return "EQUIPMENT OPPORTUNITY: " + pingpong if pingpong else ""
 
 
 def equipment_pass_concern(decision, state, chosen, reason):

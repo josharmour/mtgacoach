@@ -4592,10 +4592,9 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 if oracle:
                     lines.append(f"     {oracle}")
         try:
-            from arenamcp.stack_responses import discard_response_note, shield_response_note
+            from arenamcp.stack_responses import stack_advisory_notes
 
-            notes = [n for n in (shield_response_note(game_state), discard_response_note(game_state)) if n]
-            note = "\n".join(notes)
+            note = stack_advisory_notes(game_state)
         except Exception as exc:  # a prompt note never breaks the prompt
             logger.debug("No stack-response note: %s", exc)
             note = ""
@@ -5199,6 +5198,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         question: str = "",
         *,
         for_planner: bool = False,
+        include_tactical_advisories: bool = True,
     ) -> str:
         """Format the game state into a COMPACT context for the LLM.
 
@@ -5542,7 +5542,82 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         except Exception as e:
             logger.debug(f"MCTS prompt injection skipped: {e}")
 
+        if include_tactical_advisories:
+            try:
+                tactical_notes = self._format_tactical_advisories(game_state)
+                if tactical_notes:
+                    lines.append("")
+                    lines.extend(tactical_notes)
+            except Exception as e:
+                logger.debug(f"Tactical advisories skipped: {e}")
+
         return "\n".join(lines)
+
+    @staticmethod
+    def _format_tactical_advisories(game_state: dict[str, Any]) -> list[str]:
+        """Collect concise board/hand/timing advisories; returns [] on ordinary boards."""
+        from arenamcp.combat_strategy import (
+            indirect_enchantment_targets,
+            post_blockers_debuff_patience_advisory,
+            visible_direct_damage_reach,
+        )
+        from arenamcp.opening_fetches import prefer_surveil_fetch_target, should_hold_fetchland
+        from arenamcp.play_safety import board_safety_advisories
+        from arenamcp.resource_hold import resource_hold_notes
+
+        notes: list[str] = []
+        seen: set[str] = set()
+
+        def _add(text: str) -> None:
+            cleaned = str(text or "").strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                notes.append(cleaned)
+
+        _add(board_safety_advisories(game_state))
+        for hold_note in resource_hold_notes(game_state):
+            _add(hold_note)
+        _add(post_blockers_debuff_patience_advisory(game_state))
+        _add(should_hold_fetchland(game_state))
+
+        reach = visible_direct_damage_reach(game_state)
+        if reach.elevate_lifegain and reach.advisory:
+            _add(reach.advisory)
+
+        for target in indirect_enchantment_targets(game_state)[:2]:
+            _add(f"INDIRECT ENCHANTMENT TARGET: {target.advisory}")
+
+        decision_ctx = game_state.get("decision_context") or {}
+        dec_type = str(decision_ctx.get("type") or "").lower()
+        if dec_type in ("search", "search_library"):
+            raw_candidates = [
+                c
+                for c in (
+                    decision_ctx.get("candidates")
+                    or game_state.get("pending_selection_objects")
+                    or game_state.get("library")
+                    or []
+                )
+                if isinstance(c, dict)
+            ]
+            land_candidates = [
+                c
+                for c in raw_candidates
+                if "land"
+                in f"{c.get('type_line') or ''} {' '.join(str(t) for t in (c.get('card_types') or ()))}".lower()
+            ]
+            if land_candidates and len(land_candidates) == len(raw_candidates):
+                from arenamcp.land_sequence import tutor_land_note
+
+                _add(tutor_land_note(land_candidates, game_state))
+                surveil_pick = prefer_surveil_fetch_target(land_candidates, game_state)
+                if surveil_pick is not None:
+                    _add(
+                        f"FETCH TARGET PRIORITY (SURVEIL): No immediate untapped mana is required — "
+                        f"favor {surveil_pick.get('name') or 'Surveil land'} for free card selection."
+                    )
+
+        return notes
 
     def _filter_legal_attacker_names(
         self, game_state: dict[str, Any], legal_attackers: list[str]

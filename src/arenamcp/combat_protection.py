@@ -3,7 +3,13 @@
 import re
 from functools import lru_cache
 
-from arenamcp.player_protection import protected_from_player_source
+from arenamcp.player_protection import (
+    _local_seat,
+    _opponent_seat,
+    player_has_protection_from_everything,
+    player_protection_sources,
+    protected_from_player_source,
+)
 
 COLORS = {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}
 # Verified in Arena's Abilities/Localizations_enUS, 2026-11-01.
@@ -107,21 +113,65 @@ def protected_from_source(card, source):
     )
 
 
+_UNPREVENTABLE_TRIGGER_PREFIX_RE = re.compile(
+    r"^(?:when|whenever|at the beginning|if)\b",
+    re.IGNORECASE,
+)
+_SOURCE_UNPREVENTABLE_SENTENCES = frozenset(
+    {
+        "damage can't be prevented",
+        "damage can't be prevented this turn",
+        "combat damage that would be dealt by creatures you control can't be prevented",
+        "damage that would be dealt by creatures you control can't be prevented",
+    }
+)
+
+
+def _unpreventable_static_sentences(raw_text: str) -> list[str]:
+    if "prevented" not in raw_text.lower():
+        return []
+    cleaned = re.sub(r"<[^>]*>", "", raw_text).lower().replace("’", "'")
+    while re.search(r"\([^()]*\)", cleaned):
+        cleaned = re.sub(r"\([^()]*\)", "", cleaned)
+    sentences: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line or ":" in line or _UNPREVENTABLE_TRIGGER_PREFIX_RE.match(line):
+            continue
+        for part in line.split("."):
+            sent = part.strip()
+            if sent and not _UNPREVENTABLE_TRIGGER_PREFIX_RE.match(sent):
+                sentences.append(sent)
+    return sentences
+
+
 def damage_is_unpreventable(source):
     raw = _raw(source)
     if source.get("damage_cant_be_prevented") or raw.get("damage_cant_be_prevented"):
         return True
-    text = str(raw.get("oracle_text") or "").lower().replace("’", "'")
+    raw_text = str(raw.get("oracle_text") or "")
+    if "prevented" not in raw_text.lower():
+        return False
     # Only unconditional statements that apply to this source too. A spell
-    # granting this later or a conditional ability is not active evidence.
-    return any(
-        line.strip()
-        in (
-            "damage can't be prevented.",
-            "combat damage that would be dealt by creatures you control can't be prevented.",
-        )
-        for line in text.splitlines()
-    )
+    # granting this later or a conditional/activated ability is not active evidence.
+    sentences = _unpreventable_static_sentences(raw_text)
+    if any(sent in _SOURCE_UNPREVENTABLE_SENTENCES for sent in sentences):
+        return True
+    name = str(raw.get("name") or "").lower().replace("’", "'").strip()
+    self_subjects = ["this creature", "this permanent", "this spell", "it", "~"]
+    if name:
+        self_subjects.append(name)
+        short = name.split(",", 1)[0].strip()
+        if short and short != name:
+            self_subjects.append(short)
+    for sent in sentences:
+        for subj in self_subjects:
+            if sent in (
+                f"damage that would be dealt by {subj} can't be prevented",
+                f"combat damage that would be dealt by {subj} can't be prevented",
+            ):
+                return True
+    return False
 
 
 def prevents_damage(card, source):
@@ -237,3 +287,244 @@ def future_protection(card):
     if protection_qualities(card) <= _printed(str(_raw(card).get("oracle_text") or "")):
         return card
     return {**card, "_protection_future": True}
+
+
+_GLOBAL_UNPREVENTABLE_LINES = frozenset(
+    {
+        "damage can't be prevented",
+        "damage can't be prevented this turn",
+    }
+)
+_GLOBAL_COMBAT_UNPREVENTABLE_LINES = frozenset(
+    {
+        "combat damage can't be prevented",
+    }
+)
+_OWN_CREATURE_UNPREVENTABLE_LINES = frozenset(
+    {
+        "combat damage that would be dealt by creatures you control can't be prevented",
+        "damage that would be dealt by creatures you control can't be prevented",
+    }
+)
+_ON_ATTACK_TRIGGER_RE = re.compile(
+    r"\bwhenever\s+(?P<subj>[^,\n]*?\battacks?\b[^,\n]*?),\s*(?P<eff>[^.\n]+(?:\.[^.\n]+)*)",
+    re.IGNORECASE,
+)
+_NON_DAMAGE_ATTACK_VALUE_RE = re.compile(
+    r"\b(?:draws?|creates?|tokens?|treasure|clue|food|blood|scry|surveil|mill|exiles?|"
+    r"counters?|gain\w*\s+(?:\d+|x|that much)\s+life|search your library|returns?|"
+    r"destroys?|untaps?|proliferate|investigate|connive|explore|manifest|discover|"
+    r"cascade|discards?|sacrifices?|goad|venture|add\s+\{)\b",
+    re.IGNORECASE,
+)
+_NON_DAMAGE_ATTACK_KEYWORDS_RE = re.compile(
+    r"(?:^|[\n,;])\s*(?:annihilator\s+\d+|mentor|training|mobilize\s+\d+|myriad)\b",
+    re.IGNORECASE,
+)
+
+
+def board_prevents_damage_prevention(state: dict, source: dict | None = None) -> bool:
+    """Whether ``source`` or an active battlefield permanent makes damage unpreventable."""
+    if isinstance(source, dict) and damage_is_unpreventable(source):
+        return True
+    if not isinstance(state, dict):
+        return False
+    if state.get("damage_cant_be_prevented"):
+        return True
+    src_ctrl = None
+    src_is_creature = True
+    if isinstance(source, dict):
+        raw_src = _raw(source)
+        src_ctrl = raw_src.get("controller_seat_id") or raw_src.get("owner_seat_id")
+        types = str(raw_src.get("type_line") or "").lower()
+        card_types = {str(t).lower().removeprefix("cardtype_") for t in (raw_src.get("card_types") or ())}
+        if card_types:
+            src_is_creature = "creature" in card_types
+        elif types:
+            src_is_creature = "creature" in types
+    if src_ctrl is None:
+        src_ctrl = _local_seat(state)
+    for perm in state.get("battlefield") or ():
+        if not isinstance(perm, dict) or perm.get("is_phased_out"):
+            continue
+        removed = {str(r).strip().lower() for r in (perm.get("removed_abilities") or ())}
+        if (
+            removed & {"all abilities", "all", "*"}
+            or perm.get("lost_all_abilities")
+            or perm.get("abilities_removed")
+        ):
+            continue
+        raw_text = str(perm.get("oracle_text") or "")
+        if "prevented" not in raw_text.lower():
+            continue
+        if (
+            "ability_grp_ids" in perm
+            and not perm.get("ability_grp_ids")
+            and not perm.get("granted_abilities")
+            and not perm.get("keywords")
+            and not perm.get("native_abilities_incomplete")
+        ):
+            continue
+        sentences = set(_unpreventable_static_sentences(raw_text))
+        if sentences & _GLOBAL_UNPREVENTABLE_LINES:
+            return True
+        if src_is_creature and (sentences & _GLOBAL_COMBAT_UNPREVENTABLE_LINES):
+            return True
+        if src_is_creature and (sentences & _OWN_CREATURE_UNPREVENTABLE_LINES):
+            pctrl = perm.get("controller_seat_id") or perm.get("owner_seat_id")
+            if src_ctrl is None or pctrl == src_ctrl:
+                return True
+    return False
+
+
+def damage_to_player_prevented(
+    state: dict,
+    target_seat: int | None,
+    source: dict | None = None,
+    *,
+    confirmed_only: bool = False,
+) -> bool:
+    """True when damage from ``source`` to player ``target_seat`` is prevented by protection."""
+    if not player_has_protection_from_everything(state, target_seat, confirmed_only=confirmed_only):
+        return False
+    return not board_prevents_damage_prevention(state, source)
+
+
+def effective_player_damage(
+    damage: int,
+    state: dict,
+    target_seat: int | None,
+    source: dict | None = None,
+    *,
+    confirmed_only: bool = False,
+) -> int:
+    """Damage actually dealt to player ``target_seat`` after player protection-from-everything."""
+    if damage <= 0:
+        return 0
+    if damage_to_player_prevented(state, target_seat, source, confirmed_only=confirmed_only):
+        return 0
+    return int(damage)
+
+
+def has_meaningful_non_damage_attack_trigger(attacker: dict) -> bool:
+    """Whether ``attacker`` has an on-attack trigger that yields value even at 0 player damage.
+
+    Combat-damage triggers ("whenever ~ deals combat damage to a player") do NOT
+    qualify because prevented damage never fires them. Pure damage/power-pump
+    triggers also do not qualify against a player with protection from everything.
+    """
+    if not isinstance(attacker, dict):
+        return False
+    raw = _raw(attacker)
+    removed = {str(r).strip().lower() for r in (raw.get("removed_abilities") or ())}
+    if "all abilities" in removed:
+        return False
+    text = re.sub(r"<[^>]*>", "", str(raw.get("oracle_text") or "")).replace("’", "'")
+    while re.search(r"\([^()]*\)", text):
+        text = re.sub(r"\([^()]*\)", "", text)
+    if _NON_DAMAGE_ATTACK_KEYWORDS_RE.search(text):
+        return True
+    for line in text.splitlines():
+        match = _ON_ATTACK_TRIGGER_RE.search(line)
+        if not match:
+            continue
+        subj = match.group("subj").lower()
+        if "attacks you" in subj or "planeswalker you control" in subj:
+            continue
+        if _NON_DAMAGE_ATTACK_VALUE_RE.search(match.group("eff")):
+            return True
+    return False
+
+
+def unprotected_opponent_planeswalkers(state: dict, target_seat: int | None = None) -> list[dict]:
+    """Opposing non-phased planeswalkers or battles that can be attacked independently."""
+    if not isinstance(state, dict):
+        return []
+    seat = target_seat if target_seat is not None else _opponent_seat(state)
+    if seat is None:
+        return []
+    targets: list[dict] = []
+    for perm in state.get("battlefield") or ():
+        if not isinstance(perm, dict) or perm.get("is_phased_out"):
+            continue
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        if ctrl != seat:
+            continue
+        types = str(perm.get("type_line") or "").lower()
+        card_types = {str(t).lower().removeprefix("cardtype_") for t in (perm.get("card_types") or ())}
+        if "planeswalker" not in types and "planeswalker" not in card_types:
+            continue
+        if "everything" in protection_qualities(perm):
+            continue
+        targets.append(perm)
+    return targets
+
+
+def should_attack_protected_player(
+    attacker: dict,
+    state: dict,
+    target_seat: int | None = None,
+    *,
+    confirmed_only: bool = False,
+) -> tuple[bool, str]:
+    """Evaluate attacking ``target_seat`` when that player may have protection from everything.
+
+    Returns ``(worth_attacking_player, explanation)``. When protection is inactive
+    or damage cannot be prevented, returns ``(True, "")``.
+    """
+    seat = target_seat if target_seat is not None else _opponent_seat(state)
+    if not damage_to_player_prevented(state, seat, attacker, confirmed_only=confirmed_only):
+        return True, ""
+    name = str(_raw(attacker).get("name") or "attacker")
+    if has_meaningful_non_damage_attack_trigger(attacker):
+        return (
+            True,
+            f"{name} deals 0 combat damage to the protected opponent, but has a non-damage attack trigger",
+        )
+    walkers = unprotected_opponent_planeswalkers(state, seat)
+    if walkers:
+        pw_names = ", ".join(str(p.get("name") or "planeswalker") for p in walkers)
+        return (
+            False,
+            f"Opponent has protection from everything (0 combat damage to player); "
+            f"attack unprotected planeswalker ({pw_names}) instead, not the protected player",
+        )
+    return (
+        False,
+        f"Opponent has protection from everything — attacking with {name} deals 0 combat damage "
+        "and taps your blocker for nothing",
+    )
+
+
+def protected_player_combat_warning(state: dict) -> str:
+    """Concise prompt advisory when the opponent has protection from everything."""
+    opp = _opponent_seat(state)
+    if not damage_to_player_prevented(state, opp):
+        return ""
+    confirmed = damage_to_player_prevented(state, opp, confirmed_only=True)
+    sources = player_protection_sources(state, opp, confirmed_only=confirmed)
+    via = f" ({', '.join(sources)})" if sources else ""
+    walkers = unprotected_opponent_planeswalkers(state, opp)
+    if walkers:
+        pw_names = ", ".join(str(p.get("name") or "planeswalker") for p in walkers)
+        target_clause = (
+            f"Do NOT attack the protected player for 0 damage — only attack unprotected "
+            f"planeswalker ({pw_names}) or creatures with meaningful non-damage attack triggers"
+        )
+    else:
+        target_clause = (
+            "Do NOT attack the protected player for 0 damage (tapping blockers for nothing) "
+            "unless an attacker has a meaningful non-damage attack trigger"
+        )
+    if not confirmed:
+        return (
+            f"PLAYER PROTECTION: Opponent may have protection from everything{via} "
+            "(if cast — verify before committing burn or attackers) — "
+            f"if active, combat, burn, and fling aimed at them deal 0 damage and cannot target them. {target_clause}."
+        )
+    return (
+        f"PLAYER PROTECTION: Opponent has protection from everything{via} — "
+        f"combat, burn, and fling aimed at them deal 0 damage and cannot target them. {target_clause}."
+    )

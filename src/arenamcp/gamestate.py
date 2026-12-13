@@ -214,6 +214,27 @@ def _token_matches_door_spec(token: "GameObject", specs: list[tuple]) -> bool:
     return False
 
 
+_OFF_HAND_LAND_PLAY_RE = re.compile(
+    r"\bplay\s+(?:a\s+)?lands?(?:\s+cards?)?(?:\s+and\s+cast\b[^.\n]*)?\s+from\s+"
+    r"(?:the\s+top\s+of\s+your\s+library|your\s+graveyard)\b",
+    re.IGNORECASE,
+)
+
+
+def _oracle_grants_off_hand_land_play(text: str) -> bool:
+    """True when Oracle text has a static/continuous ability allowing land plays from library/graveyard."""
+    if not text:
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _OFF_HAND_LAND_PLAY_RE.search(line)
+        if match and ":" not in line[: match.start()]:
+            return True
+    return False
+
+
 class GameState(_GameStateAnnotationsMixin):
     """Maintains complete game state from parsed MTGA log events.
 
@@ -275,6 +296,14 @@ class GameState(_GameStateAnnotationsMixin):
         # has no attachedToId on objects; this is how log mode learns that our
         # Pacifism sits on their Serra Angel (bridge mode reads AttachedToId).
         "_attachments": dict,
+        # Persistent player-targeted AnnotationType_AddAbility records:
+        # annotation id -> (sorted seat_ids, sorted ability_grp_ids). Cleared on
+        # GameStateType_Full and popped on diffDeletedPersistentAnnotationIds.
+        "_player_ability_annotations": dict,
+        # Id-less / direct player-targeted ability grants (seat_id -> set[int]).
+        "_player_direct_abilities": dict,
+        # Per-grp_id cache for static top-of-library/graveyard land-play effects.
+        "_off_hand_land_play_cache": dict,
         # Each blocker's attackerInstanceIds from this turn's DeclareBlockersReqs
         # ({"turn": n, "options": {blocker: [attackers]}}, gamestate_decisions).
         "_blocker_options": dict,
@@ -290,6 +319,8 @@ class GameState(_GameStateAnnotationsMixin):
         "match_id": None,
         # gameInfo.gameNumber: 1, 2, 3 in a best-of-three (they share match_id)
         "game_number": None,
+        "log_summarized_at_gsid": -1,
+        "_hand_invalidated_by_summary": False,
         "opponent_name": "",
         "player_names": dict,
         "_player_names_match_id": None,
@@ -874,6 +905,15 @@ class GameState(_GameStateAnnotationsMixin):
                     str(annotation_id): [int(source), int(target)]
                     for annotation_id, (source, target) in self._attachments.items()
                 },
+                "player_ability_annotations": {
+                    str(annotation_id): [list(seats), list(gids)]
+                    for annotation_id, (seats, gids) in self._player_ability_annotations.items()
+                },
+                "player_direct_abilities": {
+                    str(seat_id): sorted(int(gid) for gid in gids)
+                    for seat_id, gids in self._player_direct_abilities.items()
+                    if gids
+                },
                 "in_untap_step": bool(self._in_untap_step),
                 "pending_decision": self.pending_decision,
                 "decision_seat_id": self.decision_seat_id,
@@ -997,6 +1037,13 @@ class GameState(_GameStateAnnotationsMixin):
                         }
                         if isinstance(player_data.get("counters"), dict)
                         else {},
+                        ability_grp_ids=sorted(
+                            {
+                                _coerce_int(item, 0)
+                                for item in player_data.get("ability_grp_ids", [])
+                                if _coerce_int(item, 0) > 0
+                            }
+                        ),
                     )
 
                 self.game_objects = {}
@@ -1030,6 +1077,11 @@ class GameState(_GameStateAnnotationsMixin):
                             obj_data.get("turn_entered_battlefield", -1), -1
                         ),
                         entered_via_play_land=bool(obj_data.get("entered_via_play_land", False)),
+                        entered_from_cast=(
+                            bool(obj_data["entered_from_cast"])
+                            if obj_data.get("entered_from_cast") is not None
+                            else None
+                        ),
                         is_attacking=bool(obj_data.get("is_attacking", False)),
                         is_blocking=bool(obj_data.get("is_blocking", False)),
                         attack_target_id=_coerce_optional_int(obj_data.get("attack_target_id")),
@@ -1159,6 +1211,24 @@ class GameState(_GameStateAnnotationsMixin):
                             source, target = _coerce_int(pair[0], 0), _coerce_int(pair[1], 0)
                             if _coerce_int(annotation_id, 0) and source and target:
                                 self._attachments[_coerce_int(annotation_id, 0)] = (source, target)
+                self._player_ability_annotations = {}
+                player_ability_annotations = checkpoint.get("player_ability_annotations") or {}
+                if isinstance(player_ability_annotations, dict):
+                    for annotation_id, entry in player_ability_annotations.items():
+                        aid = _coerce_int(annotation_id, 0)
+                        if aid > 0 and isinstance(entry, (list, tuple)) and len(entry) == 2:
+                            seats = sorted({s for s in _ensure_int_list(entry[0]) if s > 0})
+                            gids = sorted({g for g in _ensure_int_list(entry[1]) if g > 0})
+                            if seats and gids:
+                                self._player_ability_annotations[aid] = (seats, gids)
+                self._player_direct_abilities = {}
+                player_direct = checkpoint.get("player_direct_abilities") or {}
+                if isinstance(player_direct, dict):
+                    for seat_key, gids in player_direct.items():
+                        seat_id = _coerce_int(seat_key, 0)
+                        parsed_gids = {g for g in _ensure_int_list(gids) if g > 0}
+                        if seat_id > 0 and parsed_gids:
+                            self._player_direct_abilities[seat_id] = parsed_gids
                 self._in_untap_step = bool(checkpoint.get("in_untap_step", False))
 
                 self.pending_decision = checkpoint.get("pending_decision")
@@ -1695,7 +1765,19 @@ class GameState(_GameStateAnnotationsMixin):
         counted = self.get_zone_card_count(ZoneType.HAND, opponent_seat)
         if counted is not None:
             return counted
-        return len(self.get_objects_in_zone(ZoneType.HAND, opponent_seat))
+        # Opponent private hand cards never arrive as GameObjects, so falling
+        # back to get_objects_in_zone() alone reports 0 whenever membership was
+        # marked unconfirmed (e.g. after a summarized mass-bounce or draw-7).
+        # Preserve the last-known zone membership count until a fresh zone diff
+        # arrives, bounded below by any materialized hand objects.
+        hand_zones = [
+            zone
+            for zone in self.zones.values()
+            if zone.zone_type == ZoneType.HAND and zone.owner_seat_id == opponent_seat
+        ]
+        last_known = len({iid for zone in hand_zones for iid in zone.object_instance_ids})
+        materialized = len(self.get_objects_in_zone(ZoneType.HAND, opponent_seat))
+        return max(last_known, materialized)
 
     def _revealed_in_opponent_hand_locked(self, opponent_seat: int | None) -> list[dict]:
         """Opponent hand cards whose identity the log has revealed to us.
@@ -2103,6 +2185,271 @@ class GameState(_GameStateAnnotationsMixin):
         # Fallback: log that we couldn't determine local player
         logger.debug("Could not infer local_seat_id - no hand zone with visible grp_ids found")
 
+    def _reconcile_local_hand_objects_locked(self, raw_game_objects: list[dict]) -> None:
+        """Surface object diffs targeting an unconfirmed local hand zone.
+
+        Leaves ``zone.object_ids_known`` as ``False`` so hand coverage stays
+        incomplete until an explicit ``ZoneType_Hand`` membership list arrives.
+        """
+        local_hand_zones = {
+            zone.zone_id: zone
+            for zone in self.zones.values()
+            if zone.zone_type == ZoneType.HAND and zone.owner_seat_id == self.local_seat_id
+        }
+        if not local_hand_zones:
+            return
+        for obj_data in raw_game_objects:
+            iid = _coerce_int(obj_data.get("instanceId", 0), 0)
+            if iid <= 0:
+                continue
+            obj = self.game_objects.get(iid)
+            if obj is None:
+                continue
+            target_zone = local_hand_zones.get(obj.zone_id)
+            if target_zone is not None:
+                if (
+                    not target_zone.object_ids_known
+                    and obj.object_kind != GameObjectKind.REVEALED_CARD
+                    and obj.owner_seat_id in (None, self.local_seat_id)
+                    and iid not in target_zone.object_instance_ids
+                ):
+                    target_zone.object_instance_ids.append(iid)
+            else:
+                for hand_zone in local_hand_zones.values():
+                    if not hand_zone.object_ids_known and iid in hand_zone.object_instance_ids:
+                        hand_zone.object_instance_ids = [
+                            existing_id for existing_id in hand_zone.object_instance_ids if existing_id != iid
+                        ]
+
+    def _local_has_off_hand_land_play_locked(self, local_seat: int) -> bool:
+        """True when the local player controls a static top-of-library or graveyard land-play effect."""
+        candidates = list(self.battlefield) + [
+            obj for obj in self.command if obj.object_kind == GameObjectKind.EMBLEM
+        ]
+        for obj in candidates:
+            if obj.is_phased_out or obj.face_down:
+                continue
+            controller = obj.controller_seat_id if obj.controller_seat_id is not None else obj.owner_seat_id
+            if controller != local_seat:
+                continue
+            removed = {str(r).strip().lower() for r in obj.removed_abilities}
+            if "all abilities" in removed or "all" in removed:
+                continue
+            if any(_oracle_grants_off_hand_land_play(str(g)) for g in obj.granted_abilities):
+                return True
+            if obj.grp_id <= 4:
+                continue
+            cached = self._off_hand_land_play_cache.get(obj.grp_id)
+            if cached is None:
+                info: dict[str, Any] = {}
+                try:
+                    from arenamcp import card_lookup
+
+                    info = card_lookup.enrich_with_oracle_text(obj.grp_id) or {}
+                except Exception as exc:
+                    logger.debug("Off-hand land play lookup failed for grp_id=%s: %s", obj.grp_id, exc)
+                texts = [str(info.get("oracle_text") or "")]
+                for face in info.get("related_faces") or ():
+                    if isinstance(face, dict):
+                        texts.append(str(face.get("oracle_text") or ""))
+                cached = any(_oracle_grants_off_hand_land_play(text) for text in texts)
+                self._off_hand_land_play_cache[obj.grp_id] = cached
+            if cached:
+                return True
+        return False
+
+    def _backfill_local_hand_from_actions(self, msg: dict) -> bool:
+        """Backfill missing local hand cards revealed by an ActionsAvailableReq.
+
+        After a summarized event (e.g. mass bounce or draw-7), newly created
+        hand cards may be absent from ``game_objects`` even when Arena lists
+        their ``instanceId`` in the local hand zone or offers to cast/play them.
+
+        Two strictly guarded paths avoid fabricating non-hand cards:
+        1. Authoritative membership: ``instanceId`` is already listed in the
+           local hand zone's ``object_instance_ids`` and is missing from
+           ``game_objects`` (or has ``grp_id <= 4`` in that zone). Safe for
+           Cast, Play, and hand-zone Activate (e.g. Cycling).
+        2. Unconfirmed post-summary hand: local hand membership was invalidated
+           by a hand-affecting summary and has not yet been refreshed. Only a
+           plain Cast/Play action with no off-hand markers (``sourceId``,
+           ``abilityGrpId``, ``alternativeGrpId``, ``alternativeSourceZcid``,
+           ``disqualifyingSourceId``), absent from ``game_objects`` and all
+           other zones, and not a known commander, is appended while keeping
+           ``object_ids_known = False``.
+        """
+        local_seat = self.local_seat_id
+        if local_seat is None:
+            return False
+
+        # Never backfill into local hand while deciding for another player
+        # (e.g. controlling opponent's turn via Mindslaver / Emrakul).
+        if self.turn_info.decision_player not in (0, local_seat):
+            return False
+        priority_player = self.turn_info.priority_player
+        controlled_opp = self.players.get(priority_player) if priority_player not in (0, local_seat) else None
+        if controlled_opp is not None and controlled_opp.controller_seat_id == local_seat:
+            return False
+
+        seat_hint = _coerce_optional_int(msg.get("systemSeatId"))
+        seat_ids = _ensure_int_list(msg.get("systemSeatIds", []))
+        if seat_hint is not None and seat_hint != local_seat:
+            return False
+        if seat_ids and local_seat not in seat_ids:
+            return False
+
+        local_hand_zones = [
+            zone
+            for zone in self.zones.values()
+            if zone.zone_type == ZoneType.HAND and zone.owner_seat_id == local_seat
+        ]
+        if not local_hand_zones:
+            return False
+
+        req = msg.get("actionsAvailableReq")
+        if not isinstance(req, dict):
+            return False
+        active_actions = _ensure_dict_list(req.get("actions", []))
+        inactive_actions = _ensure_dict_list(req.get("inactiveActions", []))
+        if not active_actions and not inactive_actions:
+            return False
+
+        from arenamcp.mana import LAND_PLAY_ACTION_TYPES, SPELL_CAST_TYPES
+
+        primary_types = frozenset(
+            {
+                "ActionType_Cast",
+                "ActionType_Play",
+                "ActionType_CastLeft",
+                "ActionType_CastMdfc",
+                "ActionType_CastMDFC",
+                "ActionType_CastPrototype",
+            }
+        )
+
+        def _action_bucket(action: dict) -> int:
+            atype = str(action.get("actionType") or "")
+            if atype in primary_types:
+                return 0
+            if atype in LAND_PLAY_ACTION_TYPES or atype.removeprefix("ActionType_") in SPELL_CAST_TYPES:
+                return 1
+            if atype == "ActionType_Activate":
+                return 2
+            return 3
+
+        ordered_actions: list[dict] = []
+        for bucket in (0, 1, 2):
+            for source in (active_actions, inactive_actions):
+                for action in source:
+                    if _action_bucket(action) == bucket:
+                        ordered_actions.append(action)
+        if not ordered_actions:
+            return False
+
+        local_hand_zone_ids = {z.zone_id for z in local_hand_zones}
+        non_hand_member_ids: set[int] = set()
+        for zone in self.zones.values():
+            if zone.zone_id in local_hand_zone_ids or zone.zone_type == ZoneType.REVEALED:
+                continue
+            non_hand_member_ids.update(zone.object_instance_ids)
+
+        unconfirmed_hand_zone = next((z for z in local_hand_zones if not z.object_ids_known), None)
+        allow_unconfirmed = unconfirmed_hand_zone is not None and bool(
+            getattr(self, "_hand_invalidated_by_summary", False)
+        )
+        commander_ids = set(self.commander_grp_ids)
+        skip_unconfirmed_land_play: bool | None = None
+        backfilled = False
+
+        for action in ordered_actions:
+            atype = str(action.get("actionType") or "")
+            is_cast = atype.removeprefix("ActionType_") in SPELL_CAST_TYPES
+            is_play = atype in LAND_PLAY_ACTION_TYPES
+            is_activate = atype == "ActionType_Activate"
+            if not (is_cast or is_play or is_activate):
+                continue
+
+            iid = _coerce_int(action.get("instanceId", 0), 0)
+            gid = _coerce_int(action.get("grpId", 0), 0)
+            if iid <= 0 or gid <= 4:
+                continue
+            if iid in non_hand_member_ids:
+                continue
+
+            member_zone = next((z for z in local_hand_zones if iid in z.object_instance_ids), None)
+            existing = self.game_objects.get(iid)
+
+            if existing is not None:
+                if existing.zone_id not in {z.zone_id for z in local_hand_zones}:
+                    continue
+                if member_zone is not None:
+                    if existing.grp_id <= 4:
+                        existing.grp_id = gid
+                        backfilled = True
+                    continue
+                if (
+                    allow_unconfirmed
+                    and unconfirmed_hand_zone is not None
+                    and existing.zone_id == unconfirmed_hand_zone.zone_id
+                    and existing.object_kind != GameObjectKind.REVEALED_CARD
+                    and existing.owner_seat_id in (None, local_seat)
+                ):
+                    unconfirmed_hand_zone.object_instance_ids.append(iid)
+                    if existing.grp_id <= 4:
+                        existing.grp_id = gid
+                    backfilled = True
+                continue
+
+            if member_zone is not None:
+                obj = GameObject(
+                    instance_id=iid,
+                    grp_id=gid,
+                    zone_id=member_zone.zone_id,
+                    owner_seat_id=local_seat,
+                    controller_seat_id=local_seat,
+                    visibility="Visibility_Private",
+                    object_kind=GameObjectKind.CARD,
+                )
+                self.game_objects[iid] = obj
+                self._track_played_card(obj)
+                backfilled = True
+                continue
+
+            if not allow_unconfirmed or unconfirmed_hand_zone is None:
+                continue
+            if not (is_cast or is_play):
+                continue
+            if (
+                action.get("sourceId")
+                or action.get("abilityGrpId")
+                or action.get("alternativeGrpId")
+                or action.get("alternativeSourceZcid")
+                or action.get("disqualifyingSourceId")
+                or gid in commander_ids
+            ):
+                continue
+            if is_play:
+                if skip_unconfirmed_land_play is None:
+                    skip_unconfirmed_land_play = self._local_has_off_hand_land_play_locked(local_seat)
+                if skip_unconfirmed_land_play:
+                    continue
+
+            unconfirmed_hand_zone.object_instance_ids.append(iid)
+            obj = GameObject(
+                instance_id=iid,
+                grp_id=gid,
+                zone_id=unconfirmed_hand_zone.zone_id,
+                owner_seat_id=local_seat,
+                controller_seat_id=local_seat,
+                visibility="Visibility_Private",
+                object_kind=GameObjectKind.CARD,
+            )
+            self.game_objects[iid] = obj
+            self._track_played_card(obj)
+            backfilled = True
+
+        return backfilled
+
     def update_from_message(self, message: dict) -> None:
         """Update game state from a GameStateMessage payload.
 
@@ -2136,6 +2483,17 @@ class GameState(_GameStateAnnotationsMixin):
             if isinstance(gsid, int) and gsid > getattr(self, "log_game_state_id", 0):
                 self.log_game_state_id = gsid
 
+            # A subsequent full frame restores authoritative ground truth across
+            # zones, clearing any superseded summarized-log marker.
+            if msg_type == "GameStateType_Full" and getattr(self, "log_summarized_at_gsid", -1) >= 0:
+                if (
+                    info.get("stage") == "GameStage_Start"
+                    or (isinstance(gsid, int) and gsid > self.log_summarized_at_gsid)
+                    or (gsid is None and bool(message.get("zones")))
+                ):
+                    self.log_summarized_at_gsid = -1
+                    self._hand_invalidated_by_summary = False
+
             # Update turn info FIRST so that zone updates use the correct turn number
             turn_info = message.get("turnInfo")
             if turn_info:
@@ -2148,8 +2506,15 @@ class GameState(_GameStateAnnotationsMixin):
 
             # Update zones
             zones = _ensure_dict_list(message.get("zones", []))
+            is_full_state = msg_type == "GameStateType_Full"
             for zone_data in zones:
-                self._update_zone(zone_data)
+                self._update_zone(zone_data, is_full=is_full_state)
+
+            # When local hand membership is unconfirmed, surface any objects
+            # explicitly placed into the local hand zone without claiming full
+            # hand membership is known.
+            if game_objects and self.local_seat_id is not None:
+                self._reconcile_local_hand_objects_locked(game_objects)
 
             # Update players
             players = _ensure_dict_list(message.get("players", []))
@@ -2188,6 +2553,7 @@ class GameState(_GameStateAnnotationsMixin):
                 self._process_game_info(game_info)
 
             # Process annotations (damage, counters, zone transfers, reveals, etc.)
+            player_abilities_dirty = self._prepare_player_abilities_for_message(message)
             annotations = _ensure_list(message.get("annotations", []))
             if annotations:
                 self._process_annotations(annotations)
@@ -2196,6 +2562,8 @@ class GameState(_GameStateAnnotationsMixin):
             self._track_attachments(message, persistent_annotations)
             if persistent_annotations:
                 self._process_annotations(persistent_annotations)
+            if player_abilities_dirty:
+                self._sync_player_abilities_locked()
 
             # Ensure lands_played is correct even when Arena omits player data.
             # After the annotations: their PlayLand zone transfer is what marks a
@@ -2454,6 +2822,31 @@ class GameState(_GameStateAnnotationsMixin):
             facts = [dict(fact) for fact in store if fact.get("seq", 0) > seq]
             return facts, int(seqs.get(name, 0))
 
+    def _sync_player_abilities_locked(self) -> None:
+        """Recompute each Player's ability_grp_ids from tracked player-ability annotations."""
+        by_seat: dict[int, set[int]] = {}
+        for seats, grp_ids in self._player_ability_annotations.values():
+            for seat in seats:
+                by_seat.setdefault(seat, set()).update(grp_ids)
+        for seat, grp_ids in self._player_direct_abilities.items():
+            if grp_ids:
+                by_seat.setdefault(seat, set()).update(grp_ids)
+        for seat_id, player in self.players.items():
+            player.ability_grp_ids = sorted(by_seat.get(seat_id, ()))
+
+    def _prepare_player_abilities_for_message(self, message: dict) -> bool:
+        """Clear or prune tracked player-ability annotations for a GameStateMessage."""
+        dirty = False
+        if str(message.get("type") or "") == "GameStateType_Full":
+            self._player_ability_annotations.clear()
+            self._player_direct_abilities.clear()
+            dirty = True
+        for annotation_id in _ensure_list(message.get("diffDeletedPersistentAnnotationIds", [])):
+            ann_id = _coerce_int(annotation_id, 0)
+            if ann_id and self._player_ability_annotations.pop(ann_id, None) is not None:
+                dirty = True
+        return dirty
+
     def _track_attachments(self, message: dict, persistent_annotations: list) -> None:
         """Follow AnnotationType_Attachment (aura/equipment -> what it is attached to).
 
@@ -2611,6 +3004,7 @@ class GameState(_GameStateAnnotationsMixin):
             parent_instance_id = existing_obj.parent_instance_id
             turn_entered_battlefield = existing_obj.turn_entered_battlefield
             entered_via_play_land = existing_obj.entered_via_play_land
+            entered_from_cast = existing_obj.entered_from_cast
             is_attacking = existing_obj.is_attacking
             is_blocking = existing_obj.is_blocking
             is_blocked = existing_obj.is_blocked
@@ -2640,6 +3034,7 @@ class GameState(_GameStateAnnotationsMixin):
             parent_instance_id = None
             turn_entered_battlefield = -1
             entered_via_play_land = False
+            entered_from_cast = None
             is_attacking = False
             is_blocking = False
             is_blocked = None
@@ -2854,6 +3249,9 @@ class GameState(_GameStateAnnotationsMixin):
             parent_instance_id=parent_instance_id,
             turn_entered_battlefield=turn_entered_battlefield,
             entered_via_play_land=entered_via_play_land,
+            entered_from_cast=(
+                entered_from_cast if existing_obj is not None and existing_obj.zone_id == zone_id else None
+            ),
             is_attacking=is_attacking,
             is_blocking=is_blocking,
             is_blocked=is_blocked,
@@ -2949,11 +3347,14 @@ class GameState(_GameStateAnnotationsMixin):
         self.played_cards[owner].append(game_object.grp_id)
         logger.debug(f"Tracked played card: owner={owner}, grpId={game_object.grp_id}")
 
-    def _update_zone(self, zone_data: dict) -> None:
+    def _update_zone(self, zone_data: dict, *, is_full: bool = False) -> None:
         """Update or create a zone from message data.
 
         Args:
             zone_data: Zone dict from GameStateMessage.
+            is_full: True when processing a ``GameStateType_Full`` frame, where
+                an omitted ``objectInstanceIds`` repeated field authoritatively
+                represents an empty zone.
         """
         zone_id = zone_data.get("zoneId")
         if zone_id is None:
@@ -3001,6 +3402,11 @@ class GameState(_GameStateAnnotationsMixin):
             object_instance_ids = _ensure_int_list(raw_ids)
             raw_ids = raw_ids if isinstance(raw_ids, (list, tuple)) else [raw_ids]
             object_ids_known = len(object_instance_ids) == len(raw_ids)
+        elif is_full and "objectInstanceIds" not in zone_data:
+            # Protobuf3 omits empty repeated fields; in an authoritative full
+            # game state frame, an omitted objectInstanceIds list means empty.
+            object_instance_ids = []
+            object_ids_known = True
         elif existing_zone:
             object_instance_ids = existing_zone.object_instance_ids
             object_ids_known = existing_zone.object_ids_known
@@ -3018,6 +3424,9 @@ class GameState(_GameStateAnnotationsMixin):
 
         self.zones[zone_id] = zone
         logger.debug(f"Updated zone {zone_id} ({zone_type.name})")
+
+        if zone_type == ZoneType.HAND and object_ids_known and owner_seat_id == self.local_seat_id:
+            self._hand_invalidated_by_summary = False
 
         # Track stack update time for delay-tolerant clearing
         if zone_type == ZoneType.STACK and object_instance_ids:
@@ -3204,6 +3613,7 @@ class GameState(_GameStateAnnotationsMixin):
             life_gained_this_game=existing.life_gained_this_game if existing else 0,
             counters=dict(existing.counters) if existing else {},
             has_enduring_story=existing.has_enduring_story if existing else None,
+            ability_grp_ids=list(existing.ability_grp_ids) if existing else [],
         )
 
         self.players[seat_id] = player
@@ -3767,6 +4177,52 @@ def _note_gre_timers(
         game_state.timer_state = {**(game_state.timer_state or {}), owner: entry}
 
 
+_LIBRARY_SEARCH_SUMMARY_MSG_TYPES = frozenset(
+    {
+        "GREMessageType_SearchReq",
+        "GREMessageType_SearchFromGroupsReq",
+    }
+)
+_LIBRARY_SEARCH_SUMMARY_RAW_TYPES = frozenset(
+    {
+        "SearchReq",
+        "SearchFromGroupsReq",
+    }
+)
+_STATE_ONLY_SUMMARY_RAW_TYPES = frozenset(
+    {
+        "GameStateMessage",
+        "QueuedGameStateMessage",
+    }
+)
+
+
+def _is_library_only_summary_message(msg: dict) -> bool:
+    """Return True when a summarized GRE message only reflects a library search.
+
+    Arena summarizes GreToClientEvents whose GameStateMessage exceeds 50 objects
+    (every 50+ card library SearchReq on a fetchland or tutor). Such events do
+    not alter hand membership, so they must not invalidate HAND object_ids_known.
+    """
+    msg_type = str(msg.get("type") or "")
+    raw_types = msg.get("summarized_types")
+    normalized_types: list[str] = []
+    if isinstance(raw_types, (list, tuple)):
+        normalized_types = [
+            str(t).removeprefix("GREMessageType_") for t in raw_types if isinstance(t, str) and t
+        ]
+    if msg_type in _LIBRARY_SEARCH_SUMMARY_MSG_TYPES:
+        if not normalized_types:
+            return True
+        allowed = _LIBRARY_SEARCH_SUMMARY_RAW_TYPES | _STATE_ONLY_SUMMARY_RAW_TYPES
+        return all(t in allowed for t in normalized_types)
+    if msg_type == "GREMessageType_Summarized" and normalized_types:
+        has_search = any(t in _LIBRARY_SEARCH_SUMMARY_RAW_TYPES for t in normalized_types)
+        allowed = _LIBRARY_SEARCH_SUMMARY_RAW_TYPES | _STATE_ONLY_SUMMARY_RAW_TYPES
+        return has_search and all(t in allowed for t in normalized_types)
+    return False
+
+
 def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
     """Create an event handler that updates a GameState from GreToClientEvent.
 
@@ -3813,16 +4269,17 @@ def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
                 if not isinstance(msg, dict):
                     continue
                 if msg.get("_summarized"):
-                    # Ledger #174: Arena summarized this event in Player.log; the state ids
-                    # it carried will never arrive in detail. Readers waiting for the log to
-                    # reach the bridge's gameStateId stop waiting (tactical coaching catch-up gate).
+                    # Arena summarized this event in Player.log; the state ids
+                    # it carried will never arrive in detail.
                     game_state.log_summarized_at_gsid = int(getattr(game_state, "log_game_state_id", 0) or 0)
                     game_state._draw_inventory = None
-                    # Missing GRE details may contain draws/discards/zone changes.
-                    # Keep known objects, but don't call their subset the whole hand.
-                    for zone in game_state.zones.values():
-                        if zone.zone_type == ZoneType.HAND:
-                            zone.object_ids_known = False
+                    if not _is_library_only_summary_message(msg):
+                        # Missing GRE details may contain draws/discards/zone changes.
+                        # Keep known objects, but don't call their subset the whole hand.
+                        for zone in game_state.zones.values():
+                            if zone.zone_type == ZoneType.HAND:
+                                zone.object_ids_known = False
+                        game_state._hand_invalidated_by_summary = True
                     snapshot_dirty = True
                 msg_type = msg.get("type", "")
                 seat_hint = _coerce_optional_int(msg.get("systemSeatId"))
@@ -3870,6 +4327,11 @@ def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
 
                 # Dispatch known decision/action message types to helpers
                 elif msg_type in _KNOWN_REQ_TYPES:
+                    if (
+                        msg_type == "GREMessageType_ActionsAvailableReq"
+                        and game_state._backfill_local_hand_from_actions(msg)
+                    ):
+                        snapshot_dirty = True
                     if _handle_decision_message(game_state, msg_type, msg):
                         snapshot_dirty = True
 

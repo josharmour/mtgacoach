@@ -17,13 +17,17 @@ from arenamcp.draft_facts import reason_corrections
 from arenamcp.draft_guidance import (
     COLOR_LETTERS,
     FormatContext,
+    _is_contested_early_card,
+    _is_narrow_wheel_candidate,
     analyze_pool,
     compute_lane,
+    detect_two_card_combos,
     is_ordinary_basic,
+    is_power_locked_pool,
     normalize_card,
     opening_pick,
 )
-from arenamcp.draft_plan import plan_colors
+from arenamcp.draft_plan import deck_build_discipline_note, heavy_pip_cut_candidates, plan_colors
 from arenamcp.limited_rules import rules_profile, synergy_evidence, synergy_graph
 from arenamcp.set_primer import normalize_colors
 
@@ -185,6 +189,17 @@ efficient card advantage and standalone engines against ordinary curve fillers,
 especially before a lane is established. Evaluate mana artifacts as acceleration,
 not just as future sacrifice fodder. Distinguish cards actually in our pool from
 support we might see later; possible future Moxes do not establish an artifact deck.
+Wheel-aware early ordering (especially Pack 1 and Pack 3 picks 1-5): weigh wheel
+probability — prioritize contested 1-mana interaction and dual/fetchland fixing ahead
+of narrow high-CMC (6+) or heavy-pip ({B}{B}{B}, double-pip 6-drop) payoffs likely to
+wheel back around the table; reward zero-commitment colorless power and synergy hubs.
+Power-locked Pack 2-3 fixing & 2-card combos: once pool_summary shows
+power_locked_fixing_priority (high bomb/win-con density already secured in Pack 2-3),
+elevate dual, rainbow, and fetchland fixing above replaceable mid-tier spells so your
+bombs are consistently castable. When combo_pairs highlights a verified 2-card combo
+completing a card already in your pool (such as Draw-7 + Draw-Lock, target-trigger
+engine + {0}/{1} Equip, Equipment tutor + payoff Equipment, or Show and Tell + payoff),
+explicitly weigh completing the combo!
 
 Pick ONLY from pack_choices: every picks[].grp_id must appear in pickable_grp_ids.
 already_drafted_not_pickable lists cards we already own; they can never be picked again.
@@ -219,6 +234,13 @@ or unknown bands. With no measured rating gap, use the strongest plausible
 remaining heuristic candidate and explain the trade-off without claiming a
 measured advantage. An alternative is optional only when no distinct unpicked
 card remains. Keep each explanation under 40 words.
+"""
+
+DECK_SUNK_COST_DISCIPLINE_PROMPT = """Zero sunk-cost deckbuilding discipline: never force an early pick into the 40-card deck
+merely because you drafted it early. When your primary colors (2-3 core colors) plus easy
+single-pip splashes already supply 23+ strong playables, cut heavy-pip off-color spells
+(such as {B}{B}{B} or {B}{B} off-color cards) and straining turn-1 off-color spells rather
+than warping the mana base. Respect mana_base_cut_guidance when supplied.
 """
 
 
@@ -876,9 +898,17 @@ def _format_deck_build_strategy(
 
 
 def _deck_colors_hint(fallback: dict[str, Any], pool: list[dict[str, Any]], lane: str) -> str:
-    deck_plan = fallback.get("deck_plan")
-    if isinstance(deck_plan, dict) and deck_plan.get("drafted_lane"):
-        return str(deck_plan["drafted_lane"])
+    pool_main = ""
+    if pool:
+        pool_lane = compute_lane([normalize_card(card) for card in pool], FormatContext())
+        pool_main = "".join(pool_lane.main_colors[:3])
+
+    def _expand_three_color(hint: str) -> str:
+        clean = "".join(c for c in str(hint or "").upper() if c in "WUBRG")
+        if len(clean) == 2 and len(pool_main) == 3 and set(clean) < set(pool_main):
+            return pool_main
+        return clean or str(hint or "").strip()
+
     if isinstance(fallback.get("colors"), str) and fallback["colors"].strip():
         return fallback["colors"].strip()
     quality = fallback.get("quality")
@@ -886,10 +916,20 @@ def _deck_colors_hint(fallback: dict[str, Any], pool: list[dict[str, Any]], lane
         return str(quality["colors"])
     basics = fallback.get("basic_lands")
     if isinstance(basics, dict) and basics:
+        major = [
+            str(c).upper()
+            for c, count in basics.items()
+            if isinstance(count, (int, float)) and not isinstance(count, bool) and count >= 3
+        ]
+        if len(major) >= 2:
+            return "".join(major)
         return "".join(str(c) for c, count in basics.items() if count)
+    deck_plan = fallback.get("deck_plan")
+    if isinstance(deck_plan, dict) and deck_plan.get("drafted_lane"):
+        return _expand_three_color(str(deck_plan["drafted_lane"]))
     if lane:
-        return lane
-    return "".join(pool_summary(pool).get("main_colors") or ())
+        return _expand_three_color(lane)
+    return pool_main
 
 
 class DraftAdvisor:
@@ -993,16 +1033,50 @@ class DraftAdvisor:
         )
         if explicit_strategy is None and strategy is not None:
             self._announce_auto_strategy(strategy, raw_event_name, raw_set_code)
+        colors_hint = _deck_colors_hint(fallback, pool, self._lane)
         strategy_text = _format_deck_build_strategy(
             strategy,
             pool_names=[str(card.get("name") or "") for card in pool if card.get("name")],
-            colors=_deck_colors_hint(fallback, pool, self._lane),
+            colors=colors_hint,
         )
+        deck_synergies = list(synergy_graph(pool))
+        seen_syn = {
+            (e.get("source_id"), e.get("payoff_id"), e.get("mechanic"))
+            for e in deck_synergies
+            if isinstance(e, dict)
+        }
+        for combo in detect_two_card_combos(pool, pool):
+            key = (combo.pool_grp_id, combo.pack_grp_id, combo.combo_type)
+            rev_key = (combo.pack_grp_id, combo.pool_grp_id, combo.combo_type)
+            if key not in seen_syn and rev_key not in seen_syn:
+                seen_syn.add(key)
+                deck_synergies.append(
+                    {
+                        "source_id": combo.pool_grp_id,
+                        "payoff_id": combo.pack_grp_id,
+                        "mechanic": combo.combo_type,
+                        "reason": combo.reason,
+                    }
+                )
+        cut_info = heavy_pip_cut_candidates(pool, colors_hint, splash_colors=self._splash)
+        cut_note = deck_build_discipline_note(pool, colors_hint, splash_colors=self._splash)
         payload_input: dict[str, Any] = {
             "target_size": 40,
             "previous_plan": self._plan,
-            "supported_synergies": synergy_graph(pool),
+            "supported_synergies": deck_synergies,
             **({"expert_draft_strategy": strategy_text} if strategy_text else {}),
+            **(
+                {
+                    "mana_base_cut_guidance": {
+                        "note": cut_note,
+                        "primary_colors": cut_info["primary_colors"],
+                        "core_playable_count": cut_info["core_playable_count"],
+                        "recommended_cuts": cut_info["recommended_cuts"],
+                    }
+                }
+                if cut_note
+                else {}
+            ),
             "set_strategy": fallback.get("set_strategy") or {},
             "deck_plan": fallback.get("deck_plan") or {},
             "scored_candidates": fallback.get("candidates") or [],
@@ -1011,6 +1085,7 @@ class DraftAdvisor:
         if srec := _reviewed_set_record(pool):
             payload_input["reviewed_set_record"] = srec
         message = json.dumps(payload_input, ensure_ascii=False)
+        deck_system_prompt = f"{DECK_SYSTEM_PROMPT}\n{DECK_SUNK_COST_DISCIPLINE_PROMPT}"
         enable_thinking, reasoning_effort, thinking_budget = draft_build_thinking_policy(
             timeout_s=self._timeout
         )
@@ -1022,7 +1097,7 @@ class DraftAdvisor:
             self._pending = self._executor.submit(
                 self._complete,
                 prompt,
-                DECK_SYSTEM_PROMPT,
+                deck_system_prompt,
                 self.DECK_MAX_TOKENS,
                 {"type": "json_object"},
                 DRAFT_BUILD_CALL_CLASS,
@@ -1109,9 +1184,59 @@ class DraftAdvisor:
             or (edge["payoff_id"] in pack_ids and edge["source_id"] in pool_ids)
             or (required > 1 and edge["source_id"] in pack_ids and edge["payoff_id"] in pack_ids)
         ]
+        combo_pairs = detect_two_card_combos(cards, pool)
+        if combo_pairs:
+            existing_edges = {
+                (e.get("source_id"), e.get("payoff_id"), e.get("mechanic"))
+                for e in graph
+                if isinstance(e, dict)
+            }
+            for combo in combo_pairs:
+                edge_key = (combo.pool_grp_id, combo.pack_grp_id, combo.combo_type)
+                if edge_key not in existing_edges:
+                    existing_edges.add(edge_key)
+                    graph.append(
+                        {
+                            "source_id": combo.pool_grp_id,
+                            "payoff_id": combo.pack_grp_id,
+                            "mechanic": combo.combo_type,
+                            "reason": combo.reason,
+                        }
+                    )
         summary = pool_summary(pool)
         if opening:
             summary["main_colors"] = []
+        pack_num = int(pack.get("pack_number") or 1)
+        pick_num = int(pack.get("pick_number") or 1)
+        norm_pool = [normalize_card(c) for c in pool]
+        pool_lane = compute_lane(norm_pool, FormatContext())
+        pool_needs = analyze_pool(norm_pool, FormatContext(), pool_lane)
+        if is_power_locked_pool(norm_pool, pool_needs, pack_num):
+            summary["power_locked_fixing_priority"] = True
+            summary["power_cards"] = pool_needs.power_cards
+        wheel_guidance: dict[str, Any] | None = None
+        if 1 <= pick_num <= 5:
+            norm_pack = [normalize_card(c) for c in cards]
+            likely_wheel = [
+                {"grp_id": c.grp_id, "name": c.name, "mana_cost": c.mana_cost}
+                for c in norm_pack
+                if _is_narrow_wheel_candidate(c) or (c.alsa is not None and c.alsa >= 9.0)
+            ]
+            contested = [
+                {"grp_id": c.grp_id, "name": c.name, "mana_cost": c.mana_cost}
+                for c in norm_pack
+                if _is_contested_early_card(c)
+            ]
+            if likely_wheel:
+                wheel_guidance = {
+                    "likely_to_wheel": likely_wheel,
+                    "contested_early_picks": contested,
+                    "note": (
+                        f"Early pick (Pack {pack_num}, Pick {pick_num}): prefer contested 1-mana "
+                        "interaction and dual/fetch fixing ahead of narrow high-CMC/heavy-pip "
+                        "payoffs likely to wheel."
+                    ),
+                }
         explicit_strategy = draft_strategy if draft_strategy is not None else pack.get("draft_strategy")
         strategy = _resolve_draft_strategy(
             explicit_strategy,
@@ -1122,8 +1247,8 @@ class DraftAdvisor:
             self._announce_auto_strategy(strategy, raw_event_name, raw_set_code)
         strategy_text = _format_pick_strategy(
             strategy,
-            pack_number=int(pack.get("pack_number") or 1),
-            pick_number=int(pack.get("pick_number") or 1),
+            pack_number=pack_num,
+            pick_number=pick_num,
             lane_colors="" if opening else (self._lane or "".join(summary.get("main_colors") or ())),
             pack_names=[str(card.get("name") or "") for card in cards if card.get("name")],
             pool_names=[str(card.get("name") or "") for card in pool if card.get("name")],
@@ -1138,6 +1263,20 @@ class DraftAdvisor:
             "pack_choices": [_card_details(card) for card in cards],
             "supported_synergies": graph,
         }
+        if combo_pairs:
+            request["combo_pairs"] = [
+                {
+                    "pack_grp_id": c.pack_grp_id,
+                    "pack_name": c.pack_name,
+                    "pool_grp_id": c.pool_grp_id,
+                    "pool_name": c.pool_name,
+                    "combo_type": c.combo_type,
+                    "reason": c.reason,
+                }
+                for c in combo_pairs
+            ]
+        if wheel_guidance:
+            request["wheel_guidance"] = wheel_guidance
         if not graph:
             # 2026-10-06 FRA draft: the graph was empty at every pick, yet the
             # model kept naming partners and 18 of 22 answers were discarded.
@@ -1328,6 +1467,17 @@ class DraftAdvisor:
                     if type(grp_id) is int and grp_id in owned and grp_id != pick["grp_id"]
                     else []
                 )
+                if not edges and type(grp_id) is int and grp_id in owned and grp_id != pick["grp_id"]:
+                    combos = detect_two_card_combos([by_id[pick["grp_id"]]], [by_id[grp_id]])
+                    edges = [
+                        {
+                            "source_id": c.pool_grp_id,
+                            "payoff_id": c.pack_grp_id,
+                            "mechanic": c.combo_type,
+                            "reason": c.reason,
+                        }
+                        for c in combos
+                    ]
                 if edges and grp_id not in kept:
                     kept.append(grp_id)
                     evidence.extend(edges)

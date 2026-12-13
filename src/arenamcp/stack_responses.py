@@ -537,3 +537,436 @@ def discard_response_pass(decision, state, chosen):
         option.option_id,
         f"Cast {name} before {threat.threat} resolves and strips it from hand.",
     )
+
+
+# --- Cascade stack countermagic & recursive self-sacrifice exile windows ------
+
+# Verified in Arena GRE stack ability objects for Cascade cast triggers.
+CASCADE_ABILITY_GRP_IDS = frozenset({86})
+
+_CASCADE_TRIGGER_TEXT_RE = re.compile(
+    r"\bexile cards from the top of your library until you exile a nonland card "
+    r"(?:that costs less|with lesser mana value)\b",
+    re.IGNORECASE,
+)
+_CASCADE_KEYWORD_TOKEN_RE = re.compile(r"(?:^|,\s*)cascade(?:\s*,|\s*$)", re.IGNORECASE)
+_CASCADE_NON_KEYWORD_VERB_RE = re.compile(
+    r"\b(?:target|deals?|damage|destroy|exile|draw|add|search|return|put|sacrifice|gains?|gets?|enters)\b",
+    re.IGNORECASE,
+)
+
+_RECURSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Escape", re.compile(r"\bescape\s*[—–-]", re.IGNORECASE)),
+    ("Unearth", re.compile(r"\bunearth\b", re.IGNORECASE)),
+    ("Disturb", re.compile(r"\bdisturb\b", re.IGNORECASE)),
+    ("Embalm", re.compile(r"\bembalm\b", re.IGNORECASE)),
+    ("Eternalize", re.compile(r"\beternalize\b", re.IGNORECASE)),
+    ("Encore", re.compile(r"\bencore\b", re.IGNORECASE)),
+)
+_RECURSION_KEYWORDS: dict[str, str] = {
+    "escape": "Escape",
+    "unearth": "Unearth",
+    "disturb": "Disturb",
+    "embalm": "Embalm",
+    "eternalize": "Eternalize",
+    "encore": "Encore",
+}
+_EXILE_CREATURE_EFFECT_RE = re.compile(
+    r"\bexile\s+(?:up to (?:one|two|\d+)\s+)?(?:other\s+)?target\s+"
+    r"(?:(?:tapped|untapped|attacking|blocking|nonland|nonblack|nonwhite|nonred|nongreen|nonblue|"
+    r"multicolored|monocolored|legendary|nonlegendary)\s+)*"
+    r"(?:creature(?:\s+or\s+(?:planeswalker|artifact|enchantment))?|nonland permanent|permanent|"
+    r"artifact or creature|planeswalker or creature)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class CascadeStackWarning:
+    """An opposing Cascade spell whose Cascade triggered ability is still on the stack."""
+
+    spell: str
+    spell_id: Any
+    trigger_id: Any
+
+
+@dataclass(frozen=True)
+class RecursiveSacrificeExile:
+    """An opposing self-sacrificing creature with graveyard recursion and payable exile answers."""
+
+    creature: str
+    creature_id: Any
+    recursion_kind: str
+    answers: tuple[str, ...]
+
+
+def _strip_tags_and_parens(text: str) -> str:
+    cleaned = re.sub(r"<[^>]*>", "", str(text or "")).replace("’", "'")
+    while re.search(r"\([^()]*\)", cleaned):
+        cleaned = re.sub(r"\([^()]*\)", "", cleaned)
+    return cleaned
+
+
+def _is_stack_ability(obj: dict[str, Any]) -> bool:
+    kind = str(obj.get("object_kind") or "").strip().upper().removeprefix("GAMEOBJECTTYPE_")
+    if kind in ("ABILITY", "TRIGGER_HOLDER", "TRIGGERHOLDER"):
+        return True
+    if kind and kind != "UNKNOWN":
+        return False
+    if "ability" in str(obj.get("type_line") or "").lower():
+        return True
+    return obj.get("parent_instance_id") is not None
+
+
+def _has_cascade_keyword_line(text: str) -> bool:
+    for line in _strip_tags_and_parens(text).splitlines():
+        line_s = line.strip().rstrip(".")
+        if not line_s or _CASCADE_NON_KEYWORD_VERB_RE.search(line_s):
+            continue
+        if _CASCADE_KEYWORD_TOKEN_RE.search(line_s):
+            return True
+    return False
+
+
+def has_cascade_keyword(card: dict[str, Any]) -> bool:
+    """Whether ``card`` has the Cascade keyword (via Oracle text, keywords, or ability grpId)."""
+    if not isinstance(card, dict):
+        return False
+    for kw in card.get("keywords") or ():
+        if str(kw).strip().lower().removeprefix("keyword_") == "cascade":
+            return True
+    for gid in card.get("ability_grp_ids") or ():
+        if isinstance(gid, int) and not isinstance(gid, bool) and gid in CASCADE_ABILITY_GRP_IDS:
+            return True
+    raw = str(card.get("oracle_text") or card.get("ability_text") or "")
+    if not raw:
+        return False
+    return _has_cascade_keyword_line(raw) or bool(_CASCADE_TRIGGER_TEXT_RE.search(raw))
+
+
+def cascade_stack_warnings(state: dict[str, Any]) -> list[CascadeStackWarning]:
+    """Detect opposing Cascade spells whose Cascade triggered ability is still on the stack.
+
+    When the Cascade trigger has already resolved (for example, only the cascaded
+    payoff spell and the original Cascade spell remain on the stack with no
+    Cascade trigger), returns an empty list so countering the payoff is not suppressed.
+    """
+    seat = _local_seat(state)
+    stack = [obj for obj in (state.get("stack") or []) if isinstance(obj, dict)]
+    if seat is None or not stack:
+        return []
+
+    opp_cascade_spells: dict[Any, dict[str, Any]] = {}
+    for obj in stack:
+        ctrl = obj.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = obj.get("owner_seat_id")
+        if ctrl in (None, seat) or _is_stack_ability(obj):
+            continue
+        if has_cascade_keyword(obj):
+            opp_cascade_spells[obj.get("instance_id")] = obj
+
+    warnings: list[CascadeStackWarning] = []
+    seen_spells: set[Any] = set()
+    for obj in stack:
+        ctrl = obj.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = obj.get("owner_seat_id")
+        if ctrl in (None, seat) or not _is_stack_ability(obj):
+            continue
+        parent_id = obj.get("parent_instance_id")
+        raw_text = str(obj.get("oracle_text") or obj.get("ability_text") or "")
+        explicit_cascade = (
+            (
+                isinstance(obj.get("grp_id"), int)
+                and not isinstance(obj.get("grp_id"), bool)
+                and obj.get("grp_id") in CASCADE_ABILITY_GRP_IDS
+            )
+            or bool(_CASCADE_TRIGGER_TEXT_RE.search(raw_text))
+            or _has_cascade_keyword_line(raw_text)
+        )
+        parent = opp_cascade_spells.get(parent_id) if parent_id is not None else None
+        if not explicit_cascade and parent is not None:
+            stripped = _strip_tags_and_parens(raw_text).strip().lower()
+            parent_stripped = _strip_tags_and_parens(str(parent.get("oracle_text") or "")).strip().lower()
+            if not stripped or "cascade" in raw_text.lower() or stripped == parent_stripped:
+                explicit_cascade = True
+        if not explicit_cascade:
+            continue
+        if parent is None and len(opp_cascade_spells) == 1:
+            parent = next(iter(opp_cascade_spells.values()))
+        spell_id = parent.get("instance_id") if parent is not None else parent_id
+        spell_name = (
+            str(parent.get("name") or "")
+            if parent is not None
+            else re.sub(r"\s+ability$", "", str(obj.get("name") or ""), flags=re.IGNORECASE).strip()
+        ) or "an opponent's Cascade spell"
+        dedup_key = spell_id if spell_id is not None else spell_name.lower()
+        if dedup_key in seen_spells:
+            continue
+        seen_spells.add(dedup_key)
+        warnings.append(
+            CascadeStackWarning(
+                spell=spell_name,
+                spell_id=spell_id,
+                trigger_id=obj.get("instance_id"),
+            )
+        )
+    return warnings
+
+
+def cascade_warning_note(state: dict[str, Any]) -> str:
+    """Prompt warning when an opponent's Cascade trigger is still pending on the stack."""
+    lines: list[str] = []
+    for warning in cascade_stack_warnings(state):
+        lines.append(
+            f"CASCADE STACK WARNING: OPP {warning.spell}'s Cascade trigger is still on the stack. "
+            f"Do NOT counter {warning.spell} itself — countering it does not stop the Cascade trigger. "
+            "Pass to let Cascade resolve, then counter the cascaded payoff spell instead."
+        )
+    return "\n".join(lines)
+
+
+def _self_subject_pattern(card: dict[str, Any]) -> str:
+    alts = ["this creature", "this permanent", "this", "it", "~", "cardname"]
+    name = str(card.get("name") or "").strip()
+    if name:
+        alts.append(re.escape(name))
+        short = name.split(",", 1)[0].strip()
+        if short and short != name:
+            alts.append(re.escape(short))
+        before_of = short.split(" of ", 1)[0].strip()
+        if len(before_of) >= 3 and before_of != short:
+            alts.append(re.escape(before_of))
+    return "(?:" + "|".join(dict.fromkeys(alts)) + ")"
+
+
+def creature_graveyard_recursion(card: dict[str, Any]) -> str:
+    """Return canonical graveyard-recursion keyword/label for ``card``, or '' if none."""
+    if not isinstance(card, dict):
+        return ""
+    for kw in card.get("keywords") or ():
+        norm = str(kw).strip().lower().removeprefix("keyword_")
+        if norm in _RECURSION_KEYWORDS:
+            return _RECURSION_KEYWORDS[norm]
+    cleaned = _strip_tags_and_parens(str(card.get("oracle_text") or ""))
+    if not cleaned:
+        return ""
+    for label, pattern in _RECURSION_PATTERNS:
+        if pattern.search(cleaned):
+            return label
+    subject = _self_subject_pattern(card)
+    self_gy_re = re.compile(
+        rf"\b(?:return\s+(?:this card|{subject})\s+from your graveyard|"
+        rf"you may cast\s+(?:this card|{subject})\s+from your graveyard)\b",
+        re.IGNORECASE,
+    )
+    if self_gy_re.search(cleaned):
+        return "graveyard recursion"
+    return ""
+
+
+def _has_self_sacrifice_etb_text(card: dict[str, Any]) -> bool:
+    cleaned = _strip_tags_and_parens(str(card.get("oracle_text") or ""))
+    if not cleaned:
+        return False
+    subject = _self_subject_pattern(card)
+    etb_sac_re = re.compile(
+        rf"\bwhen\s+{subject}\s+enters(?: the battlefield)?,\s*"
+        rf"sacrifice\s+(?:it|{subject})\b",
+        re.IGNORECASE,
+    )
+    if etb_sac_re.search(cleaned):
+        return True
+    # Also recognize named self-ETB sacrifice on copied/renamed objects (excluding "another/a/an/each").
+    generic_self_etb_sac_re = re.compile(
+        r"\bwhen\s+(?!another\b|a\b|an\b|each\b|any\b|one or more\b|target\b)[^,.\n]{1,50}\s+"
+        r"enters(?: the battlefield)?,\s*sacrifice\s+it\b",
+        re.IGNORECASE,
+    )
+    if generic_self_etb_sac_re.search(cleaned):
+        return True
+    return any(re.match(r"^\s*evoke\b", line, re.IGNORECASE) for line in cleaned.splitlines())
+
+
+def self_sacrifice_etb_on_stack(creature: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Whether ``creature`` currently has an opposing self-sacrifice ETB trigger on the stack."""
+    if not isinstance(creature, dict) or not isinstance(state, dict):
+        return False
+    seat = _local_seat(state)
+    ctrl = creature.get("controller_seat_id")
+    if ctrl is None:
+        ctrl = creature.get("owner_seat_id")
+    if seat is not None and ctrl == seat:
+        return False
+    stack = [obj for obj in (state.get("stack") or []) if isinstance(obj, dict)]
+    if not stack:
+        return False
+
+    cid = creature.get("instance_id")
+    cname = str(creature.get("name") or "").strip().lower()
+    subject = _self_subject_pattern(creature)
+    sac_text_re = re.compile(rf"\bsacrifice\s+(?:it|{subject})\b", re.IGNORECASE)
+    creature_has_etb_sac = _has_self_sacrifice_etb_text(creature)
+
+    turn = state.get("turn") or state.get("turn_info") or {}
+    turn_num = turn.get("turn_number")
+    etb_turn = creature.get("turn_entered_battlefield")
+    known_different_turn = (
+        isinstance(turn_num, int)
+        and not isinstance(turn_num, bool)
+        and isinstance(etb_turn, int)
+        and not isinstance(etb_turn, bool)
+        and etb_turn >= 0
+        and turn_num != etb_turn
+    )
+
+    for obj in stack:
+        octrl = obj.get("controller_seat_id")
+        if octrl is None:
+            octrl = obj.get("owner_seat_id")
+        if seat is not None and octrl == seat:
+            continue
+        if not _is_stack_ability(obj):
+            continue
+        pid = obj.get("parent_instance_id")
+        name_matches = bool(cname) and str(obj.get("name") or "").strip().lower().startswith(cname)
+        linked = (cid is not None and pid == cid) or (pid is None and name_matches)
+        if not linked:
+            continue
+        atext = _strip_tags_and_parens(str(obj.get("oracle_text") or obj.get("ability_text") or "")).strip()
+        if sac_text_re.search(atext):
+            return True
+        if creature_has_etb_sac and not known_different_turn:
+            low = atext.lower()
+            if not low:
+                return True
+            if "attacks" in low and "enters" not in low and "sacrifice" not in low:
+                continue
+            return True
+    return False
+
+
+def recursive_sacrifice_targets(state: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    """Opposing battlefield creatures with a pending self-sacrifice ETB trigger AND graveyard recursion."""
+    seat = _local_seat(state)
+    if seat is None:
+        return []
+    found: list[tuple[dict[str, Any], str]] = []
+    for perm in state.get("battlefield") or ():
+        if not isinstance(perm, dict) or perm.get("is_phased_out"):
+            continue
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        if ctrl in (None, seat):
+            continue
+        types = str(perm.get("type_line") or "").lower()
+        card_types = {str(t).lower().removeprefix("cardtype_") for t in (perm.get("card_types") or ())}
+        if "creature" not in types and "creature" not in card_types:
+            continue
+        recursion = creature_graveyard_recursion(perm)
+        if not recursion:
+            continue
+        if self_sacrifice_etb_on_stack(perm, state):
+            found.append((perm, recursion))
+    return found
+
+
+def _can_exile_creature_at_instant_speed(card: dict[str, Any], target: dict[str, Any]) -> bool:
+    from arenamcp.combat_keywords import has_combat_keyword
+    from arenamcp.combat_protection import protected_from_source
+
+    if has_combat_keyword(target, "hexproof") or has_combat_keyword(target, "shroud"):
+        return False
+    if protected_from_source(target, card):
+        return False
+    effect = _effect_text(card)
+    if not effect or "from a graveyard" in effect or "from any graveyard" in effect:
+        return False
+    for match in _EXILE_CREATURE_EFFECT_RE.finditer(effect):
+        tail = effect[match.end() : match.end() + 40]
+        if re.match(r"^\s+you control\b", tail, re.IGNORECASE):
+            continue
+        if re.match(r"^\s+from\b[^.\n]*\bgraveyard\b", tail, re.IGNORECASE):
+            continue
+        return True
+    return False
+
+
+def _affordable_instant_with_modified_cost(card: dict[str, Any], sources: list) -> bool:
+    if affordable_at_instant_speed(card, sources):
+        return True
+    mod_cost = card.get("modified_cost")
+    if isinstance(mod_cost, str) and mod_cost and mod_cost != card.get("mana_cost"):
+        return affordable_at_instant_speed({**card, "mana_cost": mod_cost}, sources)
+    return False
+
+
+def recursive_sacrifice_exile_responses(
+    state: dict[str, Any], *, payable_ids=None
+) -> list[RecursiveSacrificeExile]:
+    """Payable instant-speed exile answers against self-sacrificing recursive creatures on the stack."""
+    seat = _local_seat(state)
+    hand = [c for c in (state.get("hand") or []) if isinstance(c, dict)]
+    if seat is None or not hand:
+        return []
+    targets = recursive_sacrifice_targets(state)
+    if not targets:
+        return []
+    sources = untapped_sources(state, seat)
+    castable = [
+        c
+        for c in hand
+        if (
+            _affordable_instant_with_modified_cost(c, sources)
+            if payable_ids is None
+            else c.get("instance_id") in payable_ids
+        )
+    ]
+    if not castable:
+        return []
+    found: list[RecursiveSacrificeExile] = []
+    for target, recursion_kind in targets:
+        answers = tuple(
+            dict.fromkeys(
+                str(c.get("name") or "?") for c in castable if _can_exile_creature_at_instant_speed(c, target)
+            )
+        )
+        if answers:
+            found.append(
+                RecursiveSacrificeExile(
+                    creature=str(target.get("name") or "an opponent's creature"),
+                    creature_id=target.get("instance_id"),
+                    recursion_kind=recursion_kind,
+                    answers=answers,
+                )
+            )
+    return found
+
+
+def recursive_sacrifice_exile_note(state: dict[str, Any]) -> str:
+    """Prompt line encouraging exile removal before a recursive creature self-sacrifices."""
+    lines: list[str] = []
+    for window in recursive_sacrifice_exile_responses(state):
+        lines.append(
+            f"RESPOND NOW: OPP {window.creature} has a self-sacrifice trigger on the stack, "
+            f"but has {window.recursion_kind} graveyard recursion — do NOT treat it as already dealt with. "
+            f"Cast {' or '.join(window.answers)} in response to exile it permanently before it hits the graveyard."
+        )
+    return "\n".join(lines)
+
+
+def stack_advisory_notes(state: dict[str, Any]) -> str:
+    """All deterministic stack-response prompt lines (shields, discard, Cascade, recursive self-sac)."""
+    notes = [
+        note
+        for note in (
+            shield_response_note(state),
+            discard_response_note(state),
+            cascade_warning_note(state),
+            recursive_sacrifice_exile_note(state),
+        )
+        if note
+    ]
+    return "\n".join(notes)
