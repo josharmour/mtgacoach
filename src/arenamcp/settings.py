@@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "overlay_enabled": True,
     "overlay_draft": True,
     "overlay_match": True,
+    "overlay_match_banner": True,
     "overlay_deckbuild": True,
     "overlay_constructed_diff": False,
     "overlay_only_when_mtga_active": True,
@@ -103,6 +104,7 @@ class SettingsManager:
             "overlay_enabled",
             "overlay_draft",
             "overlay_match",
+            "overlay_match_banner",
             "overlay_deckbuild",
             "overlay_only_when_mtga_active",
         ):

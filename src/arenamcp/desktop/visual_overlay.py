@@ -483,6 +483,7 @@ class VisualOverlayWindow(QWidget):
             "match": True,
             "deckbuild": True,
         }
+        self._match_banner_enabled: bool = True
         self._only_when_mtga_active: bool = True
         self._opacity: float = 0.92
         self._draft_detail: str = "compact"
@@ -542,6 +543,7 @@ class VisualOverlayWindow(QWidget):
             "match": bool(s.get("overlay_match", True)),
             "deckbuild": bool(s.get("overlay_deckbuild", True)),
         }
+        self._match_banner_enabled = bool(s.get("overlay_match_banner", True))
         self._only_when_mtga_active = bool(s.get("overlay_only_when_mtga_active", True))
         self._opacity = clamp_overlay_opacity(s.get("overlay_opacity", 0.92))
         self._draft_detail = normalize_overlay_draft_detail(s.get("overlay_draft_detail", "compact"))
@@ -602,12 +604,25 @@ class VisualOverlayWindow(QWidget):
 
     # -- Auto-hide & adaptive tracking ----------------------------------------
 
+    def _effective_match_banner(self) -> dict[str, Any] | None:
+        """Return the active match banner, gating synthesized play banners on ``overlay_match_banner``."""
+        banner = self._frame.get("banner")
+        if not isinstance(banner, dict):
+            return None
+        if not (str(banner.get("title") or "").strip() or str(banner.get("subtitle") or "").strip()):
+            return None
+        kind = str(banner.get("kind") or "").strip().lower()
+        accent = str(banner.get("accent") or "gold").strip().lower()
+        if not self._match_banner_enabled and kind == "play" and accent not in ("amber", "crimson"):
+            return None
+        return banner
+
     def _frame_has_cues(self) -> bool:
         """True when the current frame carries at least one visible HUD cue."""
         mode = str(self._frame.get("mode") or "none").strip().lower()
         if mode == "none":
             return False
-        banner = self._frame.get("banner")
+        banner = self._effective_match_banner() if mode == "match" else self._frame.get("banner")
         if isinstance(banner, dict) and (
             str(banner.get("title") or "").strip() or str(banner.get("subtitle") or "").strip()
         ):
@@ -1740,12 +1755,28 @@ class VisualOverlayWindow(QWidget):
         return placed
 
     def _paint_match(self, painter: QPainter, width: float, height: float) -> None:
-        banner_bottom = self._paint_banner(painter, width, self._frame.get("banner"))
         callouts = [c for c in (self._frame.get("match_callouts") or []) if isinstance(c, dict)]
         highlights = [h for h in (self._frame.get("match_highlights") or []) if isinstance(h, dict)]
         arrows = [a for a in (self._frame.get("match_arrows") or []) if isinstance(a, dict)]
         geometry_source = str(self._frame.get("geometry_source") or "callout").strip().lower()
         cue_opacity = _clamp_cue_opacity(self._frame.get("cue_opacity", 1.0))
+
+        eff_banner = self._effective_match_banner()
+        banner_is_play = (
+            isinstance(eff_banner, dict)
+            and str(eff_banner.get("kind") or "").strip().lower() == "play"
+            and str(eff_banner.get("accent") or "").strip().lower() not in ("amber", "crimson")
+        )
+        if banner_is_play:
+            if cue_opacity > 0.0:
+                painter.save()
+                painter.setOpacity(painter.opacity() * cue_opacity)
+                banner_bottom = self._paint_banner(painter, width, eff_banner)
+                painter.restore()
+            else:
+                banner_bottom = 10.0
+        else:
+            banner_bottom = self._paint_banner(painter, width, eff_banner)
 
         danger_chip = self._frame.get("danger_chip")
         has_danger = isinstance(danger_chip, dict) and bool(
@@ -3779,6 +3810,14 @@ class VisualOverlaySettingsWidget(QGroupBox):
         modes_row.addStretch(1)
         layout.addLayout(modes_row)
 
+        self.match_banner_cb = QCheckBox("Show play banner on battlefield")
+        self.match_banner_cb.setObjectName("overlayMatchBannerCheckbox")
+        self.match_banner_cb.setToolTip(
+            "Display Coach's recommended play line as a HUD banner over the battlefield"
+        )
+        self.match_banner_cb.toggled.connect(self._on_changed)
+        layout.addWidget(self.match_banner_cb)
+
         self.active_only_cb = QCheckBox("Only show when MTGA or Coach is active")
         self.active_only_cb.setObjectName("overlayActiveOnlyCheckbox")
         self.active_only_cb.setToolTip("Automatically hide the overlay when you switch to another app")
@@ -3964,6 +4003,7 @@ class VisualOverlaySettingsWidget(QGroupBox):
             self.enable_cb.setChecked(enabled)
             self.draft_cb.setChecked(bool(s.get("overlay_draft", True)))
             self.match_cb.setChecked(bool(s.get("overlay_match", True)))
+            self.match_banner_cb.setChecked(bool(s.get("overlay_match_banner", True)))
             self.deckbuild_cb.setChecked(bool(s.get("overlay_deckbuild", True)))
             self.active_only_cb.setChecked(bool(s.get("overlay_only_when_mtga_active", True)))
             self.constructed_diff_cb.setChecked(bool(s.get("overlay_constructed_diff", False)))
@@ -3992,6 +4032,7 @@ class VisualOverlaySettingsWidget(QGroupBox):
         _write("overlay_enabled", self.enable_cb.isChecked())
         _write("overlay_draft", self.draft_cb.isChecked())
         _write("overlay_match", self.match_cb.isChecked())
+        _write("overlay_match_banner", self.match_banner_cb.isChecked())
         _write("overlay_deckbuild", self.deckbuild_cb.isChecked())
         _write("overlay_only_when_mtga_active", self.active_only_cb.isChecked())
         _write("overlay_constructed_diff", self.constructed_diff_cb.isChecked())
@@ -4015,6 +4056,7 @@ class VisualOverlaySettingsWidget(QGroupBox):
             self.calibrate_grid_btn,
         ):
             widget.setEnabled(master_enabled)
+        self.match_banner_cb.setEnabled(master_enabled and self.match_cb.isChecked())
         self._refresh_grid_status(master_enabled)
 
     def _on_changed(self, *_args: Any) -> None:

@@ -458,6 +458,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         expires_at: float | None = None,
         banner_title: str = "",
         banner_subtitle: str = "",
+        include_play_banner: bool = False,
     ):
         """Build a Shared Core match overlay frame (``source="coach"``) for this advice."""
         from arenamcp.overlay_cues import build_match_overlay_frame
@@ -476,6 +477,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             expires_at=expires_at,
             banner_title=banner_title,
             banner_subtitle=banner_subtitle,
+            include_play_banner=include_play_banner,
         )
 
     def _notify_advice_hooks(

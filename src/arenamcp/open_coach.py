@@ -3401,6 +3401,7 @@ class OpenCoachSession:
                 source="coach",
                 seq=self._next_overlay_seq(),
                 expires_at=time.time() + 20.0,
+                include_play_banner=True,
             )
             if frame.mode != "match" and str(advice_text or "").strip():
                 clean_line = " ".join(str(advice_text).split())

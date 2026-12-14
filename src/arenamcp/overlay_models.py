@@ -26,6 +26,7 @@ from arenamcp.draft_grades import (
 VALID_MODES: frozenset[str] = frozenset({"none", "draft", "match", "deckbuild"})
 VALID_GEOMETRY_SOURCES: frozenset[str] = frozenset({"bridge", "grid", "callout"})
 VALID_BANNER_ACCENTS: frozenset[str] = frozenset({"gold", "cyan", "green", "amber", "crimson"})
+VALID_BANNER_KINDS: frozenset[str] = frozenset({"", "play", "alert"})
 VALID_STATUS_STATES: frozenset[str] = frozenset({"thinking", "active", "paused", "idle", "warning"})
 VALID_STATUS_POSITIONS: frozenset[str] = frozenset({"top_left", "top_right", "bottom_left"})
 VALID_DECISION_KINDS: frozenset[str] = frozenset(
@@ -223,17 +224,25 @@ class OverlayBanner:
     title: str
     subtitle: str = ""
     accent: str = "gold"
+    kind: str = ""
 
     def __post_init__(self) -> None:
         accent = str(self.accent or "gold").strip().lower()
         if accent not in VALID_BANNER_ACCENTS:
             accent = "gold"
+        kind = str(self.kind or "").strip().lower()
+        if kind not in VALID_BANNER_KINDS:
+            kind = ""
         object.__setattr__(self, "title", str(self.title or "").strip())
         object.__setattr__(self, "subtitle", str(self.subtitle or "").strip())
         object.__setattr__(self, "accent", accent)
+        object.__setattr__(self, "kind", kind)
 
     def to_dict(self) -> dict[str, str]:
-        return {"title": self.title, "subtitle": self.subtitle, "accent": self.accent}
+        out = {"title": self.title, "subtitle": self.subtitle, "accent": self.accent}
+        if self.kind:
+            out["kind"] = self.kind
+        return out
 
     @classmethod
     def from_dict(cls, data: Any) -> OverlayBanner | None:
@@ -245,7 +254,12 @@ class OverlayBanner:
         subtitle = str(data.get("subtitle") or "").strip()
         if not title and not subtitle:
             return None
-        return cls(title=title, subtitle=subtitle, accent=str(data.get("accent") or "gold"))
+        return cls(
+            title=title,
+            subtitle=subtitle,
+            accent=str(data.get("accent") or "gold"),
+            kind=str(data.get("kind") or ""),
+        )
 
 
 @dataclass(frozen=True)

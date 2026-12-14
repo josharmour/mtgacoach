@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from arenamcp.backend_health import is_backend_error_text
 from arenamcp.overlay_models import (
     BoardArrow,
     MatchCallout,
@@ -3316,6 +3317,204 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
             acc.add_callout("mention", ref.name if ref else mention.name)
 
 
+_PLAY_BANNER_PREFIX_RE = re.compile(
+    r"^\s*(?:advice|recommendation|recommended\s+play|best\s+play|play\s+line)\s*:\s*",
+    re.IGNORECASE,
+)
+_PLAY_BANNER_EMPTY_RE = re.compile(
+    r"^(?:no\s+actionable\s+plays?\b.*|nothing\s+to\s+do\.?|none\.?)\s*$",
+    re.IGNORECASE,
+)
+_MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+_MD_ITALIC_RE = re.compile(r"(?<!\*)\*(\w(?:[^*]*?\w)?)\*(?!\*)")
+_MD_CODE_RE = re.compile(r"`([^`]+)`")
+_MD_HEADING_RE = re.compile(r"(?:^|\n)\s*#{1,6}\s+")
+_SENTENCE_BREAK_RE = re.compile(r"[.!?]+\s+")
+_ABBREV_END_RE = re.compile(
+    r"(?:^|\s)(?:dr|mr|mrs|ms|st|jr|sr|prof|vs|e\.g|i\.e|no|etc|fig)\.$",
+    re.IGNORECASE,
+)
+_NUMBERED_PREFIX_RE = re.compile(r"(?:^|\s)\d+\.$")
+_SURVEIL_PREFIX_RE = re.compile(r"^(?:surveil|scry)\s+", re.IGNORECASE)
+
+
+def _truncate_hud_line(text: str, limit: int) -> str:
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= limit:
+        return clean
+    clipped = clean[: max(1, limit - 1)]
+    if " " in clipped:
+        clipped = clipped.rsplit(" ", 1)[0]
+    return clipped.rstrip(" ,;:-·") + "…"
+
+
+def _clean_play_banner_text(advice_text: str) -> str:
+    raw = str(advice_text or "").strip()
+    if not raw or is_backend_error_text(raw):
+        return ""
+    cleaned = _MD_HEADING_RE.sub(" ", raw)
+    cleaned = _MD_BOLD_RE.sub(r"\1", cleaned)
+    cleaned = _MD_ITALIC_RE.sub(r"\1", cleaned)
+    cleaned = _MD_CODE_RE.sub(r"\1", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    cleaned = _PLAY_BANNER_PREFIX_RE.sub("", cleaned).strip()
+    if not cleaned or _PLAY_BANNER_EMPTY_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
+def _split_banner_sentences(cleaned: str) -> tuple[str, str] | None:
+    """Find the first clean sentence break (Unicode-aware, skipping abbreviations & list numbers)."""
+    for match in _SENTENCE_BREAK_RE.finditer(cleaned):
+        head = cleaned[: match.start() + len(match.group(0).rstrip())].strip()
+        tail = cleaned[match.end() :].strip()
+        if not head or not tail:
+            continue
+        if _ABBREV_END_RE.search(head) or _NUMBERED_PREFIX_RE.search(head):
+            continue
+        next_ch = tail[0]
+        if not (next_ch.isupper() or next_ch.isdigit() or next_ch in "\"'(«“["):
+            continue
+        if 10 <= len(head) <= 104:
+            return (head, tail)
+        if len(head) > 104:
+            break
+    return None
+
+
+def _summarize_match_cues_for_banner(
+    highlights: Sequence[MatchHighlight],
+    callouts: Sequence[MatchCallout],
+) -> str:
+    parts: list[str] = []
+    attack_cards: list[str] = []
+    attack_target = ""
+    attack_lethal = False
+
+    def _norm_attack_target(raw_target: str) -> str:
+        t = str(raw_target or "").strip()
+        return "" if t.lower() in ("", "opponent", "opp", "face", "opponent_face") else t
+
+    def _flush_attacks() -> None:
+        nonlocal attack_cards, attack_target, attack_lethal
+        if not attack_cards:
+            return
+        names = ", ".join(attack_cards[:3])
+        if len(attack_cards) > 3:
+            names += f" +{len(attack_cards) - 3}"
+        seg = f"Attack with {names}"
+        if attack_target:
+            seg += f" → {attack_target}"
+        if attack_lethal:
+            seg += " (LETHAL)"
+        parts.append(seg)
+        attack_cards = []
+        attack_target = ""
+        attack_lethal = False
+
+    actionable_callouts = [c for c in callouts if c.kind != "mention"]
+    source_callouts = actionable_callouts or list(callouts)
+    for item in source_callouts:
+        kind = str(item.kind or "").strip().lower()
+        card = str(item.card or "").strip()
+        target = str(item.target or "").strip()
+        detail = str(item.detail or "").strip()
+        if kind == "attack" and card:
+            norm_tgt = _norm_attack_target(target)
+            if attack_cards and norm_tgt.lower() != attack_target.lower():
+                _flush_attacks()
+                if len(parts) >= 3:
+                    break
+            if not attack_cards:
+                attack_target = norm_tgt
+            if card not in attack_cards:
+                attack_cards.append(card)
+            if "lethal" in detail.lower():
+                attack_lethal = True
+            continue
+        _flush_attacks()
+        if len(parts) >= 3:
+            break
+        if kind == "play_land" and card:
+            parts.append(f"Play {card}")
+        elif kind == "cast" and card:
+            parts.append(f"Cast {card} → {target}" if target else f"Cast {card}")
+        elif kind == "block" and card:
+            parts.append(f"Block {target} with {card}" if target else f"Block with {card}")
+        elif kind in ("activate", "equip", "cycle", "respond", "counter") and card:
+            verb = kind.title()
+            parts.append(f"{verb} {card} → {target}" if target else f"{verb} {card}")
+        elif kind in ("target", "bottom", "discard", "keep", "cut", "select", "scry", "surveil") and card:
+            seg = f"{kind.title()} {card}"
+            if detail and kind in ("scry", "surveil"):
+                short_det = _SURVEIL_PREFIX_RE.sub("", detail).strip()
+                if short_det:
+                    seg += f" ({short_det})"
+            parts.append(seg)
+        elif card:
+            parts.append(f"{card} → {target}" if target else card)
+        if len(parts) >= 3:
+            break
+    _flush_attacks()
+
+    if not parts and highlights:
+        for hl in highlights[:3]:
+            if hl.role == "target" and any(h.role in _PRIMARY_STEP_ROLES for h in highlights):
+                continue
+            raw_lbl = str(hl.label or hl.role or "Play").strip()
+            label = "Play" if raw_lbl.upper() == "PLAY LAND" else raw_lbl.title()
+            name = str(hl.name or "").strip()
+            if name:
+                parts.append(f"{label} {name}")
+
+    return " · ".join(parts[:3])
+
+
+def _build_play_hud_banner(
+    *,
+    advice_text: str,
+    highlights: Sequence[MatchHighlight],
+    callouts: Sequence[MatchCallout],
+    decision_chip: OverlayDecisionChip | None,
+    source: str,
+) -> OverlayBanner | None:
+    """Build a concise, movable battlefield Play HUD banner from spoken advice or cues."""
+    if decision_chip is not None and decision_chip.kind == "mulligan":
+        return None
+    accent = "cyan" if source == "auto" else "gold"
+    cleaned = _clean_play_banner_text(advice_text)
+    if source == "auto" and not highlights and not callouts:
+        return None
+    if cleaned:
+        if len(cleaned) <= 96:
+            return OverlayBanner(title=cleaned, subtitle="", accent=accent, kind="play")
+        split = _split_banner_sentences(cleaned)
+        if split is not None:
+            head, tail = split
+            return OverlayBanner(
+                title=_truncate_hud_line(head, 96),
+                subtitle=_truncate_hud_line(tail, 128),
+                accent=accent,
+                kind="play",
+            )
+        cut = cleaned.rfind(" ", 0, 92)
+        if cut >= 40:
+            head = cleaned[:cut].rstrip(" ,;:-")
+            tail = cleaned[cut + 1 :].strip()
+            return OverlayBanner(
+                title=head,
+                subtitle=_truncate_hud_line(tail, 128),
+                accent=accent,
+                kind="play",
+            )
+        return OverlayBanner(title=_truncate_hud_line(cleaned, 96), subtitle="", accent=accent, kind="play")
+
+    summary = _summarize_match_cues_for_banner(highlights, callouts)
+    if not summary:
+        return None
+    return OverlayBanner(title=_truncate_hud_line(summary, 96), subtitle="", accent=accent, kind="play")
+
+
 def build_match_overlay_frame(
     game_state: Mapping[str, Any] | None,
     *,
@@ -3328,6 +3527,9 @@ def build_match_overlay_frame(
     expires_at: float | None = None,
     banner_title: str = "",
     banner_subtitle: str = "",
+    banner_accent: str = "",
+    banner_kind: str = "",
+    include_play_banner: bool = False,
     max_highlights: int = 8,
     max_arrows: int = 6,
     max_callouts: int = 6,
@@ -3402,8 +3604,17 @@ def build_match_overlay_frame(
 
     banner: OverlayBanner | None = None
     if banner_title.strip() or banner_subtitle.strip():
-        accent = "cyan" if norm_source == "auto" else "gold"
-        banner = OverlayBanner(title=banner_title, subtitle=banner_subtitle, accent=accent)
+        accent = (
+            banner_accent.strip().lower()
+            if banner_accent.strip()
+            else ("cyan" if norm_source == "auto" else "gold")
+        )
+        banner = OverlayBanner(
+            title=banner_title,
+            subtitle=banner_subtitle,
+            accent=accent,
+            kind=banner_kind,
+        )
 
     resolved_status_pill = OverlayStatusPill.from_dict(status_pill) if status_pill is not None else None
     if decision_chip is not None:
@@ -3427,6 +3638,15 @@ def build_match_overlay_frame(
             game_state,
             advice_text=advice_text,
             planned_attacker_ids=planned_attacker_ids,
+        )
+
+    if banner is None and include_play_banner:
+        banner = _build_play_hud_banner(
+            advice_text=advice_text,
+            highlights=highlights,
+            callouts=callouts,
+            decision_chip=resolved_decision_chip,
+            source=norm_source,
         )
 
     if (
@@ -3461,7 +3681,10 @@ def build_match_overlay_frame(
 # ── Multipart Turn Step-Advancement & Position Re-attachment ──────────
 
 _PRIMARY_STEP_ROLES = frozenset({"play", "activate", "attack"})
-_GENERIC_PRIORITY_PROMPTS = frozenset({"", "action required", "actions available"})
+GENERIC_PRIORITY_DECISIONS = frozenset(
+    {"", "action required", "actions available", "priority", "priority (pass only)", "choose action"}
+)
+_GENERIC_PRIORITY_PROMPTS = GENERIC_PRIORITY_DECISIONS
 
 
 def _normalize_step_decision(pending: Any) -> str:
@@ -3768,6 +3991,18 @@ def advance_match_overlay_frame(
     if not highlights and not arrows and not callouts:
         return None
 
+    next_banner = frame.banner
+    if frame.banner is not None and frame.banner.kind == "play":
+        updated_play_banner = _build_play_hud_banner(
+            advice_text="",
+            highlights=highlights,
+            callouts=callouts,
+            decision_chip=frame.decision_chip,
+            source=norm_source,
+        )
+        if updated_play_banner is not None:
+            next_banner = updated_play_banner
+
     geometry_source = "bridge" if acc.matched_any_rect else "callout"
     return OverlayFrame(
         mode="match",
@@ -3775,7 +4010,7 @@ def advance_match_overlay_frame(
         geometry_source=geometry_source,
         expires_at=expires_at if expires_at is not None else frame.expires_at,
         screen_size=screen_size,
-        banner=frame.banner,
+        banner=next_banner,
         match_highlights=highlights,
         match_arrows=arrows,
         match_callouts=callouts,
