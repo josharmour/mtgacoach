@@ -6476,10 +6476,17 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         # A saturated server sends no first token at all (18:52:59 on
         # 2026-10-06): give up then instead of after the whole budget.
         # Questions are coach.question.
+        advice_dec_type = (decision_context or {}).get("type", "") if decision_context else ""
+        if question:
+            advice_call_class = "coach.question"
+        elif advice_dec_type in ("mulligan", "mulligan_bottom"):
+            advice_call_class = "decision.mulligan"
+        else:
+            advice_call_class = "coach.advice"
         complete_kwargs.update(
             accepted_call_kwargs(
                 self._backend,
-                call_class="coach.question" if question else "coach.advice",
+                call_class=advice_call_class,
                 first_token_timeout_s=min(self._ADVICE_FIRST_TOKEN_TIMEOUT_S, max(1.0, api_timeout - 2.0)),
             )
         )

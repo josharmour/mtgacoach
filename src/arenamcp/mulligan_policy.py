@@ -99,6 +99,15 @@ class HandCard:
     etb_sac_requirement: str = ""
     # Pre-game opening-hand permanent (e.g. Leyline of Resonance): enters for {0} before Turn 1.
     starts_on_battlefield: bool = False
+    # Mana produced per tap for lands / fast-mana sources (e.g. 2 for Ancient Tomb).
+    mana_amount: int = 1
+    produces_colorless: bool = False
+    # Modal double-faced card whose back face is a playable land (e.g. Pinnacle Monk // Mystic Peak).
+    is_mdfc_land: bool = False
+    mdfc_land_name: str = ""
+    # 0-mana artifact that taps for mana by imprinting a colored card from hand (e.g. Chrome Mox).
+    imprint_fast_mana: bool = False
+    card_colors: frozenset[str] = frozenset()
 
 
 # A spell that can kill or stop a creature: damage it can aim at one (or at
@@ -394,6 +403,125 @@ def _without_unmet_counter_mana(card: dict, text: str) -> tuple[str, bool]:
     return _COUNTER_MANA.sub(drop, text), cut
 
 
+_CONDITIONAL_MANA_GATES = (
+    "activate only if",
+    "if you control",
+    "for each",
+    "equal to",
+    "only to cast",
+    "only to activate",
+    "unless you",
+)
+_TRANSFORM_DFC_RE = re.compile(r"\b(?:transform|transformed|meld|convert)\b", re.IGNORECASE)
+
+
+def _mdfc_land_face(card: dict, front_text: str, front_types: str) -> dict | None:
+    """Return the playable land back face of an MDFC spell-land, or None."""
+    if _TRANSFORM_DFC_RE.search(front_text) or any(tag in front_types for tag in ("saga", "battle", "siege")):
+        return None
+    for face in card.get("related_faces") or ():
+        if not isinstance(face, dict):
+            continue
+        face_cost = str(face.get("mana_cost") or "").strip()
+        if face_cost:
+            continue
+        face_type = str(face.get("type_line") or "").lower()
+        face_supertypes = re.split(r"\s[—-]\s", face_type)[0]
+        face_card_types = {str(t).lower() for t in (face.get("card_types") or ())}
+        if "land" in face_card_types or bool(re.search(r"\bland\b", face_supertypes)):
+            return face
+    return None
+
+
+def _land_mana_profile(card: dict) -> tuple[int, bool]:
+    """Return (unconditional_mana_per_tap, produces_colorless) for a land face."""
+    text, _ = _without_unmet_counter_mana(card, _clean(card.get("oracle_text") or "").lower())
+    best = 1
+    produces_colorless = False
+    for line in text.splitlines():
+        match = re.search(r"^\s*\{o?t\}\s*:\s*add\s+(.+)$", line.strip())
+        if not match:
+            continue
+        full_clause = match.group(1)
+        if any(gate in full_clause for gate in _CONDITIONAL_MANA_GATES):
+            continue
+        add_part = re.split(r"[.,;]", full_clause, maxsplit=1)[0]
+        syms = [s for s in _symbols(add_part.upper().replace("O", "o")) if s in COLORS or s == "C"]
+        if "C" in syms:
+            produces_colorless = True
+        if " or " not in add_part and "one mana" not in add_part and len(syms) > best:
+            best = len(syms)
+    return best, produces_colorless
+
+
+def _card_colors(card: dict, pips: tuple[frozenset[str], ...]) -> frozenset[str]:
+    """Return the card's WUBRG color set from Arena metadata and mana pips."""
+    found: set[str] = set()
+    for raw in card.get("colors") or ():
+        key = str(raw).strip().lower()
+        if key in _COLOR_NAMES:
+            found.add(_COLOR_NAMES[key])
+        elif len(key) == 1 and key.upper() in COLORS:
+            found.add(key.upper())
+    for pip in pips:
+        found.update(c for c in pip if c in COLORS)
+    return frozenset(found)
+
+
+def _is_imprint_fast_mana(
+    types: str, text: str, mana_value: int, pips: tuple[frozenset[str], ...], cost: str
+) -> bool:
+    """True for 0-mana mana rocks that exile a colored hand card to make mana (Chrome Mox)."""
+    return (
+        "artifact" in types
+        and mana_value == 0
+        and not pips
+        and "{x}" not in cost.lower()
+        and bool(_TAPS_FOR_MANA.search(text))
+        and bool(_EATS_A_HAND_CARD.search(text))
+    )
+
+
+def _fast_mana_sources(cards: list[HandCard]) -> list[HandCard]:
+    """Return synthetic mana sources for active 0-mana imprint fast mana in ``cards``."""
+    moxen = [c for c in cards if c.imprint_fast_mana]
+    if not moxen:
+        return []
+    # Imprint requires a nonartifact, nonland colored card from hand; MDFC spell-lands
+    # have their nonland front face in hand under CR 712.8a.
+    imprint_targets = [
+        c
+        for c in cards
+        if not c.imprint_fast_mana
+        and (not c.is_land or c.is_mdfc_land)
+        and "artifact" not in c.type_line.lower()
+        and bool(c.card_colors)
+    ]
+    non_mox_spells = [c for c in cards if not c.is_land and not c.imprint_fast_mana]
+    if not imprint_targets or len(non_mox_spells) < 2:
+        return []
+    imprint_colors = frozenset().union(*(c.card_colors for c in imprint_targets))
+    out: list[HandCard] = []
+    for mox in moxen[: len(imprint_targets)]:
+        out.append(
+            HandCard(
+                instance_id=mox.instance_id,
+                name=mox.name,
+                is_land=True,
+                produces=imprint_colors,
+                mana_value=0,
+                pips=(),
+                landcycling=None,
+                instant_speed=False,
+                type_line=mox.type_line,
+                mana_cost=mox.mana_cost,
+                rarity=mox.rarity,
+                mana_amount=1,
+            )
+        )
+    return out
+
+
 def _land_colors(card: dict) -> frozenset[str]:
     colors = set()
     text, conditional = _without_unmet_counter_mana(card, _clean(card.get("oracle_text") or "").lower())
@@ -440,8 +568,11 @@ def hand_card(card: dict) -> HandCard:
         re.I,
     )
     flash = "flash" in (card.get("keywords") or ()) or re.search(r"(?mi)^\s*flash\b", text)
-    is_land = "land" in card_types or bool(re.search(r"\bland\b", supertypes))
+    front_is_land = "land" in card_types or bool(re.search(r"\bland\b", supertypes))
     types = f"{type_line} {' '.join(card_types)}".lower()
+    mdfc_face = None if front_is_land else _mdfc_land_face(card, text, types)
+    is_mdfc_land = mdfc_face is not None
+    is_land = front_is_land or is_mdfc_land
     cost = str(card.get("mana_cost") or "")
     from arenamcp.target_effects import (
         creature_aura_scope,
@@ -462,8 +593,13 @@ def hand_card(card: dict) -> HandCard:
         or (not is_land and _spell_needs_carrier(card, types, text))
         or (not is_land and _permanent_needs_carrier(types, text, makes_carrier=makes_carrier))
     )
-    fetches_basic = is_land and bool(_BASIC_FETCH_LAND.search(text))
-    mana_value, pips, alt_costs = (0, (), ()) if is_land else _cast_costs(card, cost, type_line)
+    land_source = mdfc_face if is_mdfc_land else card
+    land_text = _clean(land_source.get("oracle_text") or "") if is_land else ""
+    fetches_basic = is_land and bool(_BASIC_FETCH_LAND.search(land_text))
+    if front_is_land:
+        mana_value, pips, alt_costs = (0, (), ())
+    else:
+        mana_value, pips, alt_costs = _cast_costs(card, cost, type_line)
     one_drop_needs_carrier = False
     if not is_land and alt_costs and mana_value > 1:
         adv_faces = [
@@ -492,12 +628,16 @@ def hand_card(card: dict) -> HandCard:
     if is_land:
         from arenamcp.play_safety import etb_sacrifice_land_requirement
 
-        etb_sac_requirement = etb_sacrifice_land_requirement(card)
+        etb_sac_requirement = etb_sacrifice_land_requirement(land_source)
+    produces = _land_colors(land_source) if is_land else frozenset()
+    mana_amount, produces_colorless = _land_mana_profile(land_source) if is_land else (1, False)
+    imprint_fast_mana = False if is_land else _is_imprint_fast_mana(types, text, mana_value, pips, cost)
+    card_colors = frozenset() if front_is_land else _card_colors(card, pips)
     return HandCard(
         instance_id=int(card.get("instance_id") or 0),
         name=str(card.get("name") or "?"),
         is_land=is_land,
-        produces=_land_colors(card) if is_land else frozenset(),
+        produces=produces,
         mana_value=mana_value,
         pips=pips,
         landcycling=_mana_value(cycling.group(1)) if cycling else None,
@@ -519,6 +659,12 @@ def hand_card(card: dict) -> HandCard:
         ),
         etb_sac_requirement=etb_sac_requirement,
         starts_on_battlefield=starts_on_battlefield,
+        mana_amount=mana_amount,
+        produces_colorless=produces_colorless,
+        is_mdfc_land=is_mdfc_land,
+        mdfc_land_name=str(mdfc_face.get("name") or "") if is_mdfc_land else "",
+        imprint_fast_mana=imprint_fast_mana,
+        card_colors=card_colors,
     )
 
 
@@ -557,15 +703,23 @@ def colors_reachable(card: HandCard, lands: list[HandCard]) -> bool:
 
 
 def _cost_castable(mv: int, pips: tuple[frozenset[str], ...], lands: list[HandCard]) -> bool:
-    if mv > len(lands):
+    total_mana = sum(max(1, int(getattr(land, "mana_amount", 1))) for land in lands)
+    if mv > total_mana:
         return False
     if any(getattr(land, "fetch_targets", None) is not None for land in lands):
-        norm_lands = [
-            replace(land, produces=frozenset(COLORS))
-            if getattr(land, "fetches_basic", False) and getattr(land, "fetch_targets", None) is None
-            else land
-            for land in lands
-        ]
+        norm_lands: list[HandCard] = []
+        for land in lands:
+            base = (
+                replace(land, produces=frozenset(COLORS))
+                if getattr(land, "fetches_basic", False) and getattr(land, "fetch_targets", None) is None
+                else land
+            )
+            norm_lands.append(base)
+            extra = max(1, int(getattr(land, "mana_amount", 1))) - 1
+            for _ in range(extra):
+                norm_lands.append(
+                    replace(base, produces=frozenset(), fetch_targets=None, fetches_basic=False)
+                )
         return opening_fetches.can_pay(pips, mv, norm_lands)
     return _pip_matching(pips, lands)
 
@@ -1061,25 +1215,31 @@ def situation(state: dict, mulligans: int | None = None) -> MulliganSituation:
 
 def _plays(kept: list[HandCard]) -> tuple[list[HandCard], list[HandCard], list[HandCard]]:
     lands = _usable_opening_lands(kept)
-    spells = [card for card in kept if not card.is_land]
-    sources = frozenset().union(*(_mulligan_produces(land) for land in lands)) if lands else frozenset()
+    fast_mana = _fast_mana_sources(kept)
+    mana_sources = lands + fast_mana
+    spells = [card for card in kept if not card.is_land and not card.imprint_fast_mana]
+    sources = (
+        frozenset().union(*(_mulligan_produces(land) for land in mana_sources))
+        if mana_sources
+        else frozenset()
+    )
     carrier = any(
         card.makes_carrier
-        and any(mv <= 3 and _cost_castable(mv, pips, lands) for mv, pips in _card_cost_options(card))
+        and any(mv <= 3 and _cost_castable(mv, pips, mana_sources) for mv, pips in _card_cost_options(card))
         for card in spells
     )
     spells = [card for card in spells if not card.needs_carrier or carrier]
     early = [
         card
         for card in spells
-        if any(mv <= 3 and _cost_castable(mv, pips, lands) for mv, pips in _card_cost_options(card))
+        if any(mv <= 3 and _cost_castable(mv, pips, mana_sources) for mv, pips in _card_cost_options(card))
     ]
     cheap = [
         card
         for card in spells
         if any(mv <= 2 and all(pip & sources for pip in pips) for mv, pips in _card_cost_options(card))
     ]
-    covered = [card for card in spells if colors_reachable(card, lands)]
+    covered = [card for card in spells if colors_reachable(card, mana_sources)]
     return early, cheap, covered
 
 
@@ -1097,6 +1257,7 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
     if len(cards) != 7:
         return None
     raw_lands = sum(card.is_land for card in cards)
+    non_mdfc_lands = sum(card.is_land and not card.is_mdfc_land for card in cards)
     usable_opening = _usable_opening_lands(cards)
     usable_lands = len(usable_opening)
     usable_ids = {id(card) for card in usable_opening}
@@ -1126,6 +1287,9 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
         return "keep", f"keeping {keep_size}: never mulligan to {keep_size - 1}"
     kept, _bottom = best_keep(cards, keep_size or 7)
     kept_lands = _usable_opening_lands(kept)
+    fast_mana = _fast_mana_sources(kept)
+    mana_sources = kept_lands + fast_mana
+    total_mana = sum(max(1, int(getattr(src, "mana_amount", 1))) for src in mana_sources)
     early, cheap, covered = _plays(kept)
     landish = len(kept_lands) + 0.5 * sum(card.landcycling is not None for card in kept if not card.is_land)
     # The keep never names the bottom card: the bottom step decides it with
@@ -1138,6 +1302,10 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
         next_keep = max(0, len(cards) - next_bottom)
         if usable_lands <= 1:
             if usable_lands == 1 and not unplayable_lands:
+                # Sol land + 0-mana fast mana (e.g. Ancient Tomb + Chrome Mox) producing >=3 mana
+                # with castable early plays should not be auto-mulliganed as a 1-land hand.
+                if total_mana >= 3 and early:
+                    return None
                 # Require a genuine Turn-1 creature face (exclude 2-MV Adventure creatures like Callous Sell-Sword // Burn Together).
                 one_drop_creatures = [
                     c
@@ -1147,7 +1315,7 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                     and c.makes_carrier
                     and not c.one_drop_needs_carrier
                     and c.mana_value <= 1
-                    and _cost_castable(c.mana_value, c.pips, kept_lands)
+                    and _cost_castable(c.mana_value, c.pips, mana_sources)
                 ]
                 one_drop_playable = [
                     c
@@ -1155,7 +1323,8 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                     if not c.is_land
                     and not c.starts_on_battlefield
                     and any(
-                        mv <= 1 and _cost_castable(mv, pips, kept_lands) for mv, pips in _card_cost_options(c)
+                        mv <= 1 and _cost_castable(mv, pips, mana_sources)
+                        for mv, pips in _card_cost_options(c)
                     )
                 ]
                 has_free_leyline = any(c.starts_on_battlefield for c in kept)
@@ -1175,14 +1344,14 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                     f"{usable_lands} playable standalone land(s) in 7 cards ({_names(unplayable_lands)} cannot stay on an empty board); a {next_keep}-card hand is better",
                 )
             return "mulligan", f"{usable_lands} land(s) in 7 cards; a {next_keep}-card hand is better"
-        if raw_lands >= 6:
+        if non_mdfc_lands >= 6:
             if found.land_heavy_deck:
                 return (
                     None  # High-land combo/commander deck: let deck-aware LLM check commander colors/combo.
                 )
-            return "mulligan", f"{raw_lands} lands in 7 cards; a {next_keep}-card hand is better"
-    if keep_size == 6 and (usable_lands == 0 or raw_lands == 7):
-        if raw_lands == 7 and found.land_heavy_deck:
+            return "mulligan", f"{non_mdfc_lands} lands in 7 cards; a {next_keep}-card hand is better"
+    if keep_size == 6 and (usable_lands == 0 or non_mdfc_lands == 7):
+        if non_mdfc_lands == 7 and found.land_heavy_deck:
             return None
         if usable_lands == 0 and unplayable_lands:
             return (
@@ -1260,8 +1429,9 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                 card
                 for card in kept
                 if not card.is_land
+                and not card.imprint_fast_mana
                 and (not card.needs_carrier or has_early_carrier)
-                and castable_with(card, kept_lands)
+                and castable_with(card, mana_sources)
             ]
             proactive_play_mv2 = [
                 card
@@ -1281,7 +1451,9 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                 sum(float(card.mana_value) for card in nonlands) / len(nonlands) if nonlands else 99.0
             )
             castable_mv2_count = sum(1 for card in castable_play if card.mana_value <= 2)
-            has_ramp_play = any(card.makes_mana_or_finds_land for card in castable_play)
+            has_ramp_play = any(card.makes_mana_or_finds_land for card in castable_play) or (
+                bool(fast_mana) and any(card.makes_carrier and card.mana_value <= 3 for card in castable_play)
+            )
             if has_ramp_play and len(covered) >= 2:
                 return "keep", f"2 lands on the play with mana ramp/fixing ({_names(castable_play[:3])})"
             if len(proactive_play_mv2) >= 1 and castable_mv2_count >= 2 and avg_nonland_mv <= 2.5:
@@ -1300,8 +1472,9 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                 card
                 for card in kept
                 if not card.is_land
+                and not card.imprint_fast_mana
                 and (not card.needs_carrier or has_early_carrier)
-                and castable_with(card, kept_lands)
+                and castable_with(card, mana_sources)
             ]
             if (
                 any(card.makes_mana_or_finds_land for card in castable)
@@ -1336,10 +1509,10 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
                 f"0 playable standalone lands ({_names(unplayable_lands)} cannot stay on an empty board): unplayable even at 5",
             )
         return "mulligan", "0 lands: unplayable even at 5"
-    if raw_lands >= 6:
+    if non_mdfc_lands >= 6:
         if found.land_heavy_deck:
             return None
-        return "mulligan", f"{raw_lands} lands of 7: keeping 5 leaves at most one spell"
+        return "mulligan", f"{non_mdfc_lands} lands of 7: keeping 5 leaves at most one spell"
     if len(kept_lands) == 1 and not cheap:
         return "mulligan", f"1 land and no cheap plays among {_names(kept)}"
     return "keep", f"keeping 5 with {len(kept_lands)} land(s); a random 4 is worse"
@@ -1387,13 +1560,40 @@ def mulligan_fallback_choice(found: MulliganSituation) -> tuple[str, str]:
     return "keep", "fallback keep"
 
 
-def _turn_note(card: HandCard, lands: list[HandCard]) -> str:
+def _earliest_cast_turn(mana_value: int, lands: list[HandCard], fast_mana: list[HandCard]) -> int:
+    """Earliest turn ``mana_value`` is reachable using ``lands`` (1 drop/turn) + 0-mana ``fast_mana``."""
+    fast_total = sum(max(1, int(getattr(src, "mana_amount", 1))) for src in fast_mana)
+    if mana_value <= fast_total:
+        return 1
+    needed = mana_value - fast_total
+    amounts = sorted((max(1, int(getattr(land, "mana_amount", 1))) for land in lands), reverse=True)
+    acc = 0
+    for idx, amt in enumerate(amounts, start=1):
+        acc += amt
+        if acc >= needed:
+            return idx
+    return max(1, mana_value)
+
+
+def _turn_note(card: HandCard, lands: list[HandCard], fast_mana: list[HandCard] | None = None) -> str:
     if card.starts_on_battlefield:
         return "free pre-game placement on the battlefield from opening hand (0 mana)"
-    if castable_with(card, lands):
-        return f"castable turn {max(1, card.mana_value)} with these lands"
-    if not colors_reachable(card, lands):
-        sources = frozenset().union(*(_mulligan_produces(land) for land in lands)) if lands else frozenset()
+    fast_list = list(fast_mana or ())
+    mana_sources = list(lands) + fast_list
+    total_mana = sum(max(1, int(getattr(src, "mana_amount", 1))) for src in mana_sources)
+    if castable_with(card, mana_sources):
+        turn = _earliest_cast_turn(card.mana_value, lands, fast_list)
+        if fast_list and (
+            not castable_with(card, lands) or turn < _earliest_cast_turn(card.mana_value, lands, [])
+        ):
+            return f"castable turn {turn} with these lands and fast mana"
+        return f"castable turn {turn} with these lands"
+    if not colors_reachable(card, mana_sources):
+        sources = (
+            frozenset().union(*(_mulligan_produces(land) for land in mana_sources))
+            if mana_sources
+            else frozenset()
+        )
         missing = sorted(
             {color for _mv, opt_pips in _card_cost_options(card) for pip in opt_pips for color in pip}
             - sources
@@ -1401,11 +1601,11 @@ def _turn_note(card: HandCard, lands: list[HandCard]) -> str:
         if any(land.fetch_targets is not None for land in lands):
             return "no verified opening route to " + "/".join(missing)
         return "needs " + "/".join(missing) + " mana this hand cannot make yet"
-    if any(land.fetch_targets is not None for land in lands) and card.mana_value <= len(lands):
+    if any(land.fetch_targets is not None for land in lands) and card.mana_value <= total_mana:
         return "no verified payment with distinct available land sources"
-    if not any(_pip_matching(opt_pips, lands) for _mv, opt_pips in _card_cost_options(card)):
+    if not any(_pip_matching(opt_pips, mana_sources) for _mv, opt_pips in _card_cost_options(card)):
         return "needs more sources of its color than this hand has"
-    return f"needs {card.mana_value - len(lands)} more land(s)"
+    return f"needs {max(1, card.mana_value - total_mana)} more land(s)"
 
 
 def _cached_playbook_present(state: dict, coach=None, playbook_fn=None) -> bool:
@@ -1506,10 +1706,22 @@ def describe(
     usable_lands = _usable_opening_lands(found.cards)
     usable_ids = {id(card) for card in usable_lands}
     unplayable_lands = [card for card in lands if id(card) not in usable_ids]
-    sources = sorted({color for land in usable_lands for color in land.produces}, key=COLORS.find)
+    fast_mana = _fast_mana_sources(found.cards)
+    mana_sources = usable_lands + fast_mana
+    sources = sorted({color for src in mana_sources for color in src.produces}, key=COLORS.find)
     cyclers = [card for card in found.cards if card.landcycling is not None]
+    mdfc_lands = [card for card in lands if card.is_mdfc_land]
+    sol_lands = [card for card in usable_lands if card.mana_amount > 1]
+    hand_extras = []
+    if mdfc_lands:
+        hand_extras.append(f"{len(mdfc_lands)} MDFC land-face")
+    if sol_lands:
+        hand_extras.append(f"{len(sol_lands)} two-mana land(s)")
+    if fast_mana:
+        hand_extras.append(f"+{len(fast_mana)} fast-mana source(s)")
+    extra_summary = f"; {', '.join(hand_extras)}" if hand_extras else ""
     lines.append(
-        f"HAND: {len(lands)} lands (colors: {', '.join(sources) or 'none'}), "
+        f"HAND: {len(lands)} lands (colors: {', '.join(sources) or 'none'}{extra_summary}), "
         f"{len(found.cards) - len(lands)} spells; land-ish total {len(lands) + 0.5 * len(cyclers):g} "
         "(each landcycling card counts as half a land)."
     )
@@ -1662,11 +1874,26 @@ def describe(
                 if card.etb_sac_requirement
                 else ""
             )
-            lines.append(
-                f"  - {card.name}: land, taps for {'/'.join(sorted(card.produces, key=COLORS.find)) or '?'}{extra}"
-            )
+            if card.produces:
+                taps_str = "/".join(sorted(card.produces, key=COLORS.find))
+            elif card.produces_colorless:
+                taps_str = "{C}" * card.mana_amount
+            else:
+                taps_str = "?"
+            mana_note = f" ({card.mana_amount} mana)" if card.mana_amount > 1 else ""
+            if card.is_mdfc_land:
+                face_label = f"{card.name} // {card.mdfc_land_name}" if card.mdfc_land_name else card.name
+                lines.append(
+                    f"  - {face_label}: MDFC land/spell ({card.mana_cost or '(no cost)'}), "
+                    f"land face taps for {taps_str}{mana_note}{extra}"
+                )
+            else:
+                lines.append(f"  - {card.name}: land, taps for {taps_str}{mana_note}{extra}")
             continue
         tags = []
+        if card.imprint_fast_mana and fast_mana:
+            fm_colors = "/".join(sorted({c for fm in fast_mana for c in fm.produces}, key=COLORS.find))
+            tags.append(f"0-mana fast mana: taps for {fm_colors} by imprinting a colored card")
         if card.instant_speed:
             tags.append("instant speed")
         if card.instant_speed and card.mana_value <= 2 and not card.needs_carrier:
@@ -1679,7 +1906,7 @@ def describe(
             tags.append(card.rarity)
         lines.append(
             f"  - {card.name} {card.mana_cost or '(no cost)'}: {card.type_line or 'spell'}, "
-            f"mana value {card.mana_value}, {_turn_note(card, usable_lands)}"
+            f"mana value {card.mana_value}, {_turn_note(card, usable_lands, fast_mana)}"
             + (f" [{'; '.join(tags)}]" if tags else "")
         )
     if found.bottom_count:
