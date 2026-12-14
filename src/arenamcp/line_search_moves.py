@@ -5326,6 +5326,295 @@ class Moves:
         v_bonus = self._empirical_value_tiebreak(node)
         return (ALIVE, 0, base_v + v_bonus)
 
+    @staticmethod
+    def _body_to_leaf_card(
+        body: dict,
+        controller_seat: int,
+        *,
+        is_tapped: bool,
+        summoning_sickness: bool,
+    ) -> dict[str, Any]:
+        raw = body.get("_card") if isinstance(body.get("_card"), dict) else {}
+        type_line = str(raw.get("type_line") or "")
+        if "creature" not in type_line.lower():
+            type_line = f"{type_line} Creature".strip() if type_line else "Creature"
+        card: dict[str, Any] = {
+            "name": body.get("name") or raw.get("name") or "",
+            "type_line": type_line,
+            "controller_seat_id": controller_seat,
+            "owner_seat_id": raw.get("owner_seat_id", controller_seat),
+            "power": body.get("power"),
+            "toughness": body.get("toughness"),
+            "is_tapped": is_tapped,
+            "summoning_sickness": summoning_sickness,
+            "keywords": body.get("keywords")
+            if body.get("keywords") is not None
+            else (raw.get("keywords") or ()),
+            "oracle_text": (
+                body.get("oracle_text")
+                if body.get("oracle_text") is not None
+                else (raw.get("oracle_text") or "")
+            ),
+            "mana_cost": raw.get("mana_cost") or "",
+        }
+        if raw.get("card_types"):
+            card["card_types"] = raw["card_types"]
+        if raw.get("cmc") is not None:
+            card["cmc"] = raw["cmc"]
+        if raw.get("counters"):
+            card["counters"] = raw["counters"]
+        if raw.get("color_production"):
+            card["color_production"] = raw["color_production"]
+        return card
+
+    def _ensure_leaf_value_cache(self) -> tuple[Any, ...]:
+        cached = getattr(self, "_leaf_value_cache", None)
+        if cached is not None:
+            return cached
+        model = self.model
+        local = int(getattr(model, "local", 1) or 1)
+        opp = int(getattr(model, "opponent", 2) or (2 if local == 1 else 1))
+        static_t0: list[dict[str, Any]] = []
+        static_untapped: list[dict[str, Any]] = []
+        static_ids: set[int] = set()
+        opp_walkers_by_id: dict[int, dict[str, Any]] = {}
+        our_bf_lands = 0
+        their_bf_lands = 0
+
+        for card in getattr(model, "battlefield", ()) or ():
+            if not isinstance(card, dict) or card.get("is_phased_out"):
+                continue
+            if _is_creature(card):
+                continue
+            ctrl = _controller(card)
+            types_str = _types(card)
+            if ctrl == opp and "planeswalker" in types_str:
+                wid = _int(card.get("instance_id"))
+                if wid is not None:
+                    opp_walkers_by_id[wid] = card
+                continue
+            if _is_land(card):
+                if ctrl == local:
+                    our_bf_lands += 1
+                elif ctrl == opp:
+                    their_bf_lands += 1
+            static_t0.append(card)
+            static_untapped.append({**card, "is_tapped": False} if card.get("is_tapped") else card)
+            cid = _int(card.get("instance_id"))
+            if cid is not None:
+                static_ids.add(cid)
+
+        model_our_lands = int(getattr(model, "our_lands", 0) or 0)
+        if our_bf_lands < model_our_lands:
+            open_now = len(getattr(model, "sources_now", ()) or ())
+            colors = sorted(getattr(model, "colors_all", ()) or ())
+            for idx in range(model_our_lands - our_bf_lands):
+                tapped_now = idx >= open_now
+                synth_land: dict[str, Any] = {
+                    "type_line": "Land",
+                    "controller_seat_id": local,
+                    "is_tapped": tapped_now,
+                }
+                if colors:
+                    synth_land["color_production"] = colors
+                static_t0.append(synth_land)
+                static_untapped.append({**synth_land, "is_tapped": False})
+
+        model_their_lands = int(getattr(model, "their_lands", 0) or 0)
+        if their_bf_lands < model_their_lands:
+            opp_open = int(getattr(self, "opp_open_mana", 0) or 0)
+            for idx in range(model_their_lands - their_bf_lands):
+                tapped_now = opp_open > 0 and idx >= opp_open
+                synth_opp_land: dict[str, Any] = {
+                    "type_line": "Land",
+                    "controller_seat_id": opp,
+                    "is_tapped": tapped_now,
+                }
+                static_t0.append(synth_opp_land)
+                static_untapped.append({**synth_opp_land, "is_tapped": False})
+
+        hand_land_by_iid: dict[int, dict[str, Any]] = {}
+        for card in getattr(model, "hand_lands", ()) or ():
+            if isinstance(card, dict):
+                iid = _int(card.get("instance_id"))
+                if iid is not None:
+                    hand_land_by_iid[iid] = card
+
+        command_cards: list[dict[str, Any]] = []
+        commander_casts: dict[str, int] = {}
+        for idx, cmd in enumerate(getattr(model, "commanders", ()) or ()):
+            ccard = getattr(cmd, "card", None)
+            if isinstance(ccard, dict):
+                command_cards.append(ccard)
+                casts = getattr(cmd, "casts", None)
+                if isinstance(casts, int) and casts > 0:
+                    gid = ccard.get("grp_id")
+                    commander_casts[str(gid if gid is not None else idx)] = casts
+
+        cached = (
+            local,
+            opp,
+            tuple(static_t0),
+            tuple(static_untapped),
+            frozenset(static_ids),
+            opp_walkers_by_id,
+            hand_land_by_iid,
+            tuple(command_cards),
+            commander_casts,
+        )
+        self._leaf_value_cache = cached
+        return cached
+
+    def _build_leaf_value_state(self, node: Node) -> dict[str, Any]:
+        """Project a search ``Node`` onto a standard game-state dict for full-feature V(s) scoring."""
+        (
+            local,
+            opp,
+            static_t0,
+            static_untapped,
+            static_ids,
+            opp_walkers_by_id,
+            hand_land_by_iid,
+            command_cards,
+            commander_casts,
+        ) = self._ensure_leaf_value_cache()
+        model = self.model
+        start_life = int(getattr(model, "starting_life", 20) or 20)
+        turn_num = int(getattr(node, "abs_turn", 0) or getattr(model, "turn", 0) or 0)
+        entered_map = dict(node.entered) if node.entered else {}
+
+        bf: list[dict[str, Any]] = list(static_t0 if node.k == 0 else static_untapped)
+        seen_ids = set(static_ids)
+
+        for body in node.ours:
+            iid = _int(body.get("instance_id"))
+            is_tapped = iid in node.our_tapped if iid is not None else False
+            is_sick = (
+                not self.haste
+                and not has_combat_keyword(body, "haste")
+                and iid is not None
+                and entered_map.get(iid, -1) >= turn_num
+            )
+            bf.append(self._body_to_leaf_card(body, local, is_tapped=is_tapped, summoning_sickness=is_sick))
+            if iid is not None:
+                seen_ids.add(iid)
+
+        for body in node.theirs + node.returning:
+            iid = _int(body.get("instance_id"))
+            is_tapped = iid in node.their_tapped if iid is not None else False
+            bf.append(self._body_to_leaf_card(body, opp, is_tapped=is_tapped, summoning_sickness=False))
+            if iid is not None:
+                seen_ids.add(iid)
+
+        for wid, wname, wloyal in getattr(node, "walkers", ()) or ():
+            base_w = opp_walkers_by_id.get(wid)
+            if base_w is not None:
+                w_card = {**base_w, "controller_seat_id": opp, "counters": {"Loyalty": int(wloyal)}}
+            else:
+                w_card = {
+                    "name": str(wname or "Planeswalker"),
+                    "type_line": "Planeswalker",
+                    "controller_seat_id": opp,
+                    "owner_seat_id": opp,
+                    "counters": {"Loyalty": int(wloyal)},
+                }
+            bf.append(w_card)
+
+        for src in getattr(node, "played", ()) or ():
+            cols = sorted(getattr(src, "colors", ()) or ())
+            land_card: dict[str, Any] = {
+                "type_line": "Land",
+                "controller_seat_id": local,
+                "is_tapped": False,
+            }
+            if cols:
+                land_card["color_production"] = cols
+            bf.append(land_card)
+
+        for rock in getattr(node, "rocks", ()) or ():
+            cols = sorted(getattr(rock, "colors", ()) or ())
+            rock_card: dict[str, Any] = {
+                "type_line": "Artifact",
+                "controller_seat_id": local,
+                "is_tapped": False,
+                "oracle_text": "{T}: Add one mana.",
+            }
+            if cols:
+                rock_card["color_production"] = cols
+            bf.append(rock_card)
+
+        for perm in getattr(node, "persistent", ()) or ():
+            if not isinstance(perm, dict):
+                continue
+            pid = _int(perm.get("instance_id"))
+            if pid is not None and pid in seen_ids:
+                continue
+            bf.append(perm)
+            if pid is not None:
+                seen_ids.add(pid)
+
+        hand_cards: list[dict[str, Any]] = []
+        spells = getattr(self, "spells", ()) or ()
+        for idx in getattr(node, "hand", ()) or ():
+            if 0 <= idx < len(spells):
+                sp = spells[idx].spell
+                if getattr(sp, "zone", "hand") == "hand" and isinstance(sp.card, dict):
+                    hand_cards.append(sp.card)
+        for land in getattr(node, "lands", ()) or ():
+            raw_land = hand_land_by_iid.get(getattr(land, "iid", -1))
+            if raw_land is not None:
+                hand_cards.append(raw_land)
+            else:
+                cols = sorted(getattr(land, "colors", ()) or ())
+                l_card: dict[str, Any] = {
+                    "name": getattr(land, "name", "Land"),
+                    "type_line": "Land",
+                }
+                if cols:
+                    l_card["color_production"] = cols
+                hand_cards.append(l_card)
+
+        draws = max(0, int(getattr(node, "draws", 0) or 0))
+        their_hand_raw = getattr(model, "their_hand", None)
+        base_opp_hand = (
+            their_hand_raw
+            if isinstance(their_hand_raw, int)
+            else int(getattr(self, "opp_hand_count", 3) or 3)
+        )
+        opp_hand = max(0, base_opp_hand - max(0, int(getattr(node, "opponent_discards", 0) or 0)))
+        local_gy = max(0, int(getattr(model, "our_graveyard", 0) or 0))
+        has_stack = node.k == 0 and bool(
+            getattr(model, "has_pending_stack", False) or getattr(model, "stack_nonempty", False)
+        )
+
+        state: dict[str, Any] = {
+            "local_seat_id": local,
+            "opponent_seat_id": opp,
+            "format_name": "Brawl" if start_life >= 25 else "Standard",
+            "turn": {
+                "turn_number": turn_num,
+                "active_player": local if self.our_turn else opp,
+            },
+            "players": [
+                {"seat_id": local, "is_local": True, "life_total": int(node.our_life)},
+                {"seat_id": opp, "is_local": False, "life_total": int(node.opp_life)},
+            ],
+            "battlefield": bf,
+            "hand": hand_cards,
+            "hand_count": len(hand_cards) + draws,
+            "zones": {
+                "opponent_hand_count": opp_hand,
+                "local_graveyard": local_gy,
+                "opponent_graveyard": 0,
+            },
+            "stack": [{}] if has_stack else [],
+        }
+        if command_cards:
+            state["command"] = list(command_cards)
+        if commander_casts:
+            state["commander_casts"] = dict(commander_casts)
+        return state
+
     def _empirical_value_tiebreak(self, node: Node) -> float:
         """Small calibrated tiebreak (±0.35 max) from an optional empirical V(s) model."""
         try:
@@ -5338,6 +5627,11 @@ class Moves:
                 vm = vm_p() if vm_p is not None else None
             if vm is None:
                 return 0.0
+            predict_state_value = getattr(vm, "predict_state_value", None)
+            if callable(predict_state_value):
+                sim_state = self._build_leaf_value_state(node)
+                prob = float(predict_state_value(sim_state))
+                return max(-0.35, min(0.35, 0.70 * (prob - 0.5)))
             ours = node.ours
             theirs = node.theirs + node.returning
             our_pow = sum(float(b.get("power") or 0.0) for b in ours)

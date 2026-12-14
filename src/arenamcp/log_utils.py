@@ -19,6 +19,7 @@ _SCAN_OVERLAP_BYTES = 8192
 _PLAYER_ID_CACHE_LOCK = threading.Lock()
 # (path, st_ino, st_dev, scanned_offset, st_mtime_ns, client_id)
 _PLAYER_ID_CACHE: tuple[str, int, int, int, int, str | None] | None = None
+_PREV_PLAYER_ID_CACHE: tuple[str, int, int, int, int, str | None] | None = None
 
 _ACCOUNT_NAME_CACHE_LOCK = threading.Lock()
 # (path, st_ino, st_dev, scanned_offset, st_mtime_ns, account_name)
@@ -190,13 +191,55 @@ def _scan_player_id_range(path: str, start_offset: int, end_offset: int) -> tupl
     return None, ""
 
 
+def _scan_prev_player_id(log_path: str) -> tuple[str | None, str]:
+    """Fallback scan of sibling ``Player-prev.log`` when ``Player.log`` rotated before login."""
+    global _PREV_PLAYER_ID_CACHE
+    if not log_path or os.path.basename(log_path) == "Player-prev.log":
+        return None, ""
+    prev_path = os.path.join(os.path.dirname(log_path), "Player-prev.log")
+    if prev_path == log_path:
+        return None, ""
+    try:
+        st = os.stat(prev_path)
+    except OSError:
+        return None, ""
+    if st.st_size <= 0:
+        return None, ""
+
+    size = st.st_size
+    mtime_ns = st.st_mtime_ns
+    ino = getattr(st, "st_ino", 0)
+    dev = getattr(st, "st_dev", 0)
+    with _PLAYER_ID_CACHE_LOCK:
+        cached = _PREV_PLAYER_ID_CACHE
+        if cached is not None:
+            c_path, c_ino, c_dev, c_off, c_mtime, c_id = cached
+            if (
+                c_path == prev_path
+                and c_ino == ino
+                and c_dev == dev
+                and c_off == size
+                and c_mtime == mtime_ns
+            ):
+                return c_id, "Player-prev.log cached" if c_id else ""
+
+    try:
+        found, source = _scan_player_id_range(prev_path, 0, size)
+    except Exception:
+        return None, ""
+    with _PLAYER_ID_CACHE_LOCK:
+        _PREV_PLAYER_ID_CACHE = (prev_path, ino, dev, size, mtime_ns, found)
+    return found, source
+
+
 def get_local_player_id():
-    """Scans Player.log for the AuthenticateResponse to find the local user ID.
+    """Scans Player.log (falling back to Player-prev.log on rotation) for AuthenticateResponse.
 
     Order of precedence:
     1. MTGA_PLAYER_ID environment variable
     2. settings.json "player_id" value
-    3. Scanned value from Player.log (incrementally cached by file offset/stat)
+    3. Scanned value from Player.log (incrementally cached by file offset/stat),
+       or sibling Player-prev.log when Player.log has rotated before login
     """
     global _PLAYER_ID_CACHE
 
@@ -223,6 +266,10 @@ def get_local_player_id():
     try:
         st = os.stat(log_path)
     except OSError:
+        prev_found, prev_source = _scan_prev_player_id(log_path)
+        if prev_found:
+            logger.info(f"Found Local Player ID via Player-prev.log ({prev_source}): {prev_found}")
+            return prev_found
         logger.error(f"Player.log not found at {log_path}")
         return None
 
@@ -237,7 +284,14 @@ def get_local_player_id():
             c_path, c_ino, c_dev, c_off, c_mtime, c_id = cached
             same_file = c_path == log_path and c_ino == ino and c_dev == dev
             if same_file and size == c_off and mtime_ns == c_mtime:
-                return c_id
+                if c_id is not None:
+                    return c_id
+                prev_found, prev_source = _scan_prev_player_id(log_path)
+                if prev_found:
+                    logger.info(f"Found Local Player ID via Player-prev.log ({prev_source}): {prev_found}")
+                    _PLAYER_ID_CACHE = (log_path, ino, dev, size, mtime_ns, prev_found)
+                    return prev_found
+                return None
         else:
             same_file = False
             c_off = 0
@@ -253,13 +307,23 @@ def get_local_player_id():
                 if found != c_id:
                     logger.info(f"Found Local Player ID via Regex ({source}): {found}")
                 result = found
-            else:
+            elif c_id is not None:
                 result = c_id
+            else:
+                prev_found, prev_source = _scan_prev_player_id(log_path)
+                if prev_found:
+                    logger.info(f"Found Local Player ID via Player-prev.log ({prev_source}): {prev_found}")
+                result = prev_found
         else:
             found, source = _scan_player_id_range(log_path, 0, size)
             if found:
                 logger.info(f"Found Local Player ID via Regex ({source}): {found}")
-            result = found
+                result = found
+            else:
+                prev_found, prev_source = _scan_prev_player_id(log_path)
+                if prev_found:
+                    logger.info(f"Found Local Player ID via Player-prev.log ({prev_source}): {prev_found}")
+                result = prev_found
 
         with _PLAYER_ID_CACHE_LOCK:
             _PLAYER_ID_CACHE = (log_path, ino, dev, size, mtime_ns, result)
