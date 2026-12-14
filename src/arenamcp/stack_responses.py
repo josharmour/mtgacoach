@@ -720,9 +720,11 @@ def cascade_warning_note(state: dict[str, Any]) -> str:
     lines: list[str] = []
     for warning in cascade_stack_warnings(state):
         lines.append(
-            f"CASCADE STACK WARNING: OPP {warning.spell}'s Cascade trigger is still on the stack. "
-            f"Do NOT counter {warning.spell} itself — countering it does not stop the Cascade trigger. "
-            "Pass to let Cascade resolve, then counter the cascaded payoff spell instead."
+            f"CASCADE STACK WARNING (CR 702.85a): OPP {warning.spell}'s Cascade trigger is still on the stack. "
+            f"Do NOT counter {warning.spell} expecting to stop Cascade — countering the original spell does NOT "
+            "stop its Cascade triggered ability. Pass to let Cascade resolve and counter the cascaded payoff "
+            f"spell instead, unless {warning.spell} itself is a threat you strategically must counter while "
+            "accepting Cascade still resolves."
         )
     return "\n".join(lines)
 

@@ -304,6 +304,45 @@ class DecisionBudget:
         current = time.monotonic() if now is None else now
         return max(0.0, self.hard_deadline - current)
 
+    def remaining_ms(self, now: float | None = None) -> int:
+        """Whole milliseconds remaining until the hard deadline (floored, 0 when expired)."""
+        rem = self.remaining(now)
+        if rem <= 0.0:
+            return 0
+        return max(0, int(math.floor(rem * 1000.0)))
+
+    def bridge_expires_in_ms(
+        self,
+        *,
+        max_ms: int | None = 4000,
+        now: float | None = None,
+    ) -> int:
+        """Wire ``expires_in_ms`` derived from ``hard_deadline``; returns 0 if already expired.
+
+        Never inflates past the remaining hard deadline and floors cleanly to
+        whole milliseconds so callers fail closed once the budget expires.
+        """
+        rem_ms = self.remaining_ms(now)
+        if rem_ms <= 0:
+            return 0
+        if max_ms is not None and max_ms > 0:
+            return min(rem_ms, int(max_ms))
+        return rem_ms
+
+    def bridge_read_timeout(
+        self,
+        default_timeout: float,
+        *,
+        grace_s: float = 0.5,
+        now: float | None = None,
+    ) -> float:
+        """Bound a bridge socket read wait by the active hard deadline (0.0 if expired)."""
+        rem = self.remaining(now)
+        if rem <= 0.0:
+            return 0.0
+        cap = max(0.05, float(default_timeout))
+        return min(cap, max(0.25, rem + max(0.0, float(grace_s))))
+
     def planning_remaining(self, now: float | None = None) -> float:
         """Usable seconds remaining for optional search/model inference before the soft cutoff."""
         current = time.monotonic() if now is None else now

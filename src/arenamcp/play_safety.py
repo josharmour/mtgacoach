@@ -1223,10 +1223,11 @@ def numeric_option_source(state: dict, decision: Any) -> dict:
 
 def _has_permanent_entry_payoff(card: dict, state: dict) -> bool:
     """Whether casting a noncreature artifact/enchantment triggers a visible payoff we control."""
-    if _has_spell_cast_payoff(state, card):
+    norm_state = _state_with_normalized_basic_lands(state)
+    if _has_spell_cast_payoff(norm_state, card):
         return True
-    local = _local_seat(state)
-    if local is None or "battlefield" not in state:
+    local = _local_seat(norm_state)
+    if local is None or "battlefield" not in norm_state:
         return True
     types = (
         f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
@@ -1235,7 +1236,7 @@ def _has_permanent_entry_payoff(card: dict, state: dict) -> bool:
     is_art = "artifact" in types
     if not (is_ench or is_art):
         return False
-    for perm in state.get("battlefield") or []:
+    for perm in norm_state.get("battlefield") or []:
         if not isinstance(perm, dict) or perm.get("is_phased_out"):
             continue
         seat = perm.get("controller_seat_id")
@@ -1245,6 +1246,8 @@ def _has_permanent_entry_payoff(card: dict, state: dict) -> bool:
             continue
         raw_oracle = perm.get("oracle_text")
         if raw_oracle is None:
+            if perm.get("is_token") and not perm.get("keywords"):
+                continue
             return True
         ptext = _clean_oracle_for_x(str(raw_oracle))
         if is_ench and re.search(
@@ -1274,7 +1277,8 @@ def _is_pure_etb_removal_permanent(card: dict, oracle: str) -> bool:
         return False
     if ":" in oracle:
         return False
-    sentences = [s.strip() for s in re.split(r"[.\n]+", oracle) if s.strip()]
+    cleaned = _clean_oracle_for_x(oracle)
+    sentences = [s.strip() for s in re.split(r"[.\n]+", cleaned) if s.strip()]
     if len(sentences) != 1:
         return False
     return bool(
@@ -1282,13 +1286,25 @@ def _is_pure_etb_removal_permanent(card: dict, oracle: str) -> bool:
     )
 
 
-def removal_lacks_opponent_target(card: dict, state: dict, *, activation: bool = False) -> bool:
-    """Reject simple mandatory removal with no plausible opposing target."""
+_ETB_RECORD_TRIGGERS = frozenset(
+    {"etb", "enters_the_battlefield", "enters", "enters_the_battlefield_or_evoke"}
+)
+
+
+def _removal_target_missing(
+    card: dict,
+    state: dict,
+    *,
+    activation: bool = False,
+    allow_entry_payoff_bypass: bool = True,
+    check_hexproof: bool = False,
+) -> bool:
+    """Shared target-legality check for mandatory removal spells and ETB-removal permanents."""
     from arenamcp.ability_synthesizer import Destroy, Exile
 
     oracle_raw = str(card.get("oracle_text") or "").lower()
     pure_etb_perm = (not activation) and _is_pure_etb_removal_permanent(card, oracle_raw)
-    if pure_etb_perm and _has_permanent_entry_payoff(card, state):
+    if allow_entry_payoff_bypass and pure_etb_perm and _has_permanent_entry_payoff(card, state):
         return False
 
     rec = _record_for(card, state)
@@ -1298,7 +1314,9 @@ def removal_lacks_opponent_target(card: dict, state: dict, *, activation: bool =
             wanted_triggers = ("activate", "activated") if activation else ("", "cast")
             matching = [e for e in rec.effects if str(e.trigger or "").strip().casefold() in wanted_triggers]
             if not matching and pure_etb_perm:
-                matching = [e for e in rec.effects if str(e.trigger or "").strip().casefold() == "etb"]
+                matching = [
+                    e for e in rec.effects if str(e.trigger or "").strip().casefold() in _ETB_RECORD_TRIGGERS
+                ]
             if not any(isinstance(e.effect, (Destroy, Exile)) for e in matching):
                 return False
             if (
@@ -1312,10 +1330,10 @@ def removal_lacks_opponent_target(card: dict, state: dict, *, activation: bool =
                 ):
                     return False
                 if "mana value" in oracle_raw and "mana value" not in target:
-                    return _lacks_opposing_target(oracle_raw, state)
+                    return _lacks_opposing_target(oracle_raw, state, check_hexproof=check_hexproof)
                 verb = "destroy" if isinstance(matching[0].effect, Destroy) else "exile"
                 clause = f"{verb} {target if 'target' in target else 'target ' + target}."
-                return _lacks_opposing_target(clause, state)
+                return _lacks_opposing_target(clause, state, check_hexproof=check_hexproof)
     oracle = oracle_raw
     if activation:
         abilities = [line.split(":", 1)[1] for line in oracle.splitlines() if ":" in line]
@@ -1336,10 +1354,43 @@ def removal_lacks_opponent_target(card: dict, state: dict, *, activation: bool =
             # enchantment, kicked any nonland permanent. The kicked reading
             # counts when base cost plus kicker fits our untapped mana.
             base = re.sub(_KICKED_SENTENCE, " ", oracle)
-            if not _lacks_opposing_target(base, state):
+            if not _lacks_opposing_target(base, state, check_hexproof=check_hexproof):
                 return False
-            return _lacks_opposing_target(" ".join(kicked), state) or not _kicker_affordable(card, state)
-    return _lacks_opposing_target(oracle, state)
+            return _lacks_opposing_target(
+                " ".join(kicked), state, check_hexproof=check_hexproof
+            ) or not _kicker_affordable(card, state)
+    return _lacks_opposing_target(oracle, state, check_hexproof=check_hexproof)
+
+
+def removal_lacks_opponent_target(card: dict, state: dict, *, activation: bool = False) -> bool:
+    """Reject simple mandatory removal with no plausible opposing target (respects entry payoffs)."""
+    return _removal_target_missing(
+        card,
+        state,
+        activation=activation,
+        allow_entry_payoff_bypass=True,
+        check_hexproof=False,
+    )
+
+
+def removal_has_legal_opponent_target(card: dict, state: dict, *, activation: bool = False) -> bool:
+    """Whether a removal spell/ETB permanent currently has at least one legal opposing target.
+
+    Unlike :func:`removal_lacks_opponent_target` (which keeps ETB enchantments like
+    Seam Rip castable when a constellation/eerie payoff is on board), this pure
+    removal-availability check returns ``False`` whenever zero opposing permanents
+    satisfy the removal's MV/type/targetability restrictions — so targetless removal
+    does NOT trigger ``removal available: ...`` pivotal escalation.
+    """
+    if not isinstance(card, dict) or not isinstance(state, dict):
+        return True
+    return not _removal_target_missing(
+        card,
+        state,
+        activation=activation,
+        allow_entry_payoff_bypass=False,
+        check_hexproof=True,
+    )
 
 
 _KICKED_SENTENCE = re.compile(r"[^.\n]*\b(?:if|when) (?:this spell|it) was kicked\b[^.\n]*\.?", re.IGNORECASE)
@@ -1378,12 +1429,55 @@ def _kicker_affordable(card: dict, state: dict) -> bool:
     return available_mana(state) >= needed
 
 
-def _lacks_opposing_target(oracle: str, state: dict) -> bool:
+def _is_untargetable_by_opponent(permanent: dict) -> bool:
+    """Whether an opposing permanent has unconditional Hexproof or Shroud."""
+    for kw in permanent.get("keywords") or ():
+        norm = str(kw).strip().lower().removeprefix("keyword_")
+        if norm in ("hexproof", "shroud"):
+            return True
+    text = _clean_oracle_for_x(str(permanent.get("oracle_text") or ""))
+    if not text:
+        return False
+    if "can't be the target of spells or abilities" in text:
+        return True
+    for line in text.splitlines():
+        stripped = line.strip().rstrip(".")
+        if re.match(r"^(?:.*, )?(?:hexproof|shroud)(?:, .*)?$", stripped) and "hexproof from" not in stripped:
+            return True
+    return False
+
+
+def _normalized_target_view(permanent: dict) -> dict:
+    """Normalize live type_line and Arena-dialect mana_cost -> cmc for target restriction checks."""
+    view = _effective_type_line_view(permanent)
+    cmc_raw = view.get("cmc")
+    if not (isinstance(cmc_raw, (int, float)) and not isinstance(cmc_raw, bool)):
+        raw_cost = str(view.get("mana_cost") or "").strip()
+        if raw_cost:
+            try:
+                norm_cost = _normalize_mana_symbols(raw_cost)
+                parsed_mv = mana_cost_to_cmc(norm_cost)
+                view = {**view, "cmc": parsed_mv, "mana_cost": norm_cost}
+            except Exception:
+                pass
+    return view
+
+
+def _normalize_mv_restriction_text(oracle: str) -> str:
+    text = re.sub(r"\bconverted mana cost\b", "mana value", oracle)
+    text = re.sub(r"\bmana value\s+less than or equal to\s+(\d+)\b", r"mana value \1 or less", text)
+    text = re.sub(r"\bmana value\s+(\d+)\s+or\s+fewer\b", r"mana value \1 or less", text)
+    text = re.sub(r"\bmana value\s+greater than or equal to\s+(\d+)\b", r"mana value \1 or greater", text)
+    return text
+
+
+def _lacks_opposing_target(oracle: str, state: dict, *, check_hexproof: bool = False) -> bool:
     """The body of :func:`removal_lacks_opponent_target` for one reading of the text."""
-    if not re.search(r"\b(?:exile|destroy) target\b", oracle):
+    oracle_norm = _normalize_mv_restriction_text(_clean_oracle_for_x(oracle))
+    if not re.search(r"\b(?:exile|destroy) target\b", oracle_norm):
         return False
     if any(
-        phrase in oracle
+        phrase in oracle_norm
         for phrase in (
             "choose ",
             "you may",
@@ -1395,7 +1489,7 @@ def _lacks_opposing_target(oracle: str, state: dict) -> bool:
         )
     ):
         return False
-    requirements = RulesEngine._infer_target_requirements(oracle)
+    requirements = RulesEngine._infer_target_requirements(oracle_norm)
     if requirements["player_target"] or requirements["must_control"] == "you":
         return False
     if requirements["zones"] - {"battlefield"} or not (
@@ -1407,14 +1501,16 @@ def _lacks_opposing_target(oracle: str, state: dict) -> bool:
         return False
     opposing = []
     for permanent in state.get("battlefield", []) or []:
-        if not isinstance(permanent, dict):
+        if not isinstance(permanent, dict) or permanent.get("is_phased_out"):
             continue
         ctrl = permanent.get("controller_seat_id")
         if ctrl is None:
             ctrl = permanent.get("owner_seat_id")
         if ctrl is None or ctrl == local_seat:
             continue
-        opposing.append(_effective_type_line_view(permanent))
+        if check_hexproof and _is_untargetable_by_opponent(permanent):
+            continue
+        opposing.append(_normalized_target_view(permanent))
     if any(not permanent.get("type_line") for permanent in opposing):
         return False
     return not RulesEngine._match_battlefield_targets(opposing, local_seat, None, requirements)
@@ -4098,7 +4194,7 @@ def unsafe_play_reason(state: dict, card: dict, action_type: str, metadata: dict
 
         reason = (
             redundant_legend_cast(state, card)
-            or cascade_counter_wasted(card, state)
+            or cascade_counter_wasted(card, state, strict_veto_only=True)
             or destroy_removal_targets_indestructible_only(card, state, activation=False, metadata=metadata)
             or protected_player_damage_wasted(card, state, activation=False, metadata=metadata)
             or empty_hand_looting_wasted(card, state)
@@ -4813,34 +4909,108 @@ def _parse_small_number(token: str) -> int | None:
 
 # --- 1. Cascade stack countermagic (#38) -------------------------------------
 
+_CASCADE_ONLY_PUMP_RE = re.compile(
+    r"^\s*creatures you control get \+\d+/\+\d+(?: until end of turn)?\.?\s*$",
+    re.IGNORECASE,
+)
 
-def cascade_counter_wasted(card: dict, state: dict) -> str:
-    """Block casting a pure spell-counterspell while the only opposing spell has Cascade pending.
 
-    Countering a Cascade spell does NOT stop its Cascade triggered ability.
-    Allows ability-counters (which can counter the Cascade trigger itself),
-    modal spells with other live non-counter modes, and countering once Cascade
-    has resolved (for example, when the cascaded payoff spell is on the stack).
+@dataclass(frozen=True)
+class CascadeCounterConsequence:
+    """Structured CR 702.85a consequence of countering a spell while its Cascade trigger is pending."""
+
+    spell_name: str
+    spell_id: Any
+    trigger_id: Any
+    stops_cascade: bool
+    original_spell_has_independent_impact: bool
+    is_hard_veto: bool
+    rules_fact: str
+    advisory: str
+
+
+def _cascade_original_spell_has_independent_impact(spell: dict, state: dict) -> bool:
+    """Whether countering the original Cascade spell itself stops a real independent effect.
+
+    Permanent spells (e.g. Maelstrom Wanderer, Bloodbraid Elf, The First Sliver,
+    Shardless Agent) and non-blank instants/sorceries have genuine strategic impact
+    independent of their Cascade trigger (CR 702.85a). Only a non-permanent spell
+    whose non-Cascade effect is a proven no-op on the current board (such as a
+    team creature pump like Violent Outburst with zero opponent creatures in play)
+    has zero independent impact.
+    """
+    if not isinstance(spell, dict):
+        return False
+    types = (
+        f"{spell.get('type_line') or ''} {' '.join(str(t) for t in (spell.get('card_types') or []))}".lower()
+    )
+    if any(kind in types for kind in ("creature", "planeswalker", "artifact", "enchantment", "battle")):
+        return True
+    if (
+        spell.get("power") is not None
+        or spell.get("toughness") is not None
+        or spell.get("loyalty") is not None
+    ):
+        return True
+
+    raw_oracle = str(spell.get("oracle_text") or "")
+    cleaned = re.sub(r"\([^()]*\)", "", raw_oracle)
+    non_cascade_lines = [
+        line.strip()
+        for line in cleaned.splitlines()
+        if line.strip() and not re.match(r"^cascade\.?$", line.strip(), re.IGNORECASE)
+    ]
+    if not non_cascade_lines:
+        return False
+
+    body = " ".join(non_cascade_lines)
+    if _CASCADE_ONLY_PUMP_RE.match(body):
+        ctrl = spell.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = spell.get("owner_seat_id")
+        opp_creatures = [
+            c
+            for c in (state.get("battlefield") or [])
+            if isinstance(c, dict)
+            and not c.get("is_phased_out")
+            and (
+                c.get("controller_seat_id")
+                if c.get("controller_seat_id") is not None
+                else c.get("owner_seat_id")
+            )
+            == ctrl
+            and is_creature_now(c)
+        ]
+        return bool(opp_creatures)
+    return True
+
+
+def cascade_counter_consequence(card: dict, state: dict) -> CascadeCounterConsequence | None:
+    """Return structured CR 702.85a consequence for casting a pure spell-counter while Cascade is pending.
+
+    Separates the mechanical rules fact (countering the original spell NEVER stops
+    its Cascade trigger) from whether the play is a blanket strategic veto (ONLY
+    when the original Cascade spell has zero independent board/game impact).
     """
     from arenamcp.stack_responses import _is_stack_ability, cascade_stack_warnings
 
     if not isinstance(card, dict) or not isinstance(state, dict) or menu_proves_empty_stack(state):
-        return ""
+        return None
     warnings = cascade_stack_warnings(state)
     if not warnings:
-        return ""
+        return None
 
     types = (
         f"{card.get('type_line') or ''} {' '.join(str(t) for t in (card.get('card_types') or []))}".lower()
     )
     if not any(kind in types for kind in ("instant", "sorcery")):
-        return ""
+        return None
 
     cast_text = "\n".join(line for line in _rules_lines(card.get("oracle_text")) if ":" not in line)
     if not cast_text or not _PURE_SPELL_COUNTER_RE.search(cast_text):
-        return ""
+        return None
     if _ABILITY_COUNTER_RE.search(cast_text):
-        return ""
+        return None
 
     # If modal with another live non-counter mode, leave the choice to the player/model.
     if re.search(r"\bchoose (?:one|two|up to)\b", cast_text, re.IGNORECASE) or "•" in cast_text:
@@ -4852,7 +5022,7 @@ def cascade_counter_wasted(card: dict, state: dict) -> str:
             if not (_POWER_ONLY_MODE.match(m) and not power_debuff_has_combat_use(state))
         ]
         if live_other:
-            return ""
+            return None
 
     local = _local_seat(state)
     cascade_ids = {w.spell_id for w in warnings if w.spell_id is not None}
@@ -4864,6 +5034,7 @@ def cascade_counter_wasted(card: dict, state: dict) -> str:
         and (obj.get("controller_seat_id") or obj.get("owner_seat_id")) not in (None, local)
         and not _is_stack_ability(obj)
     ]
+    matched_spell: dict | None = None
     for spell in opp_spells:
         sid = spell.get("instance_id")
         sname = str(spell.get("name") or "").lower()
@@ -4871,13 +5042,57 @@ def cascade_counter_wasted(card: dict, state: dict) -> str:
             sid is None and sname in cascade_names
         )
         if not is_cascade_parent:
-            return ""
+            return None
+        if matched_spell is None:
+            matched_spell = spell
 
-    spell_name = warnings[0].spell
-    return (
-        f"Do not counter {spell_name} while its Cascade trigger is still on the stack — "
-        "countering it does not stop Cascade; pass to let Cascade resolve and counter the cascaded spell instead"
+    warning = warnings[0]
+    spell_name = warning.spell
+    independent_impact = (
+        _cascade_original_spell_has_independent_impact(matched_spell, state)
+        if matched_spell is not None
+        else False
     )
+    rules_fact = (
+        f"CR 702.85a: Countering {spell_name} does NOT stop its Cascade triggered ability "
+        "already on the stack; Cascade will still resolve."
+    )
+    if independent_impact:
+        advisory = (
+            f"{rules_fact} Only counter {spell_name} if its own effect/body is worth countering "
+            "despite Cascade resolving; otherwise pass to let Cascade resolve and counter the cascaded spell."
+        )
+    else:
+        advisory = (
+            f"Do not counter {spell_name} while its Cascade trigger is still on the stack — "
+            "countering it does not stop Cascade and the original spell has no independent board impact; "
+            "pass to let Cascade resolve and counter the cascaded spell instead"
+        )
+    return CascadeCounterConsequence(
+        spell_name=spell_name,
+        spell_id=warning.spell_id,
+        trigger_id=warning.trigger_id,
+        stops_cascade=False,
+        original_spell_has_independent_impact=independent_impact,
+        is_hard_veto=not independent_impact,
+        rules_fact=rules_fact,
+        advisory=advisory,
+    )
+
+
+def cascade_counter_wasted(card: dict, state: dict, *, strict_veto_only: bool = False) -> str:
+    """Return CR 702.85a warning or strict veto for countering a Cascade spell while Cascade is pending.
+
+    When ``strict_veto_only=True`` (used by ``unsafe_play_reason`` / option filtering),
+    only hard-vetoes countering a blank/no-op Cascade enabler while preserving
+    countering dangerous original Cascade spells for strategic evaluation.
+    """
+    consequence = cascade_counter_consequence(card, state)
+    if consequence is None:
+        return ""
+    if strict_veto_only and not consequence.is_hard_veto:
+        return ""
+    return consequence.advisory
 
 
 # --- 2. Temporary ETB / ability suppression guard (#30) -----------------------
@@ -6469,6 +6684,238 @@ def evaluate_flash_buff_timing(
         proactive_favored=proactive_favored,
         deferral_metrics=metrics,
         summary=summary,
+    )
+
+
+_TACTICAL_TRIGGER_SIG_RE = re.compile(
+    r"\b(?:whenever\b[^.\n]{0,60}\b(?:attacks?|deals? combat damage|dies|enters)\b"
+    r"|when\b[^.\n]{0,40}\bdies\b"
+    r"|exalted|mobilize|myriad|boast|battalion|raid|eerie|constellation|prowess)\b",
+    re.IGNORECASE,
+)
+
+
+def _canonical_counters(card: dict) -> tuple[tuple[str, int], ...]:
+    raw = card.get("counters")
+    if isinstance(raw, dict):
+        items = []
+        for k, v in raw.items():
+            try:
+                iv = int(v)
+            except (TypeError, ValueError):
+                continue
+            if iv:
+                items.append((str(k).strip().casefold(), iv))
+        return tuple(sorted(items))
+    if isinstance(raw, (list, tuple)):
+        counts: dict[str, int] = {}
+        for item in raw:
+            if isinstance(item, dict):
+                ctype = (
+                    str(item.get("type") or item.get("counter_type") or item.get("name") or "")
+                    .strip()
+                    .casefold()
+                )
+                try:
+                    amt = int(item.get("count", item.get("amount", 1)))
+                except (TypeError, ValueError):
+                    amt = 1
+                if ctype and amt:
+                    counts[ctype] = counts.get(ctype, 0) + amt
+            elif item is not None:
+                ctype = str(item).strip().casefold()
+                if ctype:
+                    counts[ctype] = counts.get(ctype, 0) + 1
+        return tuple(sorted(counts.items()))
+    return ()
+
+
+def _canonical_keywords(card: dict) -> tuple[str, ...]:
+    kws: list[str] = []
+    for kw in card.get("keywords") or ():
+        s = str(kw).strip().casefold().removeprefix("keyword_")
+        if s:
+            kws.append(s)
+    for grant in card.get("granted_abilities") or ():
+        s = str(grant).strip().casefold()
+        if s:
+            kws.append(f"grant:{s[:60]}")
+    return tuple(sorted(set(kws)))
+
+
+def _canonical_damage_marked(card: dict) -> int:
+    for key in ("damage", "damage_taken", "marked_damage"):
+        val = card.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return 0
+
+
+def normalized_flash_card_role(card: dict, info: dict[str, Any] | None = None) -> str:
+    """Return a canonical strategic role identifier for a flash protection/buff card."""
+    resolved = info if info is not None else classify_flash_protection_buff(card)
+    name = str(card.get("name") or "").strip().casefold()
+    if not resolved:
+        return name
+    kind = "aura" if resolved.get("is_aura") else "instant"
+    role = "protection_buff" if resolved.get("grants_protection") else "combat_buff"
+    p_bonus = int(resolved.get("power_bonus") or 0)
+    t_bonus = int(resolved.get("toughness_bonus") or 0)
+    return f"{name}|{kind}|{role}|+{p_bonus}/+{t_bonus}"
+
+
+def tactical_deferral_board_signature(state: dict[str, Any]) -> tuple[Any, ...]:
+    """Build a semantic tactical board signature for repeated flash-deferral detection.
+
+    Captures creature P/T, keywords, marked damage, attached auras/equipment, counters,
+    tapped/combat states, combat/attack trigger indicators, nonland noncreature permanents,
+    life totals, stack items, phase/step/turn-side, and open mana — while excluding
+    ``turn_number`` so genuinely unchanged consecutive turns keep the same signature.
+    """
+    if not isinstance(state, dict):
+        return ()
+    local = _local_seat(state)
+    opp_hand = _opponent_hand_count(state)
+    opp_open = _resolved_opponent_open_mana(state, opp_hand)
+
+    turn = state.get("turn") or state.get("turn_info") or {}
+    active = turn.get("active_player")
+    active_is_local = (active == local) if (active is not None and local is not None) else None
+    phase = str(turn.get("phase") or "").strip().casefold().removeprefix("phase_")
+    step = str(turn.get("step") or "").strip().casefold().removeprefix("step_")
+
+    players = [p for p in (state.get("players") or []) if isinstance(p, dict)]
+    our_life = next(
+        (
+            p.get("life_total")
+            for p in players
+            if p.get("is_local") or (local is not None and p.get("seat_id") == local)
+        ),
+        None,
+    )
+    opp_life = next(
+        (
+            p.get("life_total")
+            for p in players
+            if not p.get("is_local") and (local is None or p.get("seat_id") != local)
+        ),
+        None,
+    )
+
+    battlefield = [
+        c for c in (state.get("battlefield") or []) if isinstance(c, dict) and not c.get("is_phased_out")
+    ]
+    our_open = 0
+    attachments_by_host: dict[Any, list[str]] = {}
+    attached_ids_seen: set[Any] = set()
+    for perm in battlefield:
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        types = (
+            f"{perm.get('type_line') or ''} {' '.join(str(t) for t in perm.get('card_types') or ())}".lower()
+        )
+        if (
+            ctrl == local
+            and not perm.get("is_tapped")
+            and ("land" in types or "{t}: add" in str(perm.get("oracle_text") or "").lower())
+        ):
+            our_open += 1
+        host_id = perm.get("attached_to_id")
+        if host_id is None:
+            host_id = perm.get("attached_to")
+        if host_id is not None:
+            aname = str(perm.get("name") or perm.get("grp_id") or "attachment").strip().casefold()
+            acounters = _canonical_counters(perm)
+            attachments_by_host.setdefault(host_id, []).append(f"{aname}:{acounters}" if acounters else aname)
+            if perm.get("instance_id") is not None:
+                attached_ids_seen.add(perm.get("instance_id"))
+
+    creatures_sig: list[tuple[Any, ...]] = []
+    other_perms_sig: list[tuple[Any, ...]] = []
+    for perm in battlefield:
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        side = "us" if (local is not None and ctrl == local) else "opp"
+        name = str(perm.get("name") or "").strip().casefold()
+        types = (
+            f"{perm.get('type_line') or ''} {' '.join(str(t) for t in perm.get('card_types') or ())}".lower()
+        )
+        iid = perm.get("instance_id")
+        if is_creature_now(perm):
+            raw_attached = list(attachments_by_host.get(iid, ())) if iid is not None else []
+            for extra_att in perm.get("attachments") or perm.get("attached_names") or ():
+                if isinstance(extra_att, dict):
+                    raw_attached.append(
+                        str(extra_att.get("name") or extra_att.get("instance_id") or "").casefold()
+                    )
+                elif extra_att is not None:
+                    raw_attached.append(str(extra_att).casefold())
+            oracle = str(perm.get("oracle_text") or "")
+            trig_matches = tuple(
+                sorted(
+                    re.sub(r"\s+", " ", m.group(0).strip().casefold())
+                    for m in _TACTICAL_TRIGGER_SIG_RE.finditer(oracle)
+                )
+            )
+            creatures_sig.append(
+                (
+                    side,
+                    name,
+                    perm.get("power"),
+                    perm.get("toughness"),
+                    _canonical_damage_marked(perm),
+                    bool(perm.get("is_tapped")),
+                    bool(perm.get("is_attacking")),
+                    bool(perm.get("is_blocking")),
+                    _canonical_keywords(perm),
+                    _canonical_counters(perm),
+                    tuple(sorted(raw_attached)),
+                    trig_matches,
+                )
+            )
+        elif "land" not in types and (iid is None or iid not in attached_ids_seen):
+            other_perms_sig.append(
+                (
+                    side,
+                    name,
+                    perm.get("loyalty"),
+                    bool(perm.get("is_tapped")),
+                    _canonical_counters(perm),
+                )
+            )
+
+    stack_sig: list[tuple[Any, ...]] = []
+    for obj in state.get("stack") or []:
+        if not isinstance(obj, dict):
+            continue
+        ctrl = obj.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = obj.get("owner_seat_id")
+        side = "us" if (local is not None and ctrl == local) else "opp"
+        targets = tuple(sorted(str(t) for t in (obj.get("targeting") or ()) if t is not None))
+        stack_sig.append(
+            (
+                side,
+                str(obj.get("name") or "").strip().casefold(),
+                str(obj.get("object_kind") or "").strip().casefold(),
+                targets,
+            )
+        )
+
+    return (
+        active_is_local,
+        phase,
+        step,
+        our_life,
+        opp_life,
+        our_open,
+        opp_open,
+        opp_hand,
+        tuple(sorted(creatures_sig)),
+        tuple(sorted(other_perms_sig)),
+        tuple(stack_sig),
     )
 
 

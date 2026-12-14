@@ -14,7 +14,11 @@ logger = logging.getLogger(__name__)
 
 _THINKER = threading.BoundedSemaphore(1)
 POLICY = "deepseek-effort1-cap256-v1"
-DEFAULT_PIVOTAL_THINKING_BUDGET = 384
+DEFAULT_PIVOTAL_THINKING_BUDGET = 256
+EXTREME_PIVOTAL_THINKING_BUDGET = 384
+TIGHT_SLACK_FAST_THRESHOLD_S = 4.0
+PIVOTAL_B256_SLACK_THRESHOLD_S = 7.0
+EXTREME_B384_SLACK_THRESHOLD_S = 10.0
 _MIN_PIVOTAL_THINKING_BUDGET = 32
 _MAX_PIVOTAL_THINKING_BUDGET = 1024
 
@@ -456,6 +460,97 @@ def recognised_engine_cast(card, local, opponent):
     return engine_role(body) > 0 or bool(engine.names)
 
 
+def sanitize_removal_critical_reason(
+    critical: str,
+    decision: Any,
+    state: dict[str, Any] | None,
+    *,
+    skipped: list[str] | None = None,
+) -> str:
+    """Suppress false ``removal available: ...`` escalation when zero legal opponent targets exist.
+
+    An ETB/targeted removal spell with a strict MV or type restriction (such as
+    Seam Rip's MV<=2 nonland permanent exile) may remain castable for non-removal
+    synergies (e.g. constellation/eerie) even when the opponent controls zero
+    legal targets satisfying its restriction. It must NOT be flagged as active
+    playable removal or trigger pivotal removal thinking escalation.
+    """
+    if (
+        not critical
+        or not isinstance(critical, str)
+        or not critical.startswith("removal available:")
+        or decision is None
+        or not isinstance(state, dict)
+        or str(getattr(decision, "request_type", "") or "") != "ActionsAvailable"
+    ):
+        return str(critical or "")
+
+    named_label = critical.split(":", 1)[1].strip()
+    if "+" in named_label:
+        return critical
+
+    from arenamcp.decision_memory import (
+        _REMOVAL_RE,
+        _removal_has_target,
+        _source_card,
+        burn_combo_for,
+        burn_kills_nothing,
+    )
+    from arenamcp.play_safety import removal_has_legal_opponent_target
+
+    matched_invalid = False
+    other_valid_label = ""
+    has_burn = False
+    for option in getattr(decision, "options", ()) or ():
+        if getattr(option, "payable", None) is False:
+            continue
+        meta = getattr(option, "meta", {}) or {}
+        action = str(meta.get("actionType") or "")
+        if action not in ("ActionType_Cast", "ActionType_Activate"):
+            continue
+        card = _source_card(option, state)
+        oracle = str(card.get("oracle_text") or "")
+        if not oracle or not _REMOVAL_RE.search(oracle):
+            continue
+        is_act = action == "ActionType_Activate"
+        opt_name = str(card.get("name") or getattr(option, "label", "") or "").strip()
+        is_named = bool(
+            named_label
+            and (
+                opt_name.casefold() == named_label.casefold()
+                or str(getattr(option, "label", "") or "").strip().casefold() == named_label.casefold()
+            )
+        )
+        has_legal_target = _removal_has_target(oracle, state) and removal_has_legal_opponent_target(
+            card, state, activation=is_act
+        )
+        if not has_legal_target:
+            if is_named:
+                matched_invalid = True
+                if skipped is not None:
+                    skipped.append(
+                        f"{opt_name or named_label} has no legal opponent target satisfying its restriction"
+                    )
+            continue
+        if burn_kills_nothing(oracle, state, castable=card):
+            has_burn = True
+            continue
+        if is_named:
+            return critical
+        if not other_valid_label:
+            other_valid_label = opt_name or str(getattr(option, "label", "") or "")
+
+    if not matched_invalid:
+        return critical
+    if other_valid_label:
+        return f"removal available: {other_valid_label}"
+    if has_burn:
+        combo = burn_combo_for(decision, state)
+        if combo is not None:
+            return f"removal available: {combo.short()}"
+    return ""
+
+
 # --- Expected-Decision-Value Router (A5) -----------------------------------
 
 ROUTE_DETERMINISTIC_FORCED = "deterministic_forced"
@@ -497,6 +592,38 @@ class DecisionValueSignals:
 
 
 @dataclass(frozen=True)
+class ExecutableCallPlan:
+    """Authoritative execution plan produced by the EV router for the planner."""
+
+    route: str
+    use_model: bool
+    effort: str | None
+    thinking_token_budget: int | None
+    deterministic_option_ids: tuple[str, ...] = ()
+    use_deterministic_fallback: bool = False
+    use_pivotal_budget: bool = False
+    reasons: tuple[str, ...] = ()
+    expected_value_score: float = 0.0
+    inference_slack_s: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "route": self.route,
+            "use_model": self.use_model,
+            "effort": self.effort,
+            "thinking_token_budget": self.thinking_token_budget,
+            "deterministic_option_ids": list(self.deterministic_option_ids),
+            "use_deterministic_fallback": self.use_deterministic_fallback,
+            "use_pivotal_budget": self.use_pivotal_budget,
+            "reasons": list(self.reasons),
+            "expected_value_score": round(float(self.expected_value_score), 3),
+            "inference_slack_s": (
+                round(float(self.inference_slack_s), 3) if self.inference_slack_s is not None else None
+            ),
+        }
+
+
+@dataclass(frozen=True)
 class DecisionRoute:
     """Structured routing verdict allocating compute proportionally to expected decision value."""
 
@@ -509,13 +636,41 @@ class DecisionRoute:
     reasons: tuple[str, ...] = ()
     narration_decoupled: bool = True
 
+    def to_call_plan(self, *, inference_slack_s: float | None = None) -> ExecutableCallPlan:
+        """Build the authoritative executable call plan consumed by the planner."""
+        is_fallback = (not self.use_model) and not self.deterministic_option_ids
+        is_thinking_route = self.use_model and self.route in {
+            ROUTE_PIVOTAL_THINKING,
+            ROUTE_BOUNDED_THINKING,
+        }
+        exec_effort = "high" if is_thinking_route else None
+        exec_budget = self.thinking_token_budget if is_thinking_route else None
+        return ExecutableCallPlan(
+            route=self.route,
+            use_model=self.use_model,
+            effort=exec_effort,
+            thinking_token_budget=exec_budget,
+            deterministic_option_ids=self.deterministic_option_ids,
+            use_deterministic_fallback=is_fallback,
+            use_pivotal_budget=is_thinking_route,
+            reasons=self.reasons,
+            expected_value_score=self.expected_value_score,
+            inference_slack_s=inference_slack_s,
+        )
+
     def to_trace(self) -> dict[str, Any]:
         return {
             "route": self.route,
+            "route_requested": self.route,
+            "route_selected": self.route,
+            "route_executed": self.route,
+            "route_override_reason": "",
             "expected_value_score": round(float(self.expected_value_score), 3),
             "use_model": self.use_model,
             "effort": self.effort,
             "thinking_token_budget": self.thinking_token_budget,
+            "thinking_tokens_requested": self.thinking_token_budget,
+            "thinking_tokens_effective": self.thinking_token_budget,
             "deterministic_option_ids": list(self.deterministic_option_ids),
             "reasons": list(self.reasons),
             "narration_decoupled": self.narration_decoupled,
@@ -639,31 +794,46 @@ def allocate_thinking_token_budget(
     remaining_deadline_s: float | None = None,
     opponent_turn: bool = False,
     min_floor: int = 128,
+    extreme_pivotal: bool = False,
 ) -> int:
-    """Allocate a positive bounded thinking-token cap proportional to EV and deadline.
+    """Allocate a positive bounded thinking-token cap proportional to EV and live inference slack.
 
-    Never disables thinking (never returns 0 unless ``base_budget == 0`` explicitly
-    disables the cap). Scales down smoothly on tight deadlines or moderate-EV spots
-    so tactical decisions stay bounded without thinking blind.
+    Follows the deadline-aware thinking-budget schedule:
+    - Retires broad ``384t`` default in favor of ``DEFAULT_PIVOTAL_THINKING_BUDGET = 256``.
+    - Tight slack (``< 7s``): tightens to ``128t`` (never disables pivotal thinking).
+    - Moderate-comfortable slack (``7s <= slack < 10s``): selective ``256t`` (never ``384t``).
+    - Large slack (``>= 10s`` or unset): ``256t`` default; ``384t`` ONLY for extreme
+      pivotal leverage on our own turn (when not capped lower by caller/env).
+    Never returns 0 unless ``base_budget == 0`` (or env explicitly sets ``0``).
     """
+    explicit_env_raw = os.environ.get("ARENAMCP_PIVOTAL_THINKING_BUDGET")
+    has_explicit_env = bool(explicit_env_raw is not None and explicit_env_raw.strip() != "")
     resolved_base = pivotal_thinking_token_budget() if base_budget is None else int(base_budget)
     if resolved_base == 0:
         return 0
     resolved_base = max(_MIN_PIVOTAL_THINKING_BUDGET, resolved_base)
     floor = min(resolved_base, max(_MIN_PIVOTAL_THINKING_BUDGET, int(min_floor)))
 
-    if ev_score >= 0.70:
-        allocated = min(resolved_base, 256) if opponent_turn else resolved_base
+    large_slack = remaining_deadline_s is None or remaining_deadline_s >= EXTREME_B384_SLACK_THRESHOLD_S
+    extreme_eligible = (not opponent_turn) and large_slack and (extreme_pivotal or ev_score >= 0.85)
+    if base_budget is not None or has_explicit_env:
+        extreme_cap = resolved_base
+    else:
+        extreme_cap = EXTREME_PIVOTAL_THINKING_BUDGET
+
+    if remaining_deadline_s is not None and remaining_deadline_s < PIVOTAL_B256_SLACK_THRESHOLD_S:
+        allocated = min(resolved_base, 128)
+    elif remaining_deadline_s is not None and remaining_deadline_s < EXTREME_B384_SLACK_THRESHOLD_S:
+        allocated = min(resolved_base, DEFAULT_PIVOTAL_THINKING_BUDGET)
+    elif extreme_eligible:
+        allocated = min(extreme_cap, EXTREME_PIVOTAL_THINKING_BUDGET)
     elif ev_score >= 0.40:
-        allocated = min(resolved_base, 256)
+        allocated = min(resolved_base, DEFAULT_PIVOTAL_THINKING_BUDGET)
     else:
         allocated = min(resolved_base, max(floor, 192))
 
-    if remaining_deadline_s is not None:
-        if remaining_deadline_s <= 5.0:
-            allocated = min(allocated, 128)
-        elif remaining_deadline_s <= 9.0:
-            allocated = min(allocated, 256)
+    if opponent_turn:
+        allocated = min(allocated, DEFAULT_PIVOTAL_THINKING_BUDGET)
 
     return max(min(resolved_base, floor), allocated)
 
@@ -675,18 +845,22 @@ def route_decision_by_expected_value(
     base_thinking_budget: int | None = None,
     low_time_threshold_s: float = 0.75,
 ) -> DecisionRoute:
-    """Route a typed decision by expected decision value without disabling pivotal thinking.
+    """Route a typed decision by expected decision value and live inference slack.
 
     Priority order:
     1. Verified forced single-action choices (caller-provided ``forced_option_ids`` or
        unambiguous single non-pass, non-cancel legal action outside selection families).
     2. Verified immediate lethal with deterministic option IDs.
     3. Low-time cutoff -> bounded deterministic fallback.
-    4. Pivotal / immediate-loss-risk choices -> high effort with EV+deadline-scaled thinking budget.
-    5. Non-trivial / close-margin / unmodeled choices -> bounded thinking budget (never 0).
-    6. Routine low-ambiguity choices -> routine model path.
+    4. Pivotal / immediate-loss-risk choices -> high effort with EV+slack-scaled budget
+       (tight ``<4s`` non-urgent -> fast mode; ``4-7s`` -> tightened 128t; ``7-10s`` ->
+       selective 256t; ``>=10s`` + extreme pivotal leverage -> 384t).
+    5. Non-trivial / close-margin / unmodeled choices -> bounded thinking (or fast mode
+       under tight slack ``<4-7s`` when no close margin / unmodeled effect demands thinking).
+    6. Routine low-ambiguity choices -> fast routine model path.
     """
     ev = expected_decision_value(signals)
+    slack = signals.remaining_deadline_s
 
     # 1. Forced deterministic choices (zero LLM spend).
     if signals.forced_option_ids:
@@ -734,25 +908,38 @@ def route_decision_by_expected_value(
         )
 
     # 3. Low-time cutoff -> bounded deterministic fallback.
-    if signals.remaining_deadline_s is not None and signals.remaining_deadline_s <= low_time_threshold_s:
+    if slack is not None and slack <= low_time_threshold_s:
         return DecisionRoute(
             route=ROUTE_LOW_TIME_FALLBACK,
             expected_value_score=ev,
             use_model=False,
             effort=None,
             thinking_token_budget=None,
-            reasons=(
-                f"remaining deadline {signals.remaining_deadline_s:.2f}s <= {low_time_threshold_s:.2f}s",
-            ),
+            reasons=(f"remaining deadline {slack:.2f}s <= {low_time_threshold_s:.2f}s",),
         )
 
-    # 4. Pivotal / high-EV / immediate-loss-risk spots: NEVER disable thinking.
+    # 4. Pivotal / high-EV / immediate-loss-risk spots.
     if signals.pivotal_reasons or signals.immediate_loss_risk or ev >= 0.60:
+        if slack is not None and slack < TIGHT_SLACK_FAST_THRESHOLD_S and not signals.immediate_loss_risk:
+            return DecisionRoute(
+                route=ROUTE_ROUTINE_MODEL,
+                expected_value_score=ev,
+                use_model=True,
+                effort="low",
+                thinking_token_budget=None,
+                reasons=(
+                    f"tight inference slack ({slack:.2f}s < {TIGHT_SLACK_FAST_THRESHOLD_S:.0f}s): fast mode",
+                ),
+            )
+        extreme_pivotal = (not signals.opponent_turn) and (
+            ev >= 0.85 or (signals.immediate_loss_risk and len(signals.pivotal_reasons) >= 2)
+        )
         budget = allocate_thinking_token_budget(
             ev,
             base_budget=base_thinking_budget,
-            remaining_deadline_s=signals.remaining_deadline_s,
+            remaining_deadline_s=slack,
             opponent_turn=signals.opponent_turn,
+            extreme_pivotal=extreme_pivotal,
         )
         reasons = list(signals.pivotal_reasons)
         if signals.immediate_loss_risk and not any(
@@ -770,19 +957,54 @@ def route_decision_by_expected_value(
             reasons=tuple(dict.fromkeys(reasons)),
         )
 
-    # 5. Non-trivial / close-search / unmodeled-effect choices: keep bounded thinking ON.
-    close_margin = signals.search_score_margin is not None and signals.search_score_margin < 5.0
+    # 5. Non-trivial / close-search / unmodeled-effect choices.
+    # Only promote on close search margin when there are multiple playable non-pass
+    # alternatives; a routine 1-spell vs pass window preserves its 1-call high-effort
+    # budget for second-look corrections instead of burning it on Leg 1.
+    close_margin = (
+        signals.search_score_margin is not None
+        and signals.search_score_margin < 5.0
+        and signals.non_pass_playable_count >= 2
+    )
     if signals.has_non_trivial_choice or signals.has_unmodeled_effects or close_margin:
+        if slack is not None and slack < TIGHT_SLACK_FAST_THRESHOLD_S:
+            return DecisionRoute(
+                route=ROUTE_ROUTINE_MODEL,
+                expected_value_score=ev,
+                use_model=True,
+                effort="low",
+                thinking_token_budget=None,
+                reasons=(
+                    f"tight inference slack ({slack:.2f}s < {TIGHT_SLACK_FAST_THRESHOLD_S:.0f}s): fast mode",
+                ),
+            )
+        if (
+            slack is not None
+            and slack < PIVOTAL_B256_SLACK_THRESHOLD_S
+            and not close_margin
+            and not signals.has_unmodeled_effects
+        ):
+            return DecisionRoute(
+                route=ROUTE_ROUTINE_MODEL,
+                expected_value_score=ev,
+                use_model=True,
+                effort="low",
+                thinking_token_budget=None,
+                reasons=(
+                    f"moderate-tight inference slack ({slack:.2f}s < {PIVOTAL_B256_SLACK_THRESHOLD_S:.0f}s): fast mode default",
+                ),
+            )
         bounded_base = (
-            min(base_thinking_budget, 256)
+            min(base_thinking_budget, DEFAULT_PIVOTAL_THINKING_BUDGET)
             if (base_thinking_budget is not None and base_thinking_budget > 0)
-            else 256
+            else DEFAULT_PIVOTAL_THINKING_BUDGET
         )
         budget = allocate_thinking_token_budget(
             ev,
             base_budget=bounded_base,
-            remaining_deadline_s=signals.remaining_deadline_s,
+            remaining_deadline_s=slack,
             opponent_turn=signals.opponent_turn,
+            extreme_pivotal=False,
         )
         reasons = []
         if signals.has_non_trivial_choice:
@@ -800,7 +1022,7 @@ def route_decision_by_expected_value(
             reasons=tuple(reasons),
         )
 
-    # 6. Genuinely routine model decision.
+    # 6. Genuinely routine model decision (fast mode).
     return DecisionRoute(
         route=ROUTE_ROUTINE_MODEL,
         expected_value_score=ev,
