@@ -5524,6 +5524,15 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             game_state,
         )
 
+        if include_tactical_advisories:
+            try:
+                tactical_notes = self._format_tactical_advisories(game_state)
+                if tactical_notes:
+                    lines.append("")
+                    lines.extend(tactical_notes)
+            except Exception as e:
+                logger.debug(f"Tactical advisories skipped: {e}")
+
         # MCTS Multi-Ply Evaluation & Decision Packet Injection
         try:
             from arenamcp.mcts_evaluator import MCTSEvaluator, searched_lines
@@ -5541,15 +5550,6 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 )
         except Exception as e:
             logger.debug(f"MCTS prompt injection skipped: {e}")
-
-        if include_tactical_advisories:
-            try:
-                tactical_notes = self._format_tactical_advisories(game_state)
-                if tactical_notes:
-                    lines.append("")
-                    lines.extend(tactical_notes)
-            except Exception as e:
-                logger.debug(f"Tactical advisories skipped: {e}")
 
         return "\n".join(lines)
 
@@ -5581,7 +5581,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         _add(should_hold_fetchland(game_state))
 
         reach = visible_direct_damage_reach(game_state)
-        if reach.elevate_lifegain and reach.advisory:
+        if reach.elevate_lifegain and reach.advisory and CoachEngine._has_lifegain_option(game_state):
             _add(reach.advisory)
 
         for target in indirect_enchantment_targets(game_state)[:2]:
@@ -5618,6 +5618,34 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                     )
 
         return notes
+
+    @staticmethod
+    def _has_lifegain_option(game_state: dict[str, Any]) -> bool:
+        """True when a local card in hand/board or a pending decision option can gain life."""
+        local_seat = game_state.get("local_seat_id")
+        if local_seat is None:
+            for p in game_state.get("players") or ():
+                if isinstance(p, dict) and p.get("is_local"):
+                    local_seat = p.get("seat_id")
+                    break
+        lifegain_re = re.compile(r"\bgains?\s+(?:\d+|x|that much|life)\b|\byou gain\b[^.\n]*\blife\b", re.I)
+        dec_ctx = game_state.get("decision_context") or {}
+        for opt in dec_ctx.get("options") or dec_ctx.get("modes") or ():
+            if lifegain_re.search(str(opt)):
+                return True
+        for card in game_state.get("hand") or ():
+            if isinstance(card, dict) and lifegain_re.search(str(card.get("oracle_text") or "")):
+                return True
+        for card in game_state.get("battlefield") or ():
+            if not isinstance(card, dict):
+                continue
+            ctrl = card.get("controller_seat_id") or card.get("owner_seat_id")
+            if local_seat is not None and ctrl not in (None, local_seat):
+                continue
+            oracle = str(card.get("oracle_text") or "")
+            if ":" in oracle and lifegain_re.search(oracle):
+                return True
+        return False
 
     def _filter_legal_attacker_names(
         self, game_state: dict[str, Any], legal_attackers: list[str]
