@@ -185,3 +185,77 @@ def submission_narration(action_text: str, reasoning: str = "") -> str:
         reasoning = action_narration(reasoning, planned=True, rationale=True)
         result += " " + _driver_possessives(reasoning)
     return result
+
+
+_SPOKEN_BRACKET_RE = re.compile(r"\s*\[[^\]]*\]")
+_SPOKEN_PAREN_RE = re.compile(r"\s*\([^)]*\)")
+_SPOKEN_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<=[.!?])\s+|\s*;\s+|\s+[—–]\s+|,\s+(?:and|but|so|while|which|since|because)\s+"
+    r"|\s+(?:while|before|because|since|to\s+maximize|to\s+maintain|to\s+ensure|to\s+preserve|fitting)\s+",
+    re.IGNORECASE,
+)
+
+
+def _clean_spoken_action(action_text: str) -> str:
+    """Strip inline rules/ID brackets and redundant colons for concise speech."""
+    cleaned = _SPOKEN_BRACKET_RE.sub("", str(action_text or "")).strip()
+    cleaned = re.sub(
+        r"^(Activat(?:e|ing)|Cast(?:ing)?|Play(?:ing)?)\s*:\s*",
+        r"\1 ",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+    return " ".join(cleaned.split())
+
+
+def spoken_submission_narration(action_text: str, reasoning: str = "", *, max_chars: int = 95) -> str:
+    """Concise action-first speech for an accepted play; full rationale stays in the UI.
+
+    Routine land drops speak only the action (``"Playing Mountain."``). Casts,
+    activations, and deliberate passes keep a brief reason when it fits within
+    ``max_chars`` (or trims cleanly to a single first clause), falling back to
+    the clean action lead rather than reading a long paragraph aloud.
+    """
+    raw_action = _clean_spoken_action(action_text)
+    if not raw_action:
+        return ""
+    if not reasoning or not reasoning.strip():
+        split_match = re.search(r"(?<=[.!?])\s+", raw_action)
+        if split_match is not None:
+            head = raw_action[: split_match.start()].strip()
+            tail = raw_action[split_match.end() :].strip()
+            if (
+                head
+                and tail
+                and (re.match(r"^(?:Play|Playing)\s+", head, re.I) or len(raw_action) > max_chars)
+            ):
+                raw_action, reasoning = head, tail
+
+    lead = action_narration(raw_action)
+    if not lead:
+        return ""
+    if not lead.endswith((".", "!", "?")):
+        lead += "."
+    if re.match(r"^Playing\s+", lead):
+        return lead
+    if not reasoning or not reasoning.strip():
+        return lead
+
+    normalized_reason = _driver_possessives(action_narration(reasoning, planned=True, rationale=True))
+    normalized_reason = _SPOKEN_BRACKET_RE.sub("", normalized_reason)
+    normalized_reason = _SPOKEN_PAREN_RE.sub("", normalized_reason)
+    normalized_reason = " ".join(re.sub(r"\s+([.,!?;:])", r"\1", normalized_reason).split())
+    if not normalized_reason:
+        return lead
+
+    combined = f"{lead} {normalized_reason}"
+    if len(combined) <= max_chars:
+        return combined
+
+    first_clause = _SPOKEN_CLAUSE_SPLIT_RE.split(normalized_reason, maxsplit=1)[0].strip(" ,;:-—–")
+    if first_clause and not first_clause.endswith((".", "!", "?")):
+        first_clause += "."
+    if len(first_clause) >= 12 and len(lead) + 1 + len(first_clause) <= max_chars:
+        return f"{lead} {first_clause}"
+    return lead

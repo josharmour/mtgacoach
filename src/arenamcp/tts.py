@@ -89,8 +89,8 @@ def _native_play_sound(path: str | None, flags: int) -> bool:
     return ok
 
 
-def _samples_to_wav_bytes(samples, sample_rate: int, volume: float = 1.0) -> bytes:
-    """Convert float32 numpy samples to WAV bytes in memory."""
+def _samples_to_pcm_bytes(samples, volume: float = 1.0) -> bytes:
+    """Convert float32 numpy samples to normalized 16-bit little-endian PCM bytes."""
     from arenamcp.settings import clamp_voice_volume
 
     _ensure_numpy()
@@ -105,20 +105,95 @@ def _samples_to_wav_bytes(samples, sample_rate: int, volume: float = 1.0) -> byt
         if vol < 0.999:
             samples = samples * vol
     int_samples = np.clip(samples * 32767, -32768, 32767).astype(np.int16)
+    return int_samples.tobytes()
+
+
+def _samples_to_wav_bytes(samples, sample_rate: int, volume: float = 1.0) -> bytes:
+    """Convert float32 numpy samples to WAV bytes in memory."""
+    pcm_bytes = _samples_to_pcm_bytes(samples, volume=volume)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)  # 16-bit
         wf.setframerate(sample_rate)
-        wf.writeframes(int_samples.tobytes())
+        wf.writeframes(pcm_bytes)
     return buf.getvalue()
 
 
-def _with_lead_in(samples, sample_rate: int):
-    """Prepend LEAD_IN_SECONDS of silence to the samples."""
+def _with_lead_in(samples, sample_rate: int, seconds: float | None = None):
+    """Prepend leading silence to the samples (defaults to LEAD_IN_SECONDS)."""
     _ensure_numpy()
-    silence = np.zeros(int(sample_rate * LEAD_IN_SECONDS), dtype=np.float32)
+    pad = LEAD_IN_SECONDS if seconds is None else max(0.0, float(seconds))
+    if pad <= 0.0:
+        return samples
+    silence = np.zeros(int(sample_rate * pad), dtype=np.float32)
     return np.concatenate([silence, samples])
+
+
+def split_speech_chunks(text: str, *, max_chunk_chars: int = 120) -> list[str]:
+    """Split text into sentence-first chunks for low-latency streaming synthesis.
+
+    Sentence boundaries are preferred so the first short sentence begins playing
+    while later sentences synthesize. Very long single sentences (> ``max_chunk_chars``)
+    also break cleanly at semicolon, em-dash, or comma clause boundaries when both
+    halves are substantial. Abbreviations (``Mr.``, ``Dr.``, ``vs.``), decimals,
+    and domain names stay intact.
+    """
+    import re
+
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return []
+
+    abbrev_re = re.compile(
+        r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|No|Fig|Ch|Mt|Rev|Gen|Lt|Sgt|Capt|Col)\.$|"
+        r"\b(?:e\.g|i\.e)\.$|"
+        r"\b[A-Z]\.$)",
+        re.IGNORECASE,
+    )
+    parts = re.split(r"(?<=[.!?])\s+", clean)
+    sentences: list[str] = []
+    for part in parts:
+        piece = part.strip()
+        if not piece:
+            continue
+        if sentences and abbrev_re.search(sentences[-1]):
+            sentences[-1] = f"{sentences[-1]} {piece}"
+        else:
+            sentences.append(piece)
+
+    chunks: list[str] = []
+    limit = max(40, int(max_chunk_chars))
+    for sentence in sentences:
+        if len(sentence) <= limit:
+            chunks.append(sentence)
+            continue
+        # First try splitting long single sentences on semicolons / em-dashes.
+        clauses = [c.strip() for c in re.split(r"(?<=;)\s+|\s+[—–]\s+", sentence) if c.strip()]
+        merged_clauses: list[str] = []
+        for clause in clauses:
+            if merged_clauses and len(clause) < 25:
+                merged_clauses[-1] = f"{merged_clauses[-1]} {clause}"
+            else:
+                merged_clauses.append(clause)
+        # If any clause is still very long, split on the earliest substantial comma.
+        for clause in merged_clauses:
+            rem = clause
+            while len(rem) > limit:
+                split_at = -1
+                for match in re.finditer(r",\s+", rem):
+                    left_len = match.end()
+                    right_len = len(rem) - left_len
+                    if left_len >= 40 and right_len >= 25:
+                        split_at = match.end()
+                        break
+                if split_at == -1:
+                    break
+                chunks.append(rem[:split_at].strip())
+                rem = rem[split_at:].strip()
+            if rem:
+                chunks.append(rem)
+    return chunks
 
 
 def _trim_leading_quiet(samples, sample_rate: int):
@@ -893,6 +968,41 @@ class VoiceOutput:
             except TypeError:
                 return engine.for_delivery(self._voice, self._speed)
         return engine
+
+    def render_to_pcm_bytes(
+        self,
+        text: str,
+        excitement: str = "normal",
+        *,
+        lead_in_seconds: float | None = None,
+    ) -> tuple[bytes, float] | None:
+        """Render speech directly to 24kHz mono 16-bit PCM bytes for streaming playback."""
+        if self._muted:
+            return None
+
+        text = self._clean_text(text)
+        if not text or not text.strip():
+            return None
+
+        with self._speak_lock:
+            self._ensure_tts()
+            try:
+                engine = self._delivery_engine(excitement)
+                samples, sample_rate = engine.synthesize(text)
+            except (ImportError, FileNotFoundError) as e:
+                logger.warning(
+                    "Kokoro unavailable while streaming pipe audio (%s); falling back to in-process playback",
+                    e,
+                )
+                return None
+
+            if len(samples) == 0:
+                return None
+
+            samples = _with_lead_in(samples, sample_rate, seconds=lead_in_seconds)
+            pcm_bytes = _samples_to_pcm_bytes(samples, volume=self._volume)
+            duration = len(samples) / sample_rate
+            return pcm_bytes, duration
 
     def render_to_wav_file(self, text: str, excitement: str = "normal") -> tuple[str, float] | None:
         """Render speech to a temp WAV file for parent-process playback."""
