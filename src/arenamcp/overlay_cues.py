@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Any
 
 from arenamcp.backend_health import is_backend_error_text
@@ -30,6 +31,158 @@ from arenamcp.overlay_models import (
 
 DEFAULT_OPPONENT_FACE = OverlayPoint(0.50, 0.11)
 DEFAULT_LOCAL_FACE = OverlayPoint(0.50, 0.85)
+
+
+class OverlayClarityMode(str, Enum):
+    """Visual overlay cue density / focus modes (U3)."""
+
+    MINIMAL = "minimal"
+    COACH = "coach"
+    DETAILED = "detailed"
+    FOLLOW_AUTOPLAY = "follow_autoplay"
+    REVIEW = "review"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+VALID_CLARITY_MODES: frozenset[str] = frozenset(m.value for m in OverlayClarityMode)
+
+
+def normalize_overlay_clarity_mode(value: Any) -> OverlayClarityMode:
+    """Normalize a clarity mode setting to a valid :class:`OverlayClarityMode`."""
+    if isinstance(value, OverlayClarityMode):
+        return value
+    raw = str(value or "coach").strip().lower()
+    for member in OverlayClarityMode:
+        if member.value == raw:
+            return member
+    return OverlayClarityMode.COACH
+
+
+_PRIMARY_ACTOR_ROLES = frozenset({"play", "activate", "attack", "block"})
+_COMBAT_GROUP_ROLES = frozenset({"attack", "block"})
+
+
+def classify_match_cue_tiers(
+    highlights: Sequence[Mapping[str, Any]],
+    arrows: Sequence[Mapping[str, Any]],
+    callouts: Sequence[Mapping[str, Any]],
+    *,
+    mode: OverlayClarityMode | str = OverlayClarityMode.COACH,
+    is_executed_feedback: bool = False,
+) -> tuple[list[tuple[dict[str, Any], str]], list[tuple[dict[str, Any], str]], list[dict[str, Any]]]:
+    """Prioritize match cues into visual tiers and filter secondary noise per clarity mode.
+
+    Tiers:
+    - ``"primary"``: immediate action to take now (one primary action focus).
+    - ``"target"``: target of the active action (distinct arrow/target encoding).
+    - ``"future"``: subsequent planned step (``is_active_step=False``).
+    - ``"secondary"``: optional/alternative or demoted extra cue.
+    - ``"executed"``: recently submitted automated action feedback (distinct from an
+      instruction to take another action).
+    """
+    eff_mode = normalize_overlay_clarity_mode(mode)
+    hl_dicts = [dict(h) for h in highlights if isinstance(h, Mapping)]
+    arr_dicts = [dict(a) for a in arrows if isinstance(a, Mapping)]
+    co_dicts = [dict(c) for c in callouts if isinstance(c, Mapping)]
+
+    if eff_mode == OverlayClarityMode.FOLLOW_AUTOPLAY:
+        auto_hl = [h for h in hl_dicts if str(h.get("source") or "coach").strip().lower() == "auto"]
+        auto_arr = [a for a in arr_dicts if str(a.get("source") or "coach").strip().lower() == "auto"]
+        if auto_hl or auto_arr:
+            hl_dicts = auto_hl
+            arr_dicts = auto_arr
+
+    active_actors = [
+        h
+        for h in hl_dicts
+        if bool(h.get("is_active_step", True))
+        and str(h.get("role") or "play").strip().lower() in _PRIMARY_ACTOR_ROLES
+    ]
+    has_active_actor = bool(active_actors)
+
+    # Determine which active actor(s) own the single primary focus:
+    # - Combat declarations (attack/block) share one primary combat group.
+    # - Non-combat actions (play/activate) promote the single highest-priority active actor;
+    #   extra unstepped actors are demoted to "secondary" so one primary action leads.
+    primary_actor_indices: set[int] = set()
+    if has_active_actor:
+        first_actor_role = str(active_actors[0].get("role") or "play").strip().lower()
+        if first_actor_role in _COMBAT_GROUP_ROLES:
+            for idx, h in enumerate(hl_dicts):
+                if (
+                    bool(h.get("is_active_step", True))
+                    and str(h.get("role") or "").strip().lower() == first_actor_role
+                ):
+                    primary_actor_indices.add(idx)
+        else:
+            best_idx = max(
+                (
+                    idx
+                    for idx, h in enumerate(hl_dicts)
+                    if bool(h.get("is_active_step", True))
+                    and str(h.get("role") or "").strip().lower() in _PRIMARY_ACTOR_ROLES
+                ),
+                key=lambda idx: _ROLE_PRIORITY.get(str(hl_dicts[idx].get("role") or "").strip().lower(), 0),
+            )
+            primary_actor_indices.add(best_idx)
+
+    tiered_hl: list[tuple[dict[str, Any], str]] = []
+    for idx, h in enumerate(hl_dicts):
+        role = str(h.get("role") or "play").strip().lower()
+        is_active = bool(h.get("is_active_step", True))
+        step_idx = max(0, _safe_int(h.get("step_index"), 0))
+        is_auto = str(h.get("source") or "coach").strip().lower() == "auto"
+
+        if is_active and is_auto and is_executed_feedback:
+            tier = "executed"
+        elif not is_active:
+            tier = "future"
+        elif has_active_actor:
+            if idx in primary_actor_indices:
+                tier = "primary"
+            elif role == "target":
+                tier = "target"
+            else:
+                tier = "secondary"
+        elif role in ("target", "keep", "cut"):
+            tier = "primary"
+        else:
+            tier = "secondary"
+
+        if eff_mode == OverlayClarityMode.MINIMAL and tier in ("future", "secondary"):
+            continue
+        if eff_mode == OverlayClarityMode.COACH and tier == "future" and step_idx > 2:
+            continue
+        tiered_hl.append((h, tier))
+
+    tiered_arr: list[tuple[dict[str, Any], str]] = []
+    for a in arr_dicts:
+        is_active = bool(a.get("is_active_step", True))
+        step_idx = max(0, _safe_int(a.get("step_index"), 0))
+        is_auto = str(a.get("source") or "coach").strip().lower() == "auto"
+        if is_active and is_auto and is_executed_feedback:
+            tier = "executed"
+        elif is_active:
+            tier = "primary"
+        else:
+            tier = "future"
+        if eff_mode == OverlayClarityMode.MINIMAL and tier == "future":
+            continue
+        if eff_mode == OverlayClarityMode.COACH and tier == "future" and step_idx > 2:
+            continue
+        tiered_arr.append((a, tier))
+
+    if eff_mode == OverlayClarityMode.MINIMAL:
+        filtered_co = co_dicts[:1]
+    elif eff_mode == OverlayClarityMode.COACH:
+        filtered_co = co_dicts[:3]
+    else:
+        filtered_co = co_dicts
+
+    return tiered_hl, tiered_arr, filtered_co
+
 
 _ROLE_PRIORITY: dict[str, int] = {
     "attack": 6,
@@ -515,6 +668,7 @@ class _CardRef:
     hand_index: int | None
     hand_total: int | None
     is_tapped: bool = False
+    ambiguous_identity: bool = False
 
     @property
     def is_land(self) -> bool:
@@ -851,6 +1005,7 @@ class _BoardIndex:
         prefer_zones: tuple[str, ...] = (),
         prefer_local: bool | None = None,
         prefer_attacking: bool | None = None,
+        prefer_untapped: bool | None = None,
         exclude_ids: set[int] | None = None,
     ) -> _CardRef | None:
         if instance_id > 0 and instance_id in self.by_instance:
@@ -867,15 +1022,32 @@ class _BoardIndex:
         excluded = exclude_ids or set()
         zone_rank = {z: idx for idx, z in enumerate(prefer_zones)}
 
-        def _sort_key(ref: _CardRef) -> tuple[int, int, int, int]:
+        def _sort_key(ref: _CardRef) -> tuple[int, int, int, int, int]:
             exc_pen = 1 if (ref.instance_id and ref.instance_id in excluded) else 0
             z_pen = zone_rank.get(ref.zone, len(prefer_zones) + 1)
             local_pen = 0 if (prefer_local is None or ref.is_local == prefer_local) else 1
             atk_pen = 0 if (prefer_attacking is None or ref.is_attacking == prefer_attacking) else 1
-            return (exc_pen, z_pen, local_pen, atk_pen)
+            tap_pen = 0 if (prefer_untapped is None or ref.is_tapped == (not prefer_untapped)) else 1
+            return (exc_pen, z_pen, local_pen, atk_pen, tap_pen)
 
         candidates.sort(key=_sort_key)
-        return candidates[0]
+        best = candidates[0]
+        best_key = _sort_key(best)
+        # U3 geometry confidence: if multiple copies in the same zone and side
+        # tie on every known distinguishing attribute (and no instance_id was
+        # provided), mark the lookup ambiguous so callers avoid placing a
+        # precise screen highlight on an arbitrarily chosen copy.
+        tied_same_group = [
+            c
+            for c in candidates
+            if _sort_key(c) == best_key
+            and c.zone == best.zone
+            and c.is_local == best.is_local
+            and (c.instance_id != best.instance_id or c is not best)
+        ]
+        if tied_same_group:
+            return replace(best, ambiguous_identity=True)
+        return best
 
     def visible_match_names(self) -> list[str]:
         """Return unique visible card names sorted longest-first for safe regex matching."""
@@ -1569,12 +1741,27 @@ class _CueAccumulator:
         ):
             self.decision_chip = chip
 
-    def _lookup_rect(self, instance_id: int, grp_id: int = 0, zone: str = "") -> OverlayRect | None:
+    def _lookup_rect(
+        self,
+        instance_id: int,
+        grp_id: int = 0,
+        zone: str = "",
+        *,
+        allow_precise: bool = True,
+    ) -> OverlayRect | None:
+        if not allow_precise:
+            return None
         if instance_id > 0 and instance_id in self.pos_by_instance:
             self.matched_any_rect = True
             return self.pos_by_instance[instance_id]
         if grp_id > 0:
-            rects = self.pos_by_grp_zone.get((grp_id, zone.lower()))
+            zone_low = zone.lower()
+            # Only fall back to grp_id+zone when both the board snapshot and
+            # bridge geometry agree there is a single unambiguous copy there.
+            board_copies = [r for r in self.index.by_grp.get(grp_id, ()) if r.zone.lower() == zone_low]
+            if len(board_copies) > 1:
+                return None
+            rects = self.pos_by_grp_zone.get((grp_id, zone_low))
             if rects and len(rects) == 1:
                 self.matched_any_rect = True
                 return rects[0]
@@ -1604,13 +1791,14 @@ class _CueAccumulator:
         fallback_grp_id: int = 0,
         step_index: int | None = None,
     ) -> None:
-        iid = ref.instance_id if ref is not None else max(0, fallback_instance_id)
+        ambiguous = bool(ref is not None and ref.ambiguous_identity)
+        iid = 0 if ambiguous else (ref.instance_id if ref is not None else max(0, fallback_instance_id))
         gid = ref.grp_id if ref is not None else max(0, fallback_grp_id)
         name = ref.name if ref is not None else fallback_name.strip()
         zone = ref.zone if ref is not None else fallback_zone
         if not name and iid <= 0:
             return
-        rect = self._lookup_rect(iid, gid, zone)
+        rect = self._lookup_rect(iid, gid, zone, allow_precise=not ambiguous)
         eff_step = (
             max(0, step_index)
             if step_index is not None
@@ -1625,8 +1813,8 @@ class _CueAccumulator:
                 role=role,
                 label=label,
                 source=self.source,
-                hand_index=ref.hand_index if ref is not None else None,
-                hand_total=ref.hand_total if ref is not None else None,
+                hand_index=None if ambiguous else (ref.hand_index if ref is not None else None),
+                hand_total=None if ambiguous else (ref.hand_total if ref is not None else None),
                 rect=rect,
                 step_index=eff_step,
                 is_active_step=True,
@@ -1645,20 +1833,28 @@ class _CueAccumulator:
         label: str = "",
         step_index: int | None = None,
     ) -> None:
-        f_id = from_ref.instance_id if from_ref is not None else max(0, from_instance_id)
-        t_id = to_ref.instance_id if to_ref is not None else max(0, to_instance_id)
+        from_ambiguous = bool(from_ref is not None and from_ref.ambiguous_identity)
+        to_ambiguous = bool(to_ref is not None and to_ref.ambiguous_identity)
+        f_id = (
+            0
+            if from_ambiguous
+            else (from_ref.instance_id if from_ref is not None else max(0, from_instance_id))
+        )
+        t_id = 0 if to_ambiguous else (to_ref.instance_id if to_ref is not None else max(0, to_instance_id))
         if not to_anchor and t_id <= 0 and to_ref is None:
             return
         from_rect = self._lookup_rect(
             f_id,
             from_ref.grp_id if from_ref is not None else 0,
             from_ref.zone if from_ref is not None else "",
+            allow_precise=not from_ambiguous,
         )
         to_rect = (
             self._lookup_rect(
                 t_id,
                 to_ref.grp_id if to_ref is not None else 0,
                 to_ref.zone if to_ref is not None else "",
+                allow_precise=not to_ambiguous,
             )
             if not to_anchor
             else None
@@ -2863,7 +3059,9 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                 else:
                     # "[blocker] blocks [attacker]"
                     b_name, a_name = mentions[0].name, mentions[1].name
-                b_ref = index.find(name=b_name, prefer_zones=("Battlefield",), prefer_local=True)
+                b_ref = index.find(
+                    name=b_name, prefer_zones=("Battlefield",), prefer_local=True, prefer_untapped=True
+                )
                 a_ref = index.find(
                     name=a_name, prefer_zones=("Battlefield",), prefer_local=False, prefer_attacking=True
                 )
@@ -2880,7 +3078,9 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                     detail=tag,
                 )
                 continue
-            only = index.find(name=mentions[0].name, prefer_zones=("Battlefield",), prefer_local=True)
+            only = index.find(
+                name=mentions[0].name, prefer_zones=("Battlefield",), prefer_local=True, prefer_untapped=True
+            )
             acc.add_highlight(
                 only, role="block", label="BLOCK", fallback_name=mentions[0].name, fallback_zone="Battlefield"
             )
@@ -2909,6 +3109,7 @@ def _extract_from_advice_text(advice_text: str, acc: _CueAccumulator) -> None:
                     name=mention.name,
                     prefer_zones=("Battlefield",),
                     prefer_local=True,
+                    prefer_untapped=True,
                     exclude_ids=used,
                 )
                 if att_ref is not None:

@@ -7,6 +7,8 @@ import logging
 import os
 import threading
 import time
+from dataclasses import dataclass, field
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -452,3 +454,358 @@ def recognised_engine_cast(card, local, opponent):
     body = {"_card": candidate}
     annotate_engines([body], engine)
     return engine_role(body) > 0 or bool(engine.names)
+
+
+# --- Expected-Decision-Value Router (A5) -----------------------------------
+
+ROUTE_DETERMINISTIC_FORCED = "deterministic_forced"
+ROUTE_DETERMINISTIC_LETHAL = "deterministic_lethal"
+ROUTE_LOW_TIME_FALLBACK = "low_time_fallback"
+ROUTE_ROUTINE_MODEL = "routine_model"
+ROUTE_BOUNDED_THINKING = "bounded_thinking"
+ROUTE_PIVOTAL_THINKING = "pivotal_thinking"
+
+_SELECTION_ONLY_REQUESTS = frozenset(
+    {"SelectTargets", "SelectN", "Search", "Group", "Mulligan", "CastingTimeOptions"}
+)
+
+
+@dataclass(frozen=True)
+class DecisionValueSignals:
+    """Observable signals used to estimate the expected value of additional analysis."""
+
+    request_type: str
+    legal_option_count: int
+    non_pass_playable_count: int
+    can_pass: bool = False
+    can_cancel: bool = False
+    min_select: int = 1
+    max_select: int = 1
+    search_completed: bool = False
+    search_score_margin: float | None = None
+    has_unmodeled_effects: bool = False
+    immediate_loss_risk: bool = False
+    verified_immediate_lethal: bool = False
+    deterministic_lethal_ids: tuple[str, ...] = ()
+    forced_option_ids: tuple[str, ...] = ()
+    follow_up_prompts_expected: int = 0
+    cached_exact_plan_available: bool = False
+    pivotal_reasons: tuple[str, ...] = ()
+    remaining_deadline_s: float | None = None
+    opponent_turn: bool = False
+    has_non_trivial_choice: bool = False
+
+
+@dataclass(frozen=True)
+class DecisionRoute:
+    """Structured routing verdict allocating compute proportionally to expected decision value."""
+
+    route: str
+    expected_value_score: float
+    use_model: bool
+    effort: str | None
+    thinking_token_budget: int | None
+    deterministic_option_ids: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+    narration_decoupled: bool = True
+
+    def to_trace(self) -> dict[str, Any]:
+        return {
+            "route": self.route,
+            "expected_value_score": round(float(self.expected_value_score), 3),
+            "use_model": self.use_model,
+            "effort": self.effort,
+            "thinking_token_budget": self.thinking_token_budget,
+            "deterministic_option_ids": list(self.deterministic_option_ids),
+            "reasons": list(self.reasons),
+            "narration_decoupled": self.narration_decoupled,
+        }
+
+
+@dataclass(frozen=True)
+class TacticalDecisionFact:
+    """Presentation-independent verified tactical selection for downstream narration layers."""
+
+    request_type: str
+    request_id: tuple[int, ...]
+    option_ids: tuple[str, ...]
+    route: str
+    expected_value_score: float
+    reasoning_summary: str
+    guard_outcomes: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    presentation_independent: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_type": self.request_type,
+            "request_id": list(self.request_id),
+            "option_ids": list(self.option_ids),
+            "route": self.route,
+            "expected_value_score": round(float(self.expected_value_score), 3),
+            "reasoning_summary": self.reasoning_summary,
+            "guard_outcomes": [dict(g) for g in self.guard_outcomes],
+            "presentation_independent": self.presentation_independent,
+        }
+
+
+def extract_search_margin(search: Any) -> tuple[bool, float | None]:
+    """Return (search_completed, best_minus_second_margin) from a tactical search result."""
+    if search is None:
+        return False, None
+    completed = bool(
+        not getattr(search, "truncated", False)
+        and not getattr(search, "unsupported", False)
+        and not getattr(search, "choice_caveats", False)
+    )
+    raw_lines = getattr(search, "lines", None) or ()
+    lines = sorted(
+        (
+            line
+            for line in raw_lines
+            if getattr(line, "complete", False)
+            and not getattr(line, "unsupported", False)
+            and getattr(line, "ranked", None) is not None
+        ),
+        key=lambda line: line.ranked,
+        reverse=True,
+    )
+    if len(lines) < 2:
+        return completed, None
+    best, second = lines[0].ranked, lines[1].ranked
+    if best[:2] != second[:2]:
+        return completed, 100.0
+    try:
+        margin = float(best[2] - second[2])
+    except (IndexError, TypeError, ValueError):
+        return completed, None
+    return completed, max(0.0, margin)
+
+
+def estimate_follow_up_prompts(decision: Any, game_state: dict[str, Any] | None = None) -> int:
+    """Estimate how many follow-up prompts (targeting, modal, payment) casting an option may trigger."""
+    request_type = getattr(decision, "request_type", "")
+    if request_type != "ActionsAvailable":
+        return 0
+    expected = 0
+    for option in getattr(decision, "options", ()) or ():
+        if getattr(option, "payable", None) is False:
+            continue
+        meta = getattr(option, "meta", None) or {}
+        action_type = str(meta.get("actionType") or "").removeprefix("ActionType_")
+        if action_type in {"Cast", "CastLeft", "CastRight", "CastAdventure", "Activate"}:
+            label = str(getattr(option, "label", "") or "").lower()
+            if any(tok in label for tok in ("choose", "modal", "kicker", "spree", "x=", "target")):
+                expected = max(expected, 2)
+            else:
+                expected = max(expected, 1)
+    return expected
+
+
+def expected_decision_value(signals: DecisionValueSignals) -> float:
+    """Score expected value of additional model/thinking analysis in [0.0, 1.0]."""
+    score = 0.0
+    if signals.pivotal_reasons:
+        score += 0.35 + min(0.20, 0.10 * (len(signals.pivotal_reasons) - 1))
+    if signals.immediate_loss_risk:
+        score += 0.30
+    if signals.has_unmodeled_effects:
+        score += 0.20
+    if signals.has_non_trivial_choice:
+        score += 0.25
+    if signals.search_score_margin is not None:
+        if signals.search_score_margin < 5.0:
+            score += 0.20
+        elif signals.search_score_margin < 12.0:
+            score += 0.10
+        elif (
+            signals.search_completed
+            and not signals.has_unmodeled_effects
+            and signals.search_score_margin >= 25.0
+        ):
+            score -= 0.15
+    elif not signals.search_completed and signals.non_pass_playable_count >= 2:
+        score += 0.10
+    if signals.follow_up_prompts_expected >= 1:
+        score += min(0.12, 0.06 * signals.follow_up_prompts_expected)
+    if signals.cached_exact_plan_available:
+        score -= 0.10
+    return round(max(0.0, min(1.0, score)), 3)
+
+
+def allocate_thinking_token_budget(
+    ev_score: float,
+    *,
+    base_budget: int | None = None,
+    remaining_deadline_s: float | None = None,
+    opponent_turn: bool = False,
+    min_floor: int = 128,
+) -> int:
+    """Allocate a positive bounded thinking-token cap proportional to EV and deadline.
+
+    Never disables thinking (never returns 0 unless ``base_budget == 0`` explicitly
+    disables the cap). Scales down smoothly on tight deadlines or moderate-EV spots
+    so tactical decisions stay bounded without thinking blind.
+    """
+    resolved_base = pivotal_thinking_token_budget() if base_budget is None else int(base_budget)
+    if resolved_base == 0:
+        return 0
+    resolved_base = max(_MIN_PIVOTAL_THINKING_BUDGET, resolved_base)
+    floor = min(resolved_base, max(_MIN_PIVOTAL_THINKING_BUDGET, int(min_floor)))
+
+    if ev_score >= 0.70:
+        allocated = min(resolved_base, 256) if opponent_turn else resolved_base
+    elif ev_score >= 0.40:
+        allocated = min(resolved_base, 256)
+    else:
+        allocated = min(resolved_base, max(floor, 192))
+
+    if remaining_deadline_s is not None:
+        if remaining_deadline_s <= 5.0:
+            allocated = min(allocated, 128)
+        elif remaining_deadline_s <= 9.0:
+            allocated = min(allocated, 256)
+
+    return max(min(resolved_base, floor), allocated)
+
+
+def route_decision_by_expected_value(
+    decision: Any,
+    signals: DecisionValueSignals,
+    *,
+    base_thinking_budget: int | None = None,
+    low_time_threshold_s: float = 0.75,
+) -> DecisionRoute:
+    """Route a typed decision by expected decision value without disabling pivotal thinking.
+
+    Priority order:
+    1. Verified forced single-action choices (caller-provided ``forced_option_ids`` or
+       unambiguous single non-pass, non-cancel legal action outside selection families).
+    2. Verified immediate lethal with deterministic option IDs.
+    3. Low-time cutoff -> bounded deterministic fallback.
+    4. Pivotal / immediate-loss-risk choices -> high effort with EV+deadline-scaled thinking budget.
+    5. Non-trivial / close-margin / unmodeled choices -> bounded thinking budget (never 0).
+    6. Routine low-ambiguity choices -> routine model path.
+    """
+    ev = expected_decision_value(signals)
+
+    # 1. Forced deterministic choices (zero LLM spend).
+    if signals.forced_option_ids:
+        return DecisionRoute(
+            route=ROUTE_DETERMINISTIC_FORCED,
+            expected_value_score=0.0,
+            use_model=False,
+            effort=None,
+            thinking_token_budget=None,
+            deterministic_option_ids=tuple(signals.forced_option_ids),
+            reasons=("single forced legal option",),
+        )
+    if (
+        signals.request_type not in _SELECTION_ONLY_REQUESTS
+        and not signals.can_cancel
+        and not signals.can_pass
+        and signals.legal_option_count == 1
+        and signals.min_select == 1
+        and signals.max_select == 1
+        and decision is not None
+        and len(getattr(decision, "options", ()) or ()) == 1
+    ):
+        only_opt = decision.options[0]
+        if getattr(only_opt, "payable", None) is not False and only_opt.option_id != "pass":
+            return DecisionRoute(
+                route=ROUTE_DETERMINISTIC_FORCED,
+                expected_value_score=0.0,
+                use_model=False,
+                effort=None,
+                thinking_token_budget=None,
+                deterministic_option_ids=(only_opt.option_id,),
+                reasons=("single non-pass legal action",),
+            )
+
+    # 2. Verified immediate lethal with explicit deterministic action IDs.
+    if signals.verified_immediate_lethal and signals.deterministic_lethal_ids:
+        return DecisionRoute(
+            route=ROUTE_DETERMINISTIC_LETHAL,
+            expected_value_score=1.0,
+            use_model=False,
+            effort=None,
+            thinking_token_budget=None,
+            deterministic_option_ids=tuple(signals.deterministic_lethal_ids),
+            reasons=("verified immediate lethal",),
+        )
+
+    # 3. Low-time cutoff -> bounded deterministic fallback.
+    if signals.remaining_deadline_s is not None and signals.remaining_deadline_s <= low_time_threshold_s:
+        return DecisionRoute(
+            route=ROUTE_LOW_TIME_FALLBACK,
+            expected_value_score=ev,
+            use_model=False,
+            effort=None,
+            thinking_token_budget=None,
+            reasons=(
+                f"remaining deadline {signals.remaining_deadline_s:.2f}s <= {low_time_threshold_s:.2f}s",
+            ),
+        )
+
+    # 4. Pivotal / high-EV / immediate-loss-risk spots: NEVER disable thinking.
+    if signals.pivotal_reasons or signals.immediate_loss_risk or ev >= 0.60:
+        budget = allocate_thinking_token_budget(
+            ev,
+            base_budget=base_thinking_budget,
+            remaining_deadline_s=signals.remaining_deadline_s,
+            opponent_turn=signals.opponent_turn,
+        )
+        reasons = list(signals.pivotal_reasons)
+        if signals.immediate_loss_risk and not any(
+            "lethal" in r.lower() or "dead" in r.lower() for r in reasons
+        ):
+            reasons.append("immediate loss risk")
+        if not reasons:
+            reasons.append(f"high expected decision value ({ev:.2f})")
+        return DecisionRoute(
+            route=ROUTE_PIVOTAL_THINKING,
+            expected_value_score=ev,
+            use_model=True,
+            effort="high",
+            thinking_token_budget=budget,
+            reasons=tuple(dict.fromkeys(reasons)),
+        )
+
+    # 5. Non-trivial / close-search / unmodeled-effect choices: keep bounded thinking ON.
+    close_margin = signals.search_score_margin is not None and signals.search_score_margin < 5.0
+    if signals.has_non_trivial_choice or signals.has_unmodeled_effects or close_margin:
+        bounded_base = (
+            min(base_thinking_budget, 256)
+            if (base_thinking_budget is not None and base_thinking_budget > 0)
+            else 256
+        )
+        budget = allocate_thinking_token_budget(
+            ev,
+            base_budget=bounded_base,
+            remaining_deadline_s=signals.remaining_deadline_s,
+            opponent_turn=signals.opponent_turn,
+        )
+        reasons = []
+        if signals.has_non_trivial_choice:
+            reasons.append("non-trivial choice")
+        if signals.has_unmodeled_effects:
+            reasons.append("unmodeled effects present")
+        if close_margin:
+            reasons.append(f"close search margin ({signals.search_score_margin:.1f})")
+        return DecisionRoute(
+            route=ROUTE_BOUNDED_THINKING,
+            expected_value_score=ev,
+            use_model=True,
+            effort="high",
+            thinking_token_budget=budget,
+            reasons=tuple(reasons),
+        )
+
+    # 6. Genuinely routine model decision.
+    return DecisionRoute(
+        route=ROUTE_ROUTINE_MODEL,
+        expected_value_score=ev,
+        use_model=True,
+        effort="low",
+        thinking_token_budget=None,
+        reasons=("routine low-ambiguity decision",),
+    )

@@ -957,16 +957,436 @@ def recursive_sacrifice_exile_note(state: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_REMOVAL_NEGATES_ABILITY_RE = re.compile(
+    r"\bfights?\b"
+    r"|\bexchange control\b"
+    r"|\bif\b[^.\n]{0,60}\bis (?:still )?on the battlefield\b"
+    r"|\bas long as (?:you control|it(?:'s| is) on the battlefield)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class StackAbilitySourceFact:
+    """Authoritative CR 113.7a fact for an opposing stack ability whose source is on board."""
+
+    ability_name: str
+    ability_id: Any
+    source_name: str
+    source_id: Any
+    source_on_battlefield: bool
+    removal_negates_ability: bool
+    advisory: str
+
+
+def stack_ability_source_facts(state: dict[str, Any]) -> list[StackAbilitySourceFact]:
+    """Identify opposing stack abilities whose source permanent is on the battlefield (CR 113.7a)."""
+    seat = _local_seat(state)
+    stack = [obj for obj in (state.get("stack") or []) if isinstance(obj, dict)]
+    if seat is None or not stack:
+        return []
+    battlefield = [
+        c for c in (state.get("battlefield") or []) if isinstance(c, dict) and not c.get("is_phased_out")
+    ]
+    bf_by_id = {c.get("instance_id"): c for c in battlefield if c.get("instance_id") is not None}
+    opp_bf_by_name: dict[str, list[dict[str, Any]]] = {}
+    for perm in battlefield:
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        if ctrl in (None, seat):
+            continue
+        pname = str(perm.get("name") or "").strip().casefold()
+        if pname:
+            opp_bf_by_name.setdefault(pname, []).append(perm)
+
+    facts: list[StackAbilitySourceFact] = []
+    seen: set[Any] = set()
+    for obj in stack:
+        ctrl = obj.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = obj.get("owner_seat_id")
+        if ctrl in (None, seat) or not _is_stack_ability(obj):
+            continue
+        parent_id = obj.get("parent_instance_id")
+        source = bf_by_id.get(parent_id) if parent_id is not None else None
+        raw_name = str(obj.get("name") or "").strip()
+        stripped_name = re.sub(r"\s+(?:ability|trigger)$", "", raw_name, flags=re.IGNORECASE).strip()
+        if source is None and stripped_name:
+            matches = opp_bf_by_name.get(stripped_name.casefold()) or []
+            if len(matches) == 1:
+                source = matches[0]
+        if source is None:
+            continue
+        src_id = source.get("instance_id")
+        src_name = str(source.get("name") or stripped_name or "permanent")
+        dedup_key = src_id if src_id is not None else src_name.casefold()
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        ability_text = _strip_tags_and_parens(str(obj.get("ability_text") or obj.get("oracle_text") or ""))
+        removal_negates = bool(ability_text and _REMOVAL_NEGATES_ABILITY_RE.search(ability_text))
+        advisory = (
+            ""
+            if removal_negates
+            else (
+                f"STACK RULES FACT (CR 113.7a): OPP {src_name}'s ability is already on the stack and "
+                f"exists independently of its source. Destroying, exiling, or bouncing {src_name} will "
+                "NOT counter or stop this ability from resolving (only an ability-counter stops it). "
+                f"You may still remove {src_name} to prevent future activations or triggers."
+            )
+        )
+        facts.append(
+            StackAbilitySourceFact(
+                ability_name=raw_name or f"{src_name} ability",
+                ability_id=obj.get("instance_id"),
+                source_name=src_name,
+                source_id=src_id,
+                source_on_battlefield=True,
+                removal_negates_ability=removal_negates,
+                advisory=advisory,
+            )
+        )
+    return facts
+
+
+def ability_source_independence_note(state: dict[str, Any]) -> str:
+    """Prompt line stating CR 113.7a when an opposing permanent's ability is on the stack."""
+    return "\n".join(
+        fact.advisory
+        for fact in stack_ability_source_facts(state)
+        if not fact.removal_negates_ability and fact.advisory
+    )
+
+
 def stack_advisory_notes(state: dict[str, Any]) -> str:
-    """All deterministic stack-response prompt lines (shields, discard, Cascade, recursive self-sac)."""
+    """All deterministic stack-response prompt lines (shields, discard, Cascade, CR 113.7a, recursive self-sac)."""
     notes = [
         note
         for note in (
             shield_response_note(state),
             discard_response_note(state),
             cascade_warning_note(state),
+            ability_source_independence_note(state),
             recursive_sacrifice_exile_note(state),
         )
         if note
     ]
     return "\n".join(notes)
+
+
+# --- Low-clock emergency tactical resolver (deterministic, non-LLM) ----------
+
+_EXTRA_COST_OR_MODAL_RE = re.compile(
+    r"\bas an additional cost\b|\bchoose (?:one|two|three|up to)\b|•"
+    r"|\b(?:kicker|spree|entwine|escalate|offspring|bargain|cleave)\b",
+    re.IGNORECASE,
+)
+_PURE_LIFEGAIN_RE = re.compile(r"^\s*you gain (?P<amount>\d+) life\.?\s*$", re.IGNORECASE)
+_TARGETED_PLAYER_DAMAGE_RE = re.compile(
+    r"\b(?:any target|target player or planeswalker|target player|target opponent)\b",
+    re.IGNORECASE,
+)
+_EACH_PLAYER_DAMAGE_RE = re.compile(r"\beach player\b", re.IGNORECASE)
+_PLAYER_HEXPROOF_TEXT_RE = re.compile(r"\byou have (?:hexproof|shroud)\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class EmergencyResponse:
+    """Verified deterministic action that overrides a low-clock pass."""
+
+    option_id: str
+    kind: str  # "prevent_loss" | "lethal" | "protective_stack" | "discard_response"
+    reason: str
+    is_verified: bool = True
+
+
+def _seat_life(state: dict[str, Any], seat: int | None) -> int | None:
+    if seat is None:
+        return None
+    for player in state.get("players") or ():
+        if not isinstance(player, dict):
+            continue
+        pseat = player.get("seat_id")
+        if pseat is None or isinstance(pseat, bool):
+            continue
+        try:
+            if int(pseat) != int(seat):
+                continue
+        except (TypeError, ValueError):
+            continue
+        raw = player.get("life") if "life" in player else player.get("life_total")
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+    return None
+
+
+def _opponent_has_hexproof_or_shroud(state: dict[str, Any], opp_seat: int) -> bool:
+    for player in state.get("players") or ():
+        if not isinstance(player, dict):
+            continue
+        pseat = player.get("seat_id")
+        if pseat is None or isinstance(pseat, bool):
+            continue
+        try:
+            if int(pseat) != int(opp_seat):
+                continue
+        except (TypeError, ValueError):
+            continue
+        for kw in player.get("keywords") or ():
+            norm = str(kw).strip().lower().removeprefix("keyword_")
+            if norm in ("hexproof", "shroud"):
+                return True
+    for perm in state.get("battlefield") or ():
+        if not isinstance(perm, dict) or perm.get("is_phased_out"):
+            continue
+        ctrl = perm.get("controller_seat_id")
+        if ctrl is None:
+            ctrl = perm.get("owner_seat_id")
+        if ctrl != opp_seat:
+            continue
+        if _PLAYER_HEXPROOF_TEXT_RE.search(_clean(str(perm.get("oracle_text") or ""))):
+            return True
+    return False
+
+
+def _is_unconditional_emergency_spell(card: dict[str, Any]) -> bool:
+    mana_cost = str(card.get("mana_cost") or "").lower()
+    if "{x}" in mana_cost:
+        return False
+    text = _clean(str(card.get("oracle_text") or ""))
+    if not text or _EXTRA_COST_OR_MODAL_RE.search(text):
+        return False
+    return True
+
+
+def _payable_cast_candidates(decision: Any, state: dict[str, Any]) -> list[tuple[Any, dict[str, Any]]]:
+    from arenamcp.play_safety import unsafe_play_reason
+
+    hand_by_id = {
+        c.get("instance_id"): c
+        for c in (state.get("hand") or ())
+        if isinstance(c, dict) and c.get("instance_id") is not None
+    }
+    found: list[tuple[Any, dict[str, Any]]] = []
+    for option in getattr(decision, "options", ()) or ():
+        meta = getattr(option, "meta", None) or {}
+        if getattr(option, "payable", None) is not True or meta.get("actionType") != "ActionType_Cast":
+            continue
+        if not decision.selection_is_valid([option.option_id]):
+            continue
+        card = hand_by_id.get(meta.get("instanceId"))
+        if not card:
+            continue
+        if unsafe_play_reason(state, card, "ActionType_Cast", meta):
+            continue
+        found.append((option, card))
+    return found
+
+
+def _verified_lethal_burn(
+    state: dict[str, Any],
+    local: int,
+    cast_cards: list[tuple[Any, dict[str, Any]]],
+    *,
+    require_instant: bool,
+    available_execution_time: float | None,
+) -> EmergencyResponse | None:
+    from arenamcp.burn_timing import _cost, damage_only, face_damage, instant_speed
+    from arenamcp.player_protection import (
+        _opponent_seat,
+        opponent_has_protection_from_everything,
+        player_protected_from_source,
+    )
+
+    opp_seat = _opponent_seat(state)
+    opp_life = _seat_life(state, opp_seat)
+    if opp_seat is None or opp_life is None or opp_life <= 0:
+        return None
+    if opponent_has_protection_from_everything(state):
+        return None
+    our_life = _seat_life(state, local)
+    opp_hexproof = _opponent_has_hexproof_or_shroud(state, opp_seat)
+    best: tuple[tuple[int, int, int], Any, dict[str, Any], int] | None = None
+    for option, card in cast_cards:
+        if require_instant and not instant_speed(card):
+            continue
+        if not _is_unconditional_emergency_spell(card) or not damage_only(card, state):
+            continue
+        dmg = face_damage(card)
+        if dmg < opp_life:
+            continue
+        text = _clean(str(card.get("oracle_text") or ""))
+        if _EACH_PLAYER_DAMAGE_RE.search(text) and (our_life is None or our_life <= dmg):
+            continue
+        needs_target = bool(_TARGETED_PLAYER_DAMAGE_RE.search(text))
+        if needs_target:
+            if opp_hexproof or player_protected_from_source(state, opp_seat, card):
+                continue
+            if available_execution_time is not None and available_execution_time < 2.0:
+                continue
+        # Prefer untargeted (zero follow-up steps), then lowest mana cost, then highest damage.
+        key = (0 if needs_target else 1, -_cost(card), dmg)
+        if best is None or key > best[0]:
+            best = (key, option, card, dmg)
+    if best is None:
+        return None
+    _key, option, card, dmg = best
+    name = str(card.get("name") or option.label)
+    return EmergencyResponse(
+        option_id=option.option_id,
+        kind="lethal",
+        reason=f"Verified lethal: cast {name} ({dmg} damage vs opponent at {opp_life} life) instead of passing.",
+    )
+
+
+def _lethal_stack_threat_damage(state: dict[str, Any], local: int, our_life: int) -> tuple[str, int] | None:
+    from arenamcp.burn_timing import face_damage
+
+    stack = state.get("stack") or []
+    if not stack or not isinstance(stack[0], dict):
+        return None
+    threat = stack[0]
+    ctrl = threat.get("controller_seat_id")
+    if ctrl is None:
+        ctrl = threat.get("owner_seat_id")
+    if ctrl in (None, local):
+        return None
+    raw_lines = [
+        line
+        for line in _clean(str(threat.get("oracle_text") or "")).splitlines()
+        if not line.strip().startswith("as an additional cost")
+    ]
+    text = "\n".join(raw_lines)
+    if not text:
+        return None
+    targets = [t for t in (threat.get("targeting") or ()) if t is not None]
+    hits_us = (local in targets) or (not targets and bool(re.search(r"\beach (?:opponent|player)\b", text)))
+    if not hits_us:
+        return None
+    dmg = face_damage({**threat, "oracle_text": text})
+    if dmg >= our_life:
+        return str(threat.get("name") or "opponent's spell"), dmg
+    return None
+
+
+def _verified_prevent_loss_response(
+    state: dict[str, Any],
+    local: int,
+    cast_cards: list[tuple[Any, dict[str, Any]]],
+    *,
+    available_execution_time: float | None,
+) -> EmergencyResponse | None:
+    from arenamcp.burn_timing import _cost, instant_speed
+
+    our_life = _seat_life(state, local)
+    if our_life is None or our_life <= 0:
+        return None
+    threat = _lethal_stack_threat_damage(state, local, our_life)
+    if threat is None:
+        return None
+    threat_name, incoming = threat
+    # Winning on top of their lethal spell prevents our loss and ends the game immediately.
+    stack_lethal = _verified_lethal_burn(
+        state,
+        local,
+        cast_cards,
+        require_instant=True,
+        available_execution_time=available_execution_time,
+    )
+    if stack_lethal is not None:
+        return EmergencyResponse(
+            option_id=stack_lethal.option_id,
+            kind="prevent_loss",
+            reason=f"Respond to lethal {threat_name}: {stack_lethal.reason}",
+        )
+    # Otherwise check an unconditional untargeted instant lifegain spell that keeps us alive.
+    best: tuple[tuple[int, int], Any, dict[str, Any], int] | None = None
+    for option, card in cast_cards:
+        if not instant_speed(card) or not _is_unconditional_emergency_spell(card):
+            continue
+        if "instant" not in str(card.get("type_line") or "").lower():
+            continue
+        effect = _effect_text(card)
+        match = _PURE_LIFEGAIN_RE.match(effect)
+        if not match:
+            continue
+        gain = int(match.group("amount"))
+        if our_life + gain <= incoming:
+            continue
+        key = (-_cost(card), gain)
+        if best is None or key > best[0]:
+            best = (key, option, card, gain)
+    if best is None:
+        return None
+    _key, option, card, gain = best
+    name = str(card.get("name") or option.label)
+    return EmergencyResponse(
+        option_id=option.option_id,
+        kind="prevent_loss",
+        reason=(
+            f"Prevent immediate loss: cast {name} (+{gain} life) before {threat_name} "
+            f"deals {incoming} damage at {our_life} life."
+        ),
+    )
+
+
+def emergency_pass_override(
+    decision: Any,
+    state: dict[str, Any],
+    *,
+    available_execution_time: float | None = None,
+) -> EmergencyResponse | None:
+    """Deterministic, strictly bounded override before a low-clock pass.
+
+    Evaluates only already-verified legal actions without launching a tactical
+    search or model call. Candidate priority:
+    1. Prevent verified immediate loss on the stack.
+    2. Execute verified immediate lethal.
+    3. Use an established protective stack response (``protective_pass``).
+    4. Use an established discard response (``discard_response_pass``).
+    Returns None when passing remains the right low-clock action.
+    """
+    if (
+        decision is None
+        or getattr(decision, "request_type", "") != "ActionsAvailable"
+        or not getattr(decision, "can_pass", False)
+    ):
+        return None
+    local = _local_seat(state)
+    turn = state.get("turn") or state.get("turn_info") or {}
+    if local is None or turn.get("priority_player") != local:
+        return None
+    if available_execution_time is not None and available_execution_time <= 0.25:
+        return None
+
+    cast_cards = _payable_cast_candidates(decision, state)
+
+    prevent = _verified_prevent_loss_response(
+        state, local, cast_cards, available_execution_time=available_execution_time
+    )
+    if prevent is not None:
+        return prevent
+
+    lethal = _verified_lethal_burn(
+        state,
+        local,
+        cast_cards,
+        require_instant=bool(state.get("stack")),
+        available_execution_time=available_execution_time,
+    )
+    if lethal is not None:
+        return lethal
+
+    protection = protective_pass(decision, state, ["pass"])
+    if protection is not None:
+        option_id, reason = protection
+        return EmergencyResponse(option_id=option_id, kind="protective_stack", reason=reason)
+
+    if available_execution_time is None or available_execution_time >= 2.0:
+        discard_resp = discard_response_pass(decision, state, ["pass"])
+        if discard_resp is not None:
+            option_id, reason = discard_resp
+            return EmergencyResponse(option_id=option_id, kind="discard_response", reason=reason)
+
+    return None

@@ -5898,8 +5898,775 @@ def draw_punisher_warning_note(state: dict) -> str:
     )
 
 
+# --- Flash-protection timing lattice & symmetric equalizer facts -------------
+
+TIMING_CAST_NOW_MAIN = "CAST_NOW_MAIN_PHASE"
+TIMING_CAST_NOW_PRECOMBAT = "CAST_NOW_PRECOMBAT"
+TIMING_CAST_AFTER_BLOCKS = "CAST_AFTER_BLOCKS"
+TIMING_CAST_IN_RESPONSE = "CAST_IN_RESPONSE"
+TIMING_CAST_END_STEP = "CAST_END_STEP"
+TIMING_HOLD_OPPONENT_TURN = "HOLD_THROUGH_OPPONENT_TURN"
+TIMING_DEFER_NEXT_TURN = "DEFER_TO_NEXT_TURN"
+
+_FLASH_PROTECTION_RE = re.compile(
+    r"\b(?:hexproof|indestructible|shroud|protection from|ward|shield counter|phases? out)\b",
+    re.IGNORECASE,
+)
+_ENCHANTED_PT_RE = re.compile(
+    r"\benchanted creature gets \+(\d+)/\+(\d+)\b",
+    re.IGNORECASE,
+)
+_PERM_COUNTER_PT_RE = re.compile(
+    r"\bput (?:(?P<word>a|an|one|two|three)|(?P<num>\d+)) \+1/\+1 counters? on (?:target|that) creature\b",
+    re.IGNORECASE,
+)
+_ROLE_BUFF_RE = re.compile(
+    r"\bcreate a (?:royal|monster|hero|wicked|young hero|virtuous) role token attached to\b",
+    re.IGNORECASE,
+)
+_ENCHANTMENT_SYNERGY_RE = re.compile(
+    r"\b(?:eerie|constellation|heroic|valiant|modified)\b"
+    r"|\bwhenever an enchantment (?:you control )?enters\b"
+    r"|\bwhenever you cast an? (?:enchantment|aura)\b"
+    r"|\bfor each enchantment\b"
+    r"|\bwhenever\b[^.\n]{0,40}\bbecomes the target of a spell\b",
+    re.IGNORECASE,
+)
+_WORD_COUNTS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}
+
+
+@dataclass(frozen=True)
+class TimingAlternative:
+    """One legal or deferred timing slot in a flash-buff timing lattice."""
+
+    slot: str
+    legal_now: bool
+    score: float
+    proactive_value: float
+    reactive_hold_value: float
+    rationale: str
+
+
+@dataclass(frozen=True)
+class DeferralMetrics:
+    """Per-card deferral diagnostics tracked across turns for flash-buff decisions."""
+
+    number_of_meaningful_deferrals: int
+    mana_unused_while_holding: int
+    estimated_pressure_forgone: int
+    new_information_since_previous_deferral: bool
+    opponent_interaction_probability: float
+    remaining_target_availability: int
+
+
+@dataclass(frozen=True)
+class FlashBuffTimingLattice:
+    """Structured proactive-vs-reactive timing evaluation for a flash protection/buff card."""
+
+    card_name: str
+    card_id: Any
+    target_name: str
+    target_id: Any
+    power_bonus: int
+    toughness_bonus: int
+    is_persistent: bool
+    is_aura: bool
+    grants_protection: bool
+    opponent_open_mana: int
+    opponent_hand_count: int
+    opponent_interaction_probability: float
+    incoming_lethal_pressure: bool
+    clock_turns_saved: int
+    enchantment_synergy_count: int
+    alternatives: tuple[TimingAlternative, ...]
+    recommended_slot: str
+    proactive_favored: bool
+    deferral_metrics: DeferralMetrics
+    summary: str
+
+
+def _card_is_instant_speed(card: dict) -> bool:
+    types = f"{card.get('type_line') or ''} {' '.join(str(t) for t in card.get('card_types') or ())}".lower()
+    if "instant" in types:
+        return True
+    for kw in card.get("keywords") or ():
+        if str(kw).strip().lower().removeprefix("keyword_") == "flash":
+            return True
+    lines = _rules_lines(card.get("oracle_text"))
+    return any(re.search(r"(?:^|,\s*)flash(?:\s*,|\s*$)", line, re.IGNORECASE) for line in lines[:2])
+
+
+def classify_flash_protection_buff(card: dict) -> dict[str, Any] | None:
+    """Classify a flash protection/buff card by Oracle text and types (never by name alone).
+
+    Identifies multi-role instant/flash cards that combine creature P/T buffing with
+    protection or persistent Aura/counter stats (e.g., flash hexproof Auras, instant
+    +1/+1 counter + hexproof spells, flash creature-buff Auras). Returns None for
+    pure non-buff protection or non-flash spells.
+    """
+    if not isinstance(card, dict) or not _card_is_instant_speed(card):
+        return None
+    oracle = re.sub(r"<[^>]*>", "", str(card.get("oracle_text") or ""))
+    oracle_clean = re.sub(r"\([^)]*\)", " ", oracle).strip()
+    if not oracle_clean:
+        return None
+    types = f"{card.get('type_line') or ''} {' '.join(str(t) for t in card.get('card_types') or ())}".lower()
+    is_aura = "aura" in types and "enchant creature" in oracle_clean.lower()
+    grants_protection = bool(_FLASH_PROTECTION_RE.search(oracle_clean))
+
+    power_bonus = 0
+    toughness_bonus = 0
+    is_persistent = False
+
+    if is_aura:
+        m = _ENCHANTED_PT_RE.search(oracle_clean)
+        if m:
+            power_bonus = int(m.group(1))
+            toughness_bonus = int(m.group(2))
+            is_persistent = True
+    if not is_persistent:
+        m_cnt = _PERM_COUNTER_PT_RE.search(oracle_clean)
+        if m_cnt:
+            cnt = (
+                int(m_cnt.group("num"))
+                if m_cnt.group("num")
+                else _WORD_COUNTS.get((m_cnt.group("word") or "a").lower(), 1)
+            )
+            power_bonus = max(power_bonus, cnt)
+            toughness_bonus = max(toughness_bonus, cnt)
+            is_persistent = True
+        elif _ROLE_BUFF_RE.search(oracle_clean):
+            power_bonus = max(power_bonus, 1)
+            toughness_bonus = max(toughness_bonus, 1)
+            is_persistent = True
+
+    if not is_persistent:
+        return None
+    if power_bonus <= 0 and toughness_bonus <= 0:
+        return None
+    if not grants_protection and not is_aura:
+        return None
+    return {
+        "power_bonus": power_bonus,
+        "toughness_bonus": toughness_bonus,
+        "is_persistent": is_persistent,
+        "is_aura": is_aura,
+        "grants_protection": grants_protection,
+    }
+
+
+def _opponent_hand_count(state: dict) -> int:
+    zones = state.get("zones") if isinstance(state.get("zones"), dict) else {}
+    for candidate in (zones.get("opponent_hand_count"), state.get("opponent_hand_count")):
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 0:
+            return candidate
+    local = _local_seat(state)
+    for player in state.get("players") or []:
+        if not isinstance(player, dict) or player.get("seat_id") == local or player.get("is_local"):
+            continue
+        hc = player.get("hand_count")
+        if isinstance(hc, int) and not isinstance(hc, bool) and hc >= 0:
+            return hc
+    return 2  # conservative unknown default
+
+
+def _resolved_opponent_open_mana(state: dict, opp_hand: int) -> int:
+    known = opponent_open_mana(state)
+    if known is not None:
+        return max(0, int(known))
+    if opp_hand == 0:
+        return 0
+    opponent = _opponent_seat(state)
+    battlefield = [c for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+    if opponent is not None and battlefield:
+        # Battlefield is populated, opponent has zero lands (e.g., Turn 1 on the play).
+        opp_mana_permanents = [
+            c
+            for c in battlefield
+            if (c.get("controller_seat_id") or c.get("owner_seat_id")) == opponent
+            and not c.get("is_tapped")
+            and (
+                "land" in str(c.get("type_line") or "").lower()
+                or "CardType_Land" in (c.get("card_types") or ())
+                or "{t}: add" in str(c.get("oracle_text") or "").lower()
+            )
+        ]
+        if not opp_mana_permanents:
+            return 0
+    return 1
+
+
+def _turns_to_kill(life: int, power: int) -> int | None:
+    if life <= 0:
+        return 0
+    if power <= 0:
+        return None
+    return (life + power - 1) // power
+
+
+def evaluate_flash_buff_timing(
+    card: dict,
+    state: dict,
+    *,
+    prior_deferrals: int = 0,
+    mana_unused_while_holding: int = 0,
+    estimated_pressure_forgone: int = 0,
+    new_information_since_previous_deferral: bool = True,
+) -> FlashBuffTimingLattice | None:
+    """Evaluate proactive vs reactive timing slots for a flash protection/buff card."""
+    info = classify_flash_protection_buff(card)
+    if info is None or not isinstance(state, dict):
+        return None
+    local = _local_seat(state)
+    opp_seat = _opponent_seat(state)
+    if local is None:
+        return None
+
+    battlefield = [c for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+    our_creatures = [
+        c
+        for c in battlefield
+        if (
+            c.get("controller_seat_id") if c.get("controller_seat_id") is not None else c.get("owner_seat_id")
+        )
+        == local
+        and is_creature_now(c)
+        and not c.get("is_phased_out")
+        and not has_combat_keyword(c, "shroud")
+        and "can't be the target of spells or abilities" not in str(c.get("oracle_text") or "").lower()
+    ]
+    if not our_creatures:
+        return None
+
+    turn = state.get("turn") or state.get("turn_info") or {}
+    turn_num = turn.get("turn_number")
+    active = turn.get("active_player")
+    our_turn = active == local
+    phase = str(turn.get("phase") or "").lower().replace("_", "")
+    step = str(turn.get("step") or "").lower().replace("_", "")
+    in_main1 = "main1" in phase
+    in_main2 = "main2" in phase
+    in_combat = "combat" in phase or "attack" in step or "block" in step
+    in_end = "end" in phase or "end" in step
+    stack = [s for s in (state.get("stack") or []) if isinstance(s, dict)]
+    opp_on_stack = any(
+        (s.get("controller_seat_id") if s.get("controller_seat_id") is not None else s.get("owner_seat_id"))
+        not in (None, local)
+        for s in stack
+    )
+
+    def _can_attack_now(cre: dict) -> bool:
+        if cre.get("is_tapped") or has_combat_keyword(cre, "defender"):
+            return False
+        if (
+            isinstance(turn_num, int)
+            and cre.get("turn_entered_battlefield") == turn_num
+            and not has_combat_keyword(cre, "haste")
+        ):
+            return False
+        return True
+
+    def _target_rank(cre: dict) -> tuple[int, int, int, int]:
+        p = int(cre.get("power") or 0)
+        t = int(cre.get("toughness") or 0)
+        evasive = int(
+            has_combat_keyword(cre, "flying")
+            or has_combat_keyword(cre, "menace")
+            or has_combat_keyword(cre, "trample")
+            or has_combat_keyword(cre, "lifelink")
+            or has_combat_keyword(cre, "double strike")
+        )
+        can_atk = int(our_turn and (in_main1 or in_combat) and _can_attack_now(cre))
+        return (can_atk, evasive, p + t, p)
+
+    best_target = max(our_creatures, key=_target_rank)
+    target_name = str(best_target.get("name") or f"[{best_target.get('instance_id')}]")
+    target_id = best_target.get("instance_id")
+
+    players = [p for p in (state.get("players") or []) if isinstance(p, dict)]
+    our_life = next(
+        (p.get("life_total") for p in players if p.get("is_local") or p.get("seat_id") == local), 20
+    )
+    opp_life = next(
+        (p.get("life_total") for p in players if not p.get("is_local") and p.get("seat_id") != local), 20
+    )
+    our_life = our_life if isinstance(our_life, int) and not isinstance(our_life, bool) else 20
+    opp_life = opp_life if isinstance(opp_life, int) and not isinstance(opp_life, bool) else 20
+
+    opp_creatures = [
+        c
+        for c in battlefield
+        if (
+            c.get("controller_seat_id") if c.get("controller_seat_id") is not None else c.get("owner_seat_id")
+        )
+        == opp_seat
+        and is_creature_now(c)
+        and not c.get("is_phased_out")
+    ]
+    opp_attacking_power = sum(
+        max(0, int(c.get("power") or 0)) for c in opp_creatures if c.get("is_attacking")
+    )
+    opp_board_power = sum(max(0, int(c.get("power") or 0)) for c in opp_creatures)
+    incoming_lethal_pressure = (opp_attacking_power >= our_life > 0) or (
+        opp_board_power >= our_life > 0 and len(opp_creatures) > 0
+    )
+
+    opp_hand = _opponent_hand_count(state)
+    opp_open = _resolved_opponent_open_mana(state, opp_hand)
+    if opp_open <= 0 or opp_hand <= 0:
+        interaction_prob = 0.0
+    else:
+        base_prob = 1.0 - (0.72 ** min(opp_hand, 5))
+        mana_factor = 0.65 if opp_open == 1 else 1.0
+        interaction_prob = round(min(0.85, base_prob * mana_factor), 3)
+
+    p_bonus = int(info["power_bonus"])
+    t_bonus = int(info["toughness_bonus"])
+    is_aura = bool(info["is_aura"])
+
+    our_attacking_power = sum(max(0, int(c.get("power") or 0)) for c in our_creatures if _can_attack_now(c))
+    our_total_power = max(our_attacking_power, sum(max(0, int(c.get("power") or 0)) for c in our_creatures))
+    before_clock = _turns_to_kill(opp_life, our_total_power)
+    after_clock = _turns_to_kill(opp_life, our_total_power + p_bonus)
+    clock_turns_saved = (
+        max(0, before_clock - after_clock) if before_clock is not None and after_clock is not None else 0
+    )
+
+    enchantment_synergy_count = 0
+    for perm in battlefield:
+        ctrl = (
+            perm.get("controller_seat_id")
+            if perm.get("controller_seat_id") is not None
+            else perm.get("owner_seat_id")
+        )
+        if ctrl != local or perm.get("is_phased_out"):
+            continue
+        ptext = str(perm.get("oracle_text") or "")
+        if ptext and _ENCHANTMENT_SYNERGY_RE.search(ptext):
+            if (
+                is_aura
+                or "enchantment" in str(card.get("type_line") or "").lower()
+                or "target" in ptext.lower()
+            ):
+                enchantment_synergy_count += 1
+
+    # Value components: proactive board/clock pressure vs reactive protection hold.
+    immediate_attack_dmg = (
+        1.6 * p_bonus if (our_turn and (in_main1 or in_combat) and _can_attack_now(best_target)) else 0.0
+    )
+    tapped_out_window = 2.2 if interaction_prob == 0.0 else 0.0
+    deferral_pressure = (
+        0.9 * min(max(0, prior_deferrals), 3)
+        + 0.4 * min(max(0, mana_unused_while_holding), 4)
+        + (0.8 if prior_deferrals >= 2 and not new_information_since_previous_deferral else 0.0)
+    )
+    proactive_value = round(
+        1.5 * p_bonus
+        + 0.8 * t_bonus
+        + immediate_attack_dmg
+        + 1.8 * min(clock_turns_saved, 2)
+        + 1.6 * min(enchantment_synergy_count, 2)
+        + (3.5 if incoming_lethal_pressure else 0.0)
+        + tapped_out_window
+        + deferral_pressure,
+        2,
+    )
+
+    best_pt = int(best_target.get("power") or 0) + int(best_target.get("toughness") or 0)
+    if interaction_prob == 0.0:
+        reactive_hold_value = 0.8
+    else:
+        sole_threat_bonus = 1.5 if len(our_creatures) == 1 else 0.5
+        high_value_target = 1.2 if best_pt >= 5 else 0.0
+        reactive_hold_value = round(
+            6.5 * interaction_prob + sole_threat_bonus + high_value_target,
+            2,
+        )
+
+    now_slot = (
+        TIMING_CAST_IN_RESPONSE
+        if opp_on_stack
+        else (
+            TIMING_CAST_AFTER_BLOCKS
+            if in_combat
+            else (
+                TIMING_CAST_NOW_PRECOMBAT
+                if (our_turn and in_main1)
+                else (TIMING_CAST_END_STEP if in_end else TIMING_CAST_NOW_MAIN)
+            )
+        )
+    )
+
+    alternatives: list[TimingAlternative] = []
+    if opp_on_stack:
+        alternatives.append(
+            TimingAlternative(
+                slot=TIMING_CAST_IN_RESPONSE,
+                legal_now=True,
+                score=round(proactive_value + 8.0, 2),
+                proactive_value=proactive_value,
+                reactive_hold_value=reactive_hold_value,
+                rationale="Opposing spell/ability is on the stack — casting in response captures full protection + persistent stats.",
+            )
+        )
+    if our_turn and in_main1:
+        alternatives.append(
+            TimingAlternative(
+                slot=TIMING_CAST_NOW_PRECOMBAT,
+                legal_now=True,
+                score=proactive_value,
+                proactive_value=proactive_value,
+                reactive_hold_value=reactive_hold_value,
+                rationale=(
+                    f"Add +{p_bonus}/+{t_bonus} to {target_name} before combat"
+                    + (" while opponent is tapped out" if interaction_prob == 0.0 else "")
+                    + (f" (speeds clock by {clock_turns_saved}t)" if clock_turns_saved else "")
+                    + "."
+                ),
+            )
+        )
+    elif in_combat:
+        combat_bonus = 2.5 if (incoming_lethal_pressure or opp_attacking_power > 0) else 1.2
+        alternatives.append(
+            TimingAlternative(
+                slot=TIMING_CAST_AFTER_BLOCKS,
+                legal_now=True,
+                score=round(proactive_value + combat_bonus, 2),
+                proactive_value=round(proactive_value + combat_bonus, 2),
+                reactive_hold_value=reactive_hold_value,
+                rationale=(
+                    f"Cast in combat on {target_name} for +{p_bonus}/+{t_bonus} "
+                    + (
+                        "against lethal combat pressure."
+                        if incoming_lethal_pressure
+                        else "for combat advantage + persistent stats."
+                    )
+                ),
+            )
+        )
+    elif in_end:
+        alternatives.append(
+            TimingAlternative(
+                slot=TIMING_CAST_END_STEP,
+                legal_now=True,
+                score=round(proactive_value + 0.6, 2),
+                proactive_value=proactive_value,
+                reactive_hold_value=reactive_hold_value,
+                rationale=f"Cast at end step on {target_name} to untap with +{p_bonus}/+{t_bonus} and open mana.",
+            )
+        )
+    else:
+        alternatives.append(
+            TimingAlternative(
+                slot=TIMING_CAST_NOW_MAIN,
+                legal_now=True,
+                score=proactive_value,
+                proactive_value=proactive_value,
+                reactive_hold_value=reactive_hold_value,
+                rationale=(
+                    f"Cast proactively on {target_name} (+{p_bonus}/+{t_bonus})"
+                    + (" while opponent has no open interaction" if interaction_prob == 0.0 else "")
+                    + (" under lethal pressure" if incoming_lethal_pressure else "")
+                    + "."
+                ),
+            )
+        )
+
+    if not in_combat:
+        alternatives.append(
+            TimingAlternative(
+                slot=TIMING_CAST_AFTER_BLOCKS,
+                legal_now=False,
+                score=round(proactive_value - 0.4 + (0.6 if interaction_prob > 0 else 0.0), 2),
+                proactive_value=proactive_value,
+                reactive_hold_value=reactive_hold_value,
+                rationale="Wait for declare blockers to ambush combat math while preserving protection flexibility.",
+            )
+        )
+    alternatives.append(
+        TimingAlternative(
+            slot=TIMING_HOLD_OPPONENT_TURN,
+            legal_now=True,
+            score=reactive_hold_value,
+            proactive_value=proactive_value,
+            reactive_hold_value=reactive_hold_value,
+            rationale=(
+                f"Hold for reactive protection (opp open mana={opp_open}, hand={opp_hand}, "
+                f"interaction_prob={interaction_prob:.2f})."
+            ),
+        )
+    )
+    alternatives.append(
+        TimingAlternative(
+            slot=TIMING_DEFER_NEXT_TURN,
+            legal_now=True,
+            score=round(max(0.0, reactive_hold_value - 0.5 - 0.5 * min(prior_deferrals, 3)), 2),
+            proactive_value=proactive_value,
+            reactive_hold_value=reactive_hold_value,
+            rationale="Defer past this cycle (risks unused mana and forgone persistent pressure).",
+        )
+    )
+
+    legal_now_alts = [alt for alt in alternatives if alt.legal_now]
+    best_alt = max(legal_now_alts, key=lambda alt: alt.score)
+    proactive_slots = {
+        TIMING_CAST_NOW_MAIN,
+        TIMING_CAST_NOW_PRECOMBAT,
+        TIMING_CAST_AFTER_BLOCKS,
+        TIMING_CAST_IN_RESPONSE,
+        TIMING_CAST_END_STEP,
+    }
+    proactive_favored = best_alt.slot in proactive_slots
+
+    metrics = DeferralMetrics(
+        number_of_meaningful_deferrals=max(0, int(prior_deferrals)),
+        mana_unused_while_holding=max(0, int(mana_unused_while_holding)),
+        estimated_pressure_forgone=max(0, int(estimated_pressure_forgone)),
+        new_information_since_previous_deferral=bool(new_information_since_previous_deferral),
+        opponent_interaction_probability=interaction_prob,
+        remaining_target_availability=len(our_creatures),
+    )
+
+    card_name = str(card.get("name") or "Flash buff")
+    summary = (
+        f"FLASH BUFF TIMING LATTICE ({card_name} on {target_name}, +{p_bonus}/+{t_bonus}"
+        f"{' Aura' if is_aura else ''}): recommended={best_alt.slot} "
+        f"(proactive={proactive_value:.1f} vs hold={reactive_hold_value:.1f}; "
+        f"opp_open_mana={opp_open}, opp_hand={opp_hand}, interaction_prob={interaction_prob:.2f}"
+        + (", incoming_lethal=True" if incoming_lethal_pressure else "")
+        + (f", clock_saved={clock_turns_saved}t" if clock_turns_saved else "")
+        + (f", enchant_synergy={enchantment_synergy_count}" if enchantment_synergy_count else "")
+        + (
+            f", prior_deferrals={metrics.number_of_meaningful_deferrals}, "
+            f"mana_unused={metrics.mana_unused_while_holding}, "
+            f"pressure_forgone={metrics.estimated_pressure_forgone}"
+            if metrics.number_of_meaningful_deferrals > 0
+            else ""
+        )
+        + f"). {best_alt.rationale}"
+    )
+    if now_slot in proactive_slots and proactive_favored and not in_main2:
+        summary += " Treat as a multi-role spell (persistent clock + enchantment/combat value + protection), not protection-only."
+
+    return FlashBuffTimingLattice(
+        card_name=card_name,
+        card_id=card.get("instance_id"),
+        target_name=target_name,
+        target_id=target_id,
+        power_bonus=p_bonus,
+        toughness_bonus=t_bonus,
+        is_persistent=True,
+        is_aura=is_aura,
+        grants_protection=bool(info["grants_protection"]),
+        opponent_open_mana=opp_open,
+        opponent_hand_count=opp_hand,
+        opponent_interaction_probability=interaction_prob,
+        incoming_lethal_pressure=incoming_lethal_pressure,
+        clock_turns_saved=clock_turns_saved,
+        enchantment_synergy_count=enchantment_synergy_count,
+        alternatives=tuple(alternatives),
+        recommended_slot=best_alt.slot,
+        proactive_favored=proactive_favored,
+        deferral_metrics=metrics,
+        summary=summary,
+    )
+
+
+def flash_buff_timing_notes(
+    state: dict,
+    *,
+    deferral_map: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    """Build structured timing-lattice prompt lines for flash protection/buff cards in hand."""
+    if not isinstance(state, dict):
+        return []
+    notes: list[str] = []
+    seen: set[str] = set()
+    for card in state.get("hand") or []:
+        if not isinstance(card, dict):
+            continue
+        name = str(card.get("name") or "")
+        key = name.casefold()
+        if not key or key in seen:
+            continue
+        def_info = (deferral_map or {}).get(key) or {}
+        lattice = evaluate_flash_buff_timing(
+            card,
+            state,
+            prior_deferrals=int(def_info.get("number_of_meaningful_deferrals") or 0),
+            mana_unused_while_holding=int(def_info.get("mana_unused_while_holding") or 0),
+            estimated_pressure_forgone=int(def_info.get("estimated_pressure_forgone") or 0),
+            new_information_since_previous_deferral=bool(
+                def_info.get("new_information_since_previous_deferral", True)
+            ),
+        )
+        if lattice is None:
+            continue
+        if lattice.proactive_favored or lattice.deferral_metrics.number_of_meaningful_deferrals >= 1:
+            seen.add(key)
+            notes.append(lattice.summary)
+    return notes
+
+
+# --- Symmetric sacrifice/discard equalizer facts (Balance-class) ------------
+
+_EQUALIZER_LAND_SAC_RE = re.compile(
+    r"\b(?:each player|players)\b[^.\n]{0,160}\blands?\b[^.\n]{0,160}\bsacrifices?\b",
+    re.IGNORECASE,
+)
+_EQUALIZER_CREATURE_SAC_RE = re.compile(
+    r"\b(?:each player|players)\b[^.\n]{0,160}\bcreatures?\b[^.\n]{0,160}\bsacrifices?\b"
+    r"|\bsacrifices?\s+creatures?\s+the same way\b"
+    r"|\bcreatures?\s+the same way\b",
+    re.IGNORECASE,
+)
+_EQUALIZER_HAND_DISCARD_RE = re.compile(
+    r"\b(?:each player|players)\b[^.\n]{0,160}\b(?:cards? in hand|hand)\b[^.\n]{0,160}\bdiscards?\b"
+    r"|\b(?:each player|players)\s+discards?\s+cards?\b[^.\n]{0,80}\bthe same way\b",
+    re.IGNORECASE,
+)
+_EQUALIZER_FEWEST_RE = re.compile(
+    r"\b(?:controls? the fewest|has the fewest|equal to the number of|controls? more|has more cards in hand)\b",
+    re.IGNORECASE,
+)
+_BOUNCE_EFFECT_RE = re.compile(
+    r"\breturn\b[^.\n]{0,80}\bto (?:their|its) owner(?:'s|s') hands?\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class EqualizerEffectFact:
+    """Authoritative mechanical fact for a symmetric sacrifice/discard equalizer spell."""
+
+    card_name: str
+    card_id: Any
+    zone: str
+    equalizes_lands: bool
+    equalizes_hand: bool
+    equalizes_creatures: bool
+    own_lands_sacrificed: int
+    opp_lands_sacrificed: int
+    own_cards_discarded: int
+    opp_cards_discarded: int
+    own_creatures_sacrificed: int
+    opp_creatures_sacrificed: int
+    bounces_permanents: bool
+    advisory: str
+
+
+def is_sacrifice_discard_equalizer(card: dict) -> bool:
+    """Whether ``card`` equalizes lands/creatures/hand via SACRIFICE/DISCARD (not bounce)."""
+    if not isinstance(card, dict):
+        return False
+    oracle = re.sub(r"\([^)]*\)", " ", re.sub(r"<[^>]*>", "", str(card.get("oracle_text") or "")))
+    if not oracle or _BOUNCE_EFFECT_RE.search(oracle):
+        return False
+    if not _EQUALIZER_FEWEST_RE.search(oracle):
+        return False
+    return bool(
+        _EQUALIZER_LAND_SAC_RE.search(oracle)
+        or _EQUALIZER_CREATURE_SAC_RE.search(oracle)
+        or _EQUALIZER_HAND_DISCARD_RE.search(oracle)
+    )
+
+
+def equalizer_effect_facts(state: dict) -> list[EqualizerEffectFact]:
+    """Compute verified sacrifice/discard outcomes for Balance-class equalizers in hand or on stack."""
+    if not isinstance(state, dict):
+        return []
+    local = _local_seat(state)
+    opp_seat = _opponent_seat(state)
+    if local is None:
+        return []
+
+    battlefield = [
+        c for c in (state.get("battlefield") or []) if isinstance(c, dict) and not c.get("is_phased_out")
+    ]
+
+    def _is_land(c: dict) -> bool:
+        return (
+            "CardType_Land" in (c.get("card_types") or ()) or "land" in str(c.get("type_line") or "").lower()
+        )
+
+    def _ctrl(c: dict) -> Any:
+        return (
+            c.get("controller_seat_id") if c.get("controller_seat_id") is not None else c.get("owner_seat_id")
+        )
+
+    own_lands = sum(1 for c in battlefield if _ctrl(c) == local and _is_land(c))
+    opp_lands = sum(1 for c in battlefield if _ctrl(c) == opp_seat and _is_land(c))
+    own_creatures = sum(1 for c in battlefield if _ctrl(c) == local and is_creature_now(c))
+    opp_creatures = sum(1 for c in battlefield if _ctrl(c) == opp_seat and is_creature_now(c))
+    own_hand_count = len([c for c in (state.get("hand") or []) if isinstance(c, dict)])
+    opp_hand_count = _opponent_hand_count(state)
+
+    facts: list[EqualizerEffectFact] = []
+    seen: set[tuple[str, str]] = set()
+    for zone_name in ("stack", "hand"):
+        for card in state.get(zone_name) or []:
+            if not isinstance(card, dict) or not is_sacrifice_discard_equalizer(card):
+                continue
+            name = str(card.get("name") or "Equalizer")
+            key = (zone_name, name.casefold())
+            if key in seen:
+                continue
+            seen.add(key)
+            oracle = re.sub(r"\([^)]*\)", " ", re.sub(r"<[^>]*>", "", str(card.get("oracle_text") or "")))
+            eq_lands = bool(_EQUALIZER_LAND_SAC_RE.search(oracle))
+            eq_creatures = bool(_EQUALIZER_CREATURE_SAC_RE.search(oracle))
+            eq_hand = bool(_EQUALIZER_HAND_DISCARD_RE.search(oracle))
+            # If cast from our hand, the equalizer itself leaves our hand before resolving.
+            eff_own_hand = max(0, own_hand_count - (1 if zone_name == "hand" else 0))
+
+            own_land_sac = max(0, own_lands - opp_lands) if eq_lands else 0
+            opp_land_sac = max(0, opp_lands - own_lands) if eq_lands else 0
+            own_cre_sac = max(0, own_creatures - opp_creatures) if eq_creatures else 0
+            opp_cre_sac = max(0, opp_creatures - own_creatures) if eq_creatures else 0
+            own_disc = max(0, eff_own_hand - opp_hand_count) if eq_hand else 0
+            opp_disc = max(0, opp_hand_count - eff_own_hand) if eq_hand else 0
+
+            parts: list[str] = []
+            if eq_lands:
+                parts.append(f"lands sacrificed: you {own_land_sac}, opp {opp_land_sac}")
+            if eq_hand:
+                parts.append(f"cards discarded: you {own_disc}, opp {opp_disc}")
+            if eq_creatures:
+                parts.append(f"creatures sacrificed: you {own_cre_sac}, opp {opp_cre_sac}")
+            detail = "; ".join(parts)
+            advisory = (
+                f"VERIFIED EFFECT FACT ({name}, in {zone_name}): {name} forces players to SACRIFICE "
+                f"excess permanents and/or DISCARD excess cards to the graveyard — it does NOT bounce "
+                f"or return anything to hand ({detail})."
+            )
+            facts.append(
+                EqualizerEffectFact(
+                    card_name=name,
+                    card_id=card.get("instance_id"),
+                    zone=zone_name,
+                    equalizes_lands=eq_lands,
+                    equalizes_hand=eq_hand,
+                    equalizes_creatures=eq_creatures,
+                    own_lands_sacrificed=own_land_sac,
+                    opp_lands_sacrificed=opp_land_sac,
+                    own_cards_discarded=own_disc,
+                    opp_cards_discarded=opp_disc,
+                    own_creatures_sacrificed=own_cre_sac,
+                    opp_creatures_sacrificed=opp_cre_sac,
+                    bounces_permanents=False,
+                    advisory=advisory,
+                )
+            )
+    return facts
+
+
+def equalizer_rules_note(state: dict) -> str:
+    """Authoritative rules note for Balance-class symmetric sacrifice/discard equalizers."""
+    return "\n".join(fact.advisory for fact in equalizer_effect_facts(state))
+
+
 def board_safety_advisories(state: dict) -> str:
-    """Aggregated non-blocking board/hand advisories (player protection, Dress Down-class, indestructible, open {1}{B})."""
+    """Aggregated non-blocking board/hand advisories (player protection, Dress Down-class, indestructible, open {1}{B}, equalizers)."""
     notes = [
         note
         for note in (
@@ -5907,6 +6674,7 @@ def board_safety_advisories(state: dict) -> str:
             temporary_etb_suppression_note(state),
             destroy_etb_indestructible_note(state),
             draw_punisher_warning_note(state),
+            equalizer_rules_note(state),
         )
         if note
     ]

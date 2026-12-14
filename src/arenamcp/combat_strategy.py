@@ -1974,10 +1974,16 @@ def losing_attack_prompt(state: dict, context: dict) -> str:
                 [
                     "The defending player chooses blockers. Do not assume they accept your preferred trade.",
                     *(f"- Attacker [{iid}]: {reason}" for iid, reason in losing.items()),
-                    "Reassess for a different attacker group or planeswalker recipient; these are not legality restrictions.",
+                    "Reassess for a different attacker group or planeswalker recipient; these are not legality restrictions. "
+                    "Verified strictly dominated attacks (0 damage through, attacker dies, blocker survives, no trigger/trick/lethal) "
+                    "are enforced by the combat verifier.",
                 ]
             )
         )
+        consequences = evaluate_attack_candidates(state, identities)
+        contract_text = format_combat_consequence_contract(consequences)
+        if contract_text:
+            blocks.append(contract_text)
     rules = _attacker_rules_notes(state, identities)
     if rules:
         blocks.append(rules)
@@ -5156,3 +5162,568 @@ def post_blockers_debuff_patience_advisory(state: dict) -> str:
         "activations until after Declare Blockers so you preserve information and pair debuffs "
         "with combat blocks."
     )
+
+
+# --- Structured combat candidate consequence contract ----------------------
+
+INCOMPLETE_MECHANICAL_COVERAGE = "INCOMPLETE_MECHANICAL_COVERAGE"
+
+_UNMODELLED_LOCAL_COMBAT_RE = re.compile(
+    r"\b(?:banding|bushido\s+\d+|flanking|rampage\s+\d+|provoke|dethrone|melee|"
+    r"annihilator\s+\d+|afflict\s+\d+|enlist|training|mentor|battle cry|ninjutsu)\b"
+    r"|\bassigns? combat damage equal to its toughness\b",
+    re.IGNORECASE,
+)
+_UNMODELLED_GLOBAL_COMBAT_RE = re.compile(
+    r"\bprevent all combat damage\b"
+    r"|\bdouble that damage\b"
+    r"|\bcombat damage\b[^.\n]{0,60}\binstead\b"
+    r"|\beach creature assigns combat damage equal to its toughness\b",
+    re.IGNORECASE,
+)
+_CANDIDATE_ATTACK_TRIGGER_RE = re.compile(
+    r"\bwhenever\b[^.\n]{0,50}\battacks?\b|\bwhenever you attack\b"
+    r"|\b(?:exalted|mobilize\s+(?:\d+|x)|myriad|boast|battalion|raid|firebending\s+\d+)\b",
+    re.IGNORECASE,
+)
+_CANDIDATE_DEATH_TRIGGER_RE = re.compile(
+    r"\bwhen(?:ever)?\b[^.\n]{0,40}\bdies\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class CombatProofScope:
+    """Bounded proof scope for deterministic visible-board combat verification."""
+
+    visible_board_complete: bool
+    hidden_interaction_modeled: bool = False
+    unsupported_effects: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        return self.visible_board_complete and not self.unsupported_effects
+
+
+@dataclass(frozen=True)
+class AttackCandidateConsequence:
+    """Verified visible-board consequence summary for an attack candidate."""
+
+    attacker_ids: tuple[int, ...]
+    attacker_names: tuple[str, ...]
+    min_damage_visible_board: int
+    max_damage_visible_board: int
+    opponent_can_block: bool
+    attacker_dies_on_best_block: bool
+    opponent_blocker_survives: bool
+    best_blockers: tuple[str, ...]
+    relevant_attack_triggers: tuple[str, ...]
+    relevant_death_triggers: tuple[str, ...]
+    is_strictly_dominated: bool
+    domination_reason: str
+    verified_lethal_visible_board: bool
+    proof_scope: CombatProofScope
+
+
+@dataclass(frozen=True)
+class BlockCandidateConsequence:
+    """Verified visible-board consequence summary for a defending block plan."""
+
+    assignments: dict[int, int]
+    damage_through: int
+    net_life_lost: int
+    defending_player_dies: bool
+    attackers_killed: tuple[str, ...]
+    blockers_lost: tuple[str, ...]
+    is_strictly_dominated: bool
+    domination_reason: str
+    survival_assignments: dict[int, int]
+    survival_explanation: str
+    proof_scope: CombatProofScope
+
+
+def combat_proof_scope(state: dict, attackers: list[dict], blockers: list[dict]) -> CombatProofScope:
+    """Verify whether visible-board combat resolution has complete mechanical coverage."""
+    unsupported: list[str] = []
+    visible_complete = True
+    for card in (*attackers, *blockers):
+        if not isinstance(card, dict):
+            visible_complete = False
+            continue
+        name = str(card.get("name") or f"[{card.get('instance_id')}]")
+        if not _is_int(card.get("power")) or not _is_int(card.get("toughness")):
+            visible_complete = False
+            unsupported.append(f"unknown_stats:{name}")
+        rules = _rules_text(card)
+        if rules and (
+            _UNMODELLED_LOCAL_COMBAT_RE.search(rules) or _UNMODELLED_GLOBAL_COMBAT_RE.search(rules)
+        ):
+            unsupported.append(f"unmodelled_combat:{name}")
+    for card in state.get("battlefield") or []:
+        if not isinstance(card, dict) or card.get("is_phased_out"):
+            continue
+        if card in attackers or card in blockers:
+            continue
+        rules = _rules_text(card)
+        if rules and _UNMODELLED_GLOBAL_COMBAT_RE.search(rules):
+            name = str(card.get("name") or f"[{card.get('instance_id')}]")
+            unsupported.append(f"unmodelled_board_effect:{name}")
+    if not visible_complete or unsupported:
+        deduped = (INCOMPLETE_MECHANICAL_COVERAGE, *dict.fromkeys(unsupported))
+        return CombatProofScope(
+            visible_board_complete=visible_complete,
+            hidden_interaction_modeled=False,
+            unsupported_effects=deduped,
+        )
+    return CombatProofScope(
+        visible_board_complete=True,
+        hidden_interaction_modeled=False,
+        unsupported_effects=(),
+    )
+
+
+def _relevant_triggers(card: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract visible attack and death trigger labels on a creature."""
+    name = str(card.get("name") or f"[{card.get('instance_id')}]")
+    rules = _rules_text(card)
+    atk_triggers: list[str] = []
+    death_triggers: list[str] = []
+    if rules and _CANDIDATE_ATTACK_TRIGGER_RE.search(rules):
+        atk_triggers.append(f"{name}: attack trigger")
+    if swing_of(card) != (0, 0) or (rules and _CANDIDATE_DEATH_TRIGGER_RE.search(rules)):
+        death_triggers.append(f"{name}: death trigger")
+    return tuple(atk_triggers), tuple(death_triggers)
+
+
+_OPP_CANT_LOSE_RE = re.compile(
+    r"\byou can(?:'t|not) lose the game\b"
+    r"|\byour opponents can(?:'t|not) win the game\b"
+    r"|\byour life total can(?:'t|not) change\b"
+    r"|\bplayers can(?:'t|not) lose the game\b"
+    r"|\bplayers can(?:'t|not) win the game\b",
+    re.IGNORECASE,
+)
+_SELF_CANT_WIN_RE = re.compile(
+    r"\byou can(?:'t|not) win the game\b"
+    r"|\byour opponents can(?:'t|not) lose the game\b"
+    r"|\bplayers can(?:'t|not) lose the game\b"
+    r"|\bplayers can(?:'t|not) win the game\b",
+    re.IGNORECASE,
+)
+
+
+def _opponent_has_player_protection(state: dict) -> bool:
+    """Whether the defending opponent currently has visible player protection."""
+    try:
+        from arenamcp.combat_protection import protected_player_combat_warning
+
+        return bool(protected_player_combat_warning(state))
+    except Exception:
+        return False
+
+
+def _opponent_cannot_lose_to_damage(state: dict, local_seat: Any, opponent_seat: Any) -> bool:
+    """Whether a visible permanent or emblem prevents the opponent from losing to combat damage."""
+    for zone_name in ("battlefield", "command", "emblems"):
+        for card in state.get(zone_name) or []:
+            if not isinstance(card, dict) or card.get("is_phased_out"):
+                continue
+            rules = _rules_text(card).replace("’", "'")
+            if not rules:
+                continue
+            ctrl = _controller(card)
+            if ctrl == opponent_seat and _OPP_CANT_LOSE_RE.search(rules):
+                return True
+            if ctrl == local_seat and _SELF_CANT_WIN_RE.search(rules):
+                return True
+    return False
+
+
+def _enriched_combat_battlefield(state: dict) -> list[dict]:
+    """Return a non-mutating copy of battlefield annotated with unblockable, death swings, and attached keywords."""
+    battlefield = [dict(c) for c in (state.get("battlefield") or []) if isinstance(c, dict)]
+    if not battlefield:
+        return []
+    annotate_cant_be_blocked(battlefield)
+    annotate_death_swings(battlefield)
+    creatures = with_attached_keywords([c for c in battlefield if is_creature_now(c)], battlefield)
+    by_id = {c.get("instance_id"): c for c in creatures if c.get("instance_id") is not None}
+    return [by_id.get(c.get("instance_id"), c) for c in battlefield]
+
+
+def _player_legal_attacker_ids(
+    state: dict, candidate_ids: list[int], opponent_seat: Any, pending: dict | None = None
+) -> list[int]:
+    """Filter candidate attacker IDs to those allowed to target ``opponent_seat`` when recipients are specified."""
+    raw_entries = [
+        *(attack_candidates(state) or []),
+        *(attack_candidates(state, pending) or [] if pending else []),
+    ]
+    restricted_disallow: set[int] = set()
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("attackerInstanceId")
+        if not str(raw_id or "").isdigit():
+            continue
+        iid = int(raw_id)
+        recipients = entry.get("legalDamageRecipients")
+        if not isinstance(recipients, list) or not recipients:
+            continue
+        can_hit_player = False
+        for rec in recipients:
+            try:
+                kind, target_id = recipient_key(rec)
+            except (TypeError, ValueError):
+                continue
+            if kind == "player" and target_id == opponent_seat:
+                can_hit_player = True
+                break
+        if not can_hit_player:
+            restricted_disallow.add(iid)
+    if not restricted_disallow:
+        return list(candidate_ids)
+    return [iid for iid in candidate_ids if iid not in restricted_disallow]
+
+
+def evaluate_attack_candidates(
+    state: dict,
+    candidate_ids: list[int],
+    pending: dict | None = None,
+    *,
+    attacker_targets: dict | None = None,
+) -> list[AttackCandidateConsequence]:
+    """Compute verified visible-board consequences for each eligible attacker."""
+    players = state.get("players") or []
+    local = next((p for p in players if p.get("is_local")), None)
+    opponent = next((p for p in players if not p.get("is_local")), None)
+    if local is None or opponent is None or not candidate_ids:
+        return []
+    battlefield = _enriched_combat_battlefield(state)
+    enriched_state = {**state, "battlefield": battlefield}
+    cards = {c.get("instance_id"): c for c in battlefield}
+    attackers = [
+        cards[iid]
+        for iid in candidate_ids
+        if iid in cards and _controller(cards[iid]) == local.get("seat_id")
+    ]
+    if not attackers:
+        return []
+    blockers = _eligible_blockers(enriched_state, opponent.get("seat_id"))
+    opp_life = opponent.get("life_total")
+    opp_life = opp_life if _is_int(opp_life) else 20
+    opp_protected = _opponent_has_player_protection(enriched_state) or _opponent_cannot_lose_to_damage(
+        enriched_state, local.get("seat_id"), opponent.get("seat_id")
+    )
+
+    full_scope = combat_proof_scope(enriched_state, attackers, blockers)
+    losing = (
+        losing_attackers(
+            enriched_state,
+            [int(a["instance_id"]) for a in attackers],
+            pending=pending,
+            attacker_targets=attacker_targets,
+        )
+        if full_scope.complete
+        else {}
+    )
+
+    results: list[AttackCandidateConsequence] = []
+    for card in attackers:
+        iid = int(card["instance_id"])
+        name = str(card.get("name") or f"[{iid}]")
+        card_scope = combat_proof_scope(enriched_state, [card], blockers)
+        atk_triggers, death_triggers = _relevant_triggers(card)
+        if not card_scope.visible_board_complete:
+            results.append(
+                AttackCandidateConsequence(
+                    attacker_ids=(iid,),
+                    attacker_names=(name,),
+                    min_damage_visible_board=0,
+                    max_damage_visible_board=0,
+                    opponent_can_block=bool(blockers),
+                    attacker_dies_on_best_block=False,
+                    opponent_blocker_survives=False,
+                    best_blockers=(),
+                    relevant_attack_triggers=atk_triggers,
+                    relevant_death_triggers=death_triggers,
+                    is_strictly_dominated=False,
+                    domination_reason="",
+                    verified_lethal_visible_board=False,
+                    proof_scope=card_scope,
+                )
+            )
+            continue
+
+        ping = _attack_ping_damage(card)
+        max_dmg = max(0, _resolve_attacker(card, []).damage_through) + ping
+        legal_single_blockers = [b for b in blockers if _can_block(card, b)]
+        if _has(card, "menace"):
+            can_block = len(legal_single_blockers) >= 2
+        else:
+            can_block = bool(legal_single_blockers)
+
+        chosen_blockers: list[dict] = []
+        if can_block:
+            answering = _answer_groups(card, blockers, battlefield=battlefield, strategy_text="")
+            if answering:
+                chosen_blockers = list(answering[0])
+            else:
+                plan = optimal_blocks([card], blockers, opp_life)
+                if plan is not None and plan.assignments:
+                    chosen_blockers = [
+                        b for b in blockers if plan.assignments.get(int(b.get("instance_id") or 0)) == iid
+                    ]
+                elif legal_single_blockers:
+                    chosen_blockers = (
+                        legal_single_blockers[:2] if _has(card, "menace") else [legal_single_blockers[0]]
+                    )
+
+        outcome = _resolve_attacker(card, chosen_blockers)
+        min_dmg = max(0, outcome.damage_through) + ping
+        atk_dies = bool(outcome.attacker_died)
+        blk_survives = bool(chosen_blockers) and not outcome.blockers_died
+        blocker_names = tuple(
+            f"{b.get('name') or 'Blocker'} {b.get('power')}/{b.get('toughness')}" for b in chosen_blockers
+        )
+        reason = losing.get(iid, "")
+        strictly_dominated = bool(
+            card_scope.complete
+            and full_scope.complete
+            and iid in losing
+            and can_block
+            and min_dmg == 0
+            and atk_dies
+            and blk_survives
+            and not atk_triggers
+            and not death_triggers
+        )
+        solo_lethal = bool(
+            card_scope.complete
+            and not opp_protected
+            and opp_life > 0
+            and (min_dmg - outcome.blocker_life_gained) >= opp_life
+        )
+        results.append(
+            AttackCandidateConsequence(
+                attacker_ids=(iid,),
+                attacker_names=(name,),
+                min_damage_visible_board=min_dmg,
+                max_damage_visible_board=max_dmg,
+                opponent_can_block=can_block,
+                attacker_dies_on_best_block=atk_dies,
+                opponent_blocker_survives=blk_survives,
+                best_blockers=blocker_names,
+                relevant_attack_triggers=atk_triggers,
+                relevant_death_triggers=death_triggers,
+                is_strictly_dominated=strictly_dominated,
+                domination_reason=reason if strictly_dominated else "",
+                verified_lethal_visible_board=solo_lethal,
+                proof_scope=card_scope,
+            )
+        )
+    return results
+
+
+def verified_lethal_attack_group(
+    state: dict,
+    candidate_ids: list[int],
+    pending: dict | None = None,
+) -> AttackCandidateConsequence | None:
+    """Return a group-level consequence when the eligible attackers have verified visible-board lethal."""
+    players = state.get("players") or []
+    local = next((p for p in players if p.get("is_local")), None)
+    opponent = next((p for p in players if not p.get("is_local")), None)
+    if local is None or opponent is None or not candidate_ids:
+        return None
+    local_seat, opp_seat = local.get("seat_id"), opponent.get("seat_id")
+    if _opponent_has_player_protection(state) or _opponent_cannot_lose_to_damage(state, local_seat, opp_seat):
+        return None
+    opp_life = opponent.get("life_total")
+    our_life = local.get("life_total")
+    if not _is_int(opp_life) or opp_life <= 0:
+        return None
+
+    legal_player_ids = _player_legal_attacker_ids(state, candidate_ids, opp_seat, pending=pending)
+    if not legal_player_ids:
+        return None
+
+    battlefield = _enriched_combat_battlefield(state)
+    enriched_state = {**state, "battlefield": battlefield}
+    cards = {c.get("instance_id"): c for c in battlefield}
+    attackers = [
+        cards[iid] for iid in legal_player_ids if iid in cards and _controller(cards[iid]) == local_seat
+    ]
+    if not attackers:
+        return None
+
+    from arenamcp.attack_tax import AttackBudget
+
+    if AttackBudget(enriched_state).player_payment(attackers) is None:
+        return None
+
+    blockers = _eligible_blockers(enriched_state, opp_seat)
+    scope = combat_proof_scope(enriched_state, attackers, blockers)
+    if not scope.complete:
+        return None
+    pings = sum(_attack_ping_damage(a) for a in attackers)
+    opp_plan = optimal_blocks(
+        attackers, blockers, opp_life, defender=loss_state(enriched_state, opponent=True)
+    )
+    if blockers:
+        # Never treat a heuristic greedy fallback or truncated block search as a verified lethal proof.
+        if opp_plan is None or not opp_plan.exhaustive or opp_plan.evaluated <= 0:
+            return None
+    if opp_plan is None:
+        min_net = sum(max(0, _resolve_attacker(a, []).damage_through) for a in attackers) + pings
+        our_death_drain = 0
+        opp_loses_hit = False
+    else:
+        min_net = opp_plan.net_life_lost + pings
+        our_death_drain = max(0, -opp_plan.attacker_death_life)
+        opp_loses_hit = bool(opp_plan.player_loses)
+    if _is_int(our_life) and our_death_drain >= our_life:
+        return None  # opposing death triggers would kill us simultaneously
+    if not opp_loses_hit and min_net < opp_life:
+        return None
+    max_dmg = sum(max(0, _resolve_attacker(a, []).damage_through) for a in attackers) + pings
+    atk_ids = tuple(int(a["instance_id"]) for a in attackers)
+    atk_names = tuple(str(a.get("name") or f"[{a['instance_id']}]") for a in attackers)
+    return AttackCandidateConsequence(
+        attacker_ids=atk_ids,
+        attacker_names=atk_names,
+        min_damage_visible_board=max(0, min_net),
+        max_damage_visible_board=max_dmg,
+        opponent_can_block=bool(blockers),
+        attacker_dies_on_best_block=bool(opp_plan and opp_plan.attackers_killed_ids),
+        opponent_blocker_survives=bool(
+            opp_plan and len(opp_plan.blockers_lost_ids) < len(opp_plan.assignments)
+        ),
+        best_blockers=(),
+        relevant_attack_triggers=(),
+        relevant_death_triggers=(),
+        is_strictly_dominated=False,
+        domination_reason="",
+        verified_lethal_visible_board=True,
+        proof_scope=scope,
+    )
+
+
+def evaluate_block_candidates(
+    state: dict,
+    attackers: list[dict],
+    blockers: list[dict],
+    life: int,
+    *,
+    planned: dict[int, int] | None = None,
+    allowed: dict[int, set[int]] | None = None,
+) -> BlockCandidateConsequence:
+    """Evaluate a defending block plan against verified visible-board survival."""
+    battlefield = _enriched_combat_battlefield(state)
+    enriched_state = {**state, "battlefield": battlefield}
+    enriched_by_id = {c.get("instance_id"): c for c in battlefield if c.get("instance_id") is not None}
+    eff_attackers = [enriched_by_id.get(a.get("instance_id"), a) for a in attackers]
+    eff_blockers = [enriched_by_id.get(b.get("instance_id"), b) for b in blockers]
+
+    scope = combat_proof_scope(enriched_state, eff_attackers, eff_blockers)
+    assigned = dict(planned or {})
+    by_id = {c.get("instance_id"): c for c in (*eff_attackers, *eff_blockers) if isinstance(c, dict)}
+    through = 0
+    blocker_gain = 0
+    death_drain = 0
+    hit_loss = False
+    alternate = loss_state(enriched_state)
+    killed_atks: list[str] = []
+    lost_blks: list[str] = []
+    for atk in eff_attackers:
+        aid = atk.get("instance_id")
+        blk_list = [by_id[bid] for bid, target in assigned.items() if target == aid and bid in by_id]
+        outcome = _resolve_attacker(atk, blk_list)
+        hit_loss |= outcome.player_loses
+        alternate = alternate.hit(outcome.poison_given, outcome.cards_milled)
+        through += outcome.damage_through
+        blocker_gain += outcome.blocker_life_gained
+        blocking_delta, _ = combat_solver._death_life(atk, outcome)
+        death_drain -= blocking_delta
+        if outcome.attacker_died:
+            killed_atks.append(str(atk.get("name") or f"[{aid}]"))
+        for dead in outcome.blockers_died:
+            lost_blks.append(str(dead.get("name") or f"[{dead.get('instance_id')}]"))
+    net_loss = through + death_drain - blocker_gain
+    dies = bool(hit_loss or alternate.lost or alternate.draw_loses or net_loss >= life)
+
+    survival_assignments: dict[int, int] = {}
+    survival_explanation = ""
+    strictly_dominated = False
+    domination_reason = ""
+    if scope.complete and dies and eff_blockers:
+        survival = optimal_blocks(
+            eff_attackers,
+            eff_blockers,
+            life,
+            blocker_allowed_attackers=allowed or None,
+            defender=loss_state(enriched_state),
+        )
+        if (
+            survival is not None
+            and survival.assignments
+            and not survival.player_loses
+            and not survival.draw_loss_pending
+            and survival.net_life_lost < life
+        ):
+            survival_assignments = dict(survival.assignments)
+            survival_explanation = survival.explanation
+            strictly_dominated = True
+            domination_reason = (
+                f"Planned blocks lose the game ({net_loss} net damage at {life} life) "
+                f"while a verified legal block survives ({survival.explanation})"
+            )
+
+    return BlockCandidateConsequence(
+        assignments=assigned,
+        damage_through=through,
+        net_life_lost=net_loss,
+        defending_player_dies=dies,
+        attackers_killed=tuple(killed_atks),
+        blockers_lost=tuple(lost_blks),
+        is_strictly_dominated=strictly_dominated,
+        domination_reason=domination_reason,
+        survival_assignments=survival_assignments,
+        survival_explanation=survival_explanation,
+        proof_scope=scope,
+    )
+
+
+def format_combat_consequence_contract(
+    consequences: list[AttackCandidateConsequence],
+    *,
+    group_lethal: AttackCandidateConsequence | None = None,
+) -> str:
+    """Format verified combat candidate consequences for prompt grounding."""
+    lines: list[str] = []
+    if group_lethal is not None and group_lethal.verified_lethal_visible_board:
+        names = ", ".join(group_lethal.attacker_names)
+        lines.append(
+            f"- VERIFIED LETHAL LINE ({names}): min_damage={group_lethal.min_damage_visible_board} "
+            f"through best blocks (proof_scope=COMPLETE)."
+        )
+    for item in consequences:
+        if not item.is_strictly_dominated and item.proof_scope.complete:
+            continue
+        names = ", ".join(item.attacker_names)
+        ids = ",".join(str(i) for i in item.attacker_ids)
+        if not item.proof_scope.complete:
+            lines.append(
+                f"- {names} [id:{ids}]: proof_scope={INCOMPLETE_MECHANICAL_COVERAGE} "
+                f"({', '.join(item.proof_scope.unsupported_effects[1:3])}) — advisory only."
+            )
+            continue
+        blockers_str = ", ".join(item.best_blockers) or "untapped blocker"
+        lines.append(
+            f"- {names} [id:{ids}]: min_dmg={item.min_damage_visible_board}, "
+            f"max_dmg={item.max_damage_visible_board}, best_block={blockers_str}, "
+            "attacker_dies=True, blocker_survives=True, strictly_dominated=True (VERIFIED)."
+        )
+    if not lines:
+        return ""
+    return "\nCOMBAT CANDIDATE CONSEQUENCES (VERIFIED VISIBLE BOARD):\n" + "\n".join(lines)

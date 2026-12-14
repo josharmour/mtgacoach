@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 from typing import Any
 
 # Behaviors whose expiry costs us: the rope (Arena acts for us) or the game.
@@ -267,7 +268,176 @@ def decision_seconds_remaining(
     return rope if remaining is None else min(rope, remaining)
 
 
-def model_deadline(state: dict[str, Any], *, reserve_s: float = 5.0) -> float | None:
+# Default protected reserves (seconds) when building an end-to-end decision budget.
+# Their sum matches model_deadline's default reserve_s (5.0s) so existing clock
+# cutoffs stay aligned while every stage shares one monotonic deadline.
+DEFAULT_EXECUTION_RESERVE_S = 2.0
+DEFAULT_RECONCILIATION_RESERVE_S = 1.5
+DEFAULT_SAFETY_MARGIN_S = 1.5
+DEFAULT_TOTAL_RESERVE_S = (
+    DEFAULT_EXECUTION_RESERVE_S + DEFAULT_RECONCILIATION_RESERVE_S + DEFAULT_SAFETY_MARGIN_S
+)
+DEFAULT_FALLBACK_BUDGET_S = 20.0
+
+
+@dataclass(frozen=True)
+class DecisionBudget:
+    """Single monotonic deadline budget shared across all stages of one decision.
+
+    Created once when an actionable request is established, then passed through
+    state reconciliation, search/prompt preparation, model calls, rechecks, and
+    submission so earlier stages deduct from the same budget and never consume
+    the protected execution reserve.
+    """
+
+    request_id: str
+    observed_at: float
+    hard_deadline: float
+    execution_reserve: float
+    soft_deadline: float
+    reconciliation_reserve: float = DEFAULT_RECONCILIATION_RESERVE_S
+    safety_margin: float = DEFAULT_SAFETY_MARGIN_S
+    clock_known: bool = False
+
+    def remaining(self, now: float | None = None) -> float:
+        """Total seconds remaining until the hard deadline."""
+        current = time.monotonic() if now is None else now
+        return max(0.0, self.hard_deadline - current)
+
+    def planning_remaining(self, now: float | None = None) -> float:
+        """Usable seconds remaining for optional search/model inference before the soft cutoff."""
+        current = time.monotonic() if now is None else now
+        return max(0.0, self.soft_deadline - current)
+
+    def elapsed(self, now: float | None = None) -> float:
+        """Seconds elapsed since this decision request was first observed."""
+        current = time.monotonic() if now is None else now
+        return max(0.0, current - self.observed_at)
+
+    def expired(self, now: float | None = None) -> bool:
+        """True once the hard deadline has elapsed."""
+        return self.remaining(now) <= 0.0
+
+    def planning_expired(self, now: float | None = None) -> bool:
+        """True once optional search/inference must yield to preserve execution reserve."""
+        return self.planning_remaining(now) <= 0.0
+
+    def reconciliation_timeout(self, max_wait: float, now: float | None = None) -> float:
+        """Max seconds state reconciliation may wait without consuming the execution reserve."""
+        current = time.monotonic() if now is None else now
+        cap = max(0.0, float(max_wait))
+        protected = max(0.0, self.execution_reserve) + (
+            max(0.0, self.safety_margin) if self.clock_known else 0.0
+        )
+        available = max(0.0, self.hard_deadline - protected - current)
+        return min(cap, available)
+
+    def model_timeout(self, cap_s: float, now: float | None = None) -> float:
+        """Seconds available for a model call capped by both ``cap_s`` and ``soft_deadline``."""
+        return max(0.0, min(max(0.0, float(cap_s)), self.planning_remaining(now)))
+
+    def tighten_from_state(
+        self,
+        state: dict[str, Any],
+        *,
+        now_wall: float | None = None,
+        now_mono: float | None = None,
+    ) -> DecisionBudget:
+        """Update with a fresher clock reading without relaxing an already-known deadline."""
+        wall = time.time() if now_wall is None else now_wall
+        mono = time.monotonic() if now_mono is None else now_mono
+        remaining = decision_seconds_remaining(state, now=wall, not_before=wall - 3.0)
+        if remaining is None:
+            return self
+        total_reserve = (
+            max(0.0, self.execution_reserve)
+            + max(0.0, self.reconciliation_reserve)
+            + max(0.0, self.safety_margin)
+        )
+        candidate_hard = mono + max(0.0, remaining)
+        candidate_soft = mono + max(0.0, remaining - total_reserve)
+        if self.clock_known:
+            hard = min(self.hard_deadline, candidate_hard)
+            soft = min(self.soft_deadline, candidate_soft, hard)
+        else:
+            hard = candidate_hard
+            soft = min(candidate_soft, hard)
+        return DecisionBudget(
+            request_id=self.request_id,
+            observed_at=self.observed_at,
+            hard_deadline=hard,
+            execution_reserve=self.execution_reserve,
+            soft_deadline=soft,
+            reconciliation_reserve=self.reconciliation_reserve,
+            safety_margin=self.safety_margin,
+            clock_known=True,
+        )
+
+    def snapshot(self, now: float | None = None) -> dict[str, Any]:
+        """Structured stage-timing metrics for diagnostics and telemetry."""
+        current = time.monotonic() if now is None else now
+        return {
+            "request_id": self.request_id,
+            "clock_known": self.clock_known,
+            "elapsed_ms": round(self.elapsed(current) * 1000.0, 1),
+            "remaining_s": round(self.remaining(current), 3),
+            "planning_remaining_s": round(self.planning_remaining(current), 3),
+            "execution_reserve_s": round(self.execution_reserve, 3),
+        }
+
+
+def build_decision_budget(
+    state: dict[str, Any] | None,
+    *,
+    request_id: str = "",
+    fallback_budget_s: float = DEFAULT_FALLBACK_BUDGET_S,
+    execution_reserve: float = DEFAULT_EXECUTION_RESERVE_S,
+    reconciliation_reserve: float = DEFAULT_RECONCILIATION_RESERVE_S,
+    safety_margin: float = DEFAULT_SAFETY_MARGIN_S,
+    now_wall: float | None = None,
+    now_mono: float | None = None,
+) -> DecisionBudget:
+    """Create a single end-to-end ``DecisionBudget`` for an actionable decision request."""
+    wall = time.time() if now_wall is None else now_wall
+    mono = time.monotonic() if now_mono is None else now_mono
+    exec_res = max(0.0, float(execution_reserve))
+    recon_res = max(0.0, float(reconciliation_reserve))
+    safety = max(0.0, float(safety_margin))
+    remaining = (
+        decision_seconds_remaining(state, now=wall, not_before=wall - 3.0)
+        if isinstance(state, dict)
+        else None
+    )
+    if remaining is not None:
+        total_reserve = exec_res + recon_res + safety
+        hard = mono + max(0.0, remaining)
+        soft = mono + max(0.0, remaining - total_reserve)
+        return DecisionBudget(
+            request_id=str(request_id or ""),
+            observed_at=mono,
+            hard_deadline=hard,
+            execution_reserve=exec_res,
+            soft_deadline=min(soft, hard),
+            reconciliation_reserve=recon_res,
+            safety_margin=safety,
+            clock_known=True,
+        )
+    fallback = max(0.0, float(fallback_budget_s))
+    hard = mono + fallback
+    soft = mono + max(0.0, fallback - exec_res)
+    return DecisionBudget(
+        request_id=str(request_id or ""),
+        observed_at=mono,
+        hard_deadline=hard,
+        execution_reserve=exec_res,
+        soft_deadline=min(soft, hard),
+        reconciliation_reserve=recon_res,
+        safety_margin=safety,
+        clock_known=False,
+    )
+
+
+def model_deadline(state: dict[str, Any], *, reserve_s: float = DEFAULT_TOTAL_RESERVE_S) -> float | None:
     """Monotonic deadline leaving time for the existing safe default/submission."""
     now = time.time()
     remaining = decision_seconds_remaining(state, now=now, not_before=now - 3.0)

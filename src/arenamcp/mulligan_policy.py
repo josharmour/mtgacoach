@@ -2276,3 +2276,106 @@ def bottom_reasoning_conflict(
         return [], f"Reasoning explicitly protects/keeps {chosen_name}; refusing contradicted bottom pick."
 
     return None
+
+
+def counterfactual_mulligan_profile(
+    cards: list[dict[str, Any]],
+    *,
+    mulligan_count: int = 0,
+    on_play: bool = True,
+) -> dict[str, Any]:
+    """Extract structured counterfactual opening-hand metrics for keep-vs-redraw scoring.
+
+    Uses the shared ``hand_card()`` parser so pip availability, early turn
+    castability, carrier-dependent spells, landcycling, and mana development are
+    represented consistently between heuristic guidance and learned evaluators.
+    """
+    parsed = [hand_card(c) for c in (cards or ()) if isinstance(c, dict)]
+    lands = [c for c in parsed if c.is_land]
+    spells = [c for c in parsed if not c.is_land]
+
+    land_colors: set[str] = set()
+    for land in lands:
+        land_colors.update(land.produces)
+
+    total_pips = 0
+    covered_pips = 0
+    color_screw_spells = 0
+    t1_castable = 0
+    t2_castable = 0
+    t3_castable = 0
+    t4_castable = 0
+    carrier_spells = 0
+    early_carriers = 0
+    mana_developers = 0
+    landcyclers = 0
+    reactive_permanents = 0
+    starts_on_bf = 0
+
+    n_lands = len(lands)
+    for sp in spells:
+        if sp.makes_mana_or_finds_land:
+            mana_developers += 1
+        if sp.landcycling is not None:
+            landcyclers += 1
+        if sp.needs_carrier:
+            carrier_spells += 1
+        if sp.makes_carrier and sp.mana_value <= 2:
+            early_carriers += 1
+        if sp.is_reactive_permanent:
+            reactive_permanents += 1
+        if sp.starts_on_battlefield:
+            starts_on_bf += 1
+
+        cost_options = sp.alt_costs or ((sp.mana_value, sp.pips),)
+        best_mv = min(mv for mv, _ in cost_options)
+        # Measure pip coverage on primary cost
+        spell_screwed = False
+        for pip_set in sp.pips:
+            total_pips += 1
+            if pip_set & land_colors:
+                covered_pips += 1
+            else:
+                spell_screwed = True
+        if spell_screwed:
+            color_screw_spells += 1
+
+        can_pay_colors = any(all(bool(p & land_colors) for p in pips) for _, pips in cost_options)
+        if n_lands >= 1 and can_pay_colors:
+            if best_mv <= 1:
+                t1_castable += 1
+            if best_mv <= 2 and n_lands >= min(2, max(1, best_mv)):
+                t2_castable += 1
+            if best_mv <= 3 and n_lands >= min(3, max(1, best_mv)):
+                t3_castable += 1
+            if best_mv <= 4 and n_lands >= min(4, max(1, best_mv)):
+                t4_castable += 1
+
+    pip_coverage = (covered_pips / total_pips) if total_pips > 0 else 1.0
+    kept_size = max(1, min(len(parsed) or 7, 7 - max(0, int(mulligan_count))))
+    stranded_carrier = carrier_spells > 0 and early_carriers == 0
+    names = [sp.name.casefold() for sp in spells if sp.name]
+    duplicate_nonlands = len(names) - len(set(names))
+
+    return {
+        "mulligan_count": max(0, int(mulligan_count)),
+        "kept_hand_size": kept_size,
+        "on_play": bool(on_play),
+        "land_count": n_lands,
+        "spell_count": len(spells),
+        "colored_sources": len(land_colors),
+        "color_pip_coverage_ratio": round(pip_coverage, 4),
+        "color_screw_spells": color_screw_spells,
+        "t1_castable_count": t1_castable,
+        "t2_castable_count": t2_castable,
+        "t3_castable_count": t3_castable,
+        "t4_castable_count": t4_castable,
+        "mana_developer_count": mana_developers,
+        "landcycling_count": landcyclers,
+        "carrier_dependent_spell_count": carrier_spells,
+        "early_carrier_count": early_carriers,
+        "stranded_carrier_spell": stranded_carrier,
+        "reactive_permanent_count": reactive_permanents,
+        "starts_on_battlefield_count": starts_on_bf,
+        "duplicate_nonland_count": duplicate_nonlands,
+    }

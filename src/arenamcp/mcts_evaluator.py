@@ -1313,3 +1313,60 @@ class MCTSEvaluator:
         payload.line_branches = branches
         payload._lines_source = search
         return payload
+
+
+def score_branches_with_evaluator(
+    payload: MCTSTreePayload,
+    state_snapshot: dict[str, Any],
+    evaluator: Any,
+    *,
+    play_or_draw: str = "unknown",
+    archetype: str = "",
+) -> dict[str, Any]:
+    """Optionally rescore candidate branches with an external calibrated value evaluator.
+
+    Accepts any object exposing ``predict_action_value(snapshot, branch_dict, ...)``
+    or ``predict_value(snapshot, ...)`` (or a plain callable). Returns candidate
+    score mapping, top-two ambiguity margin, and value spread without mutating
+    heuristic branch tags unless the caller applies the returned scores.
+    """
+    active_branches = list(payload.line_branches) or list(payload.branches)
+    scores: dict[str, float] = {}
+    root_val = payload.root_win_probability
+
+    if hasattr(evaluator, "predict_value"):
+        try:
+            root_val = float(
+                evaluator.predict_value(state_snapshot, play_or_draw=play_or_draw, archetype=archetype)
+            )
+        except Exception:
+            root_val = payload.root_win_probability
+
+    for branch in active_branches:
+        b_dict = branch.to_dict()
+        score: float
+        if hasattr(evaluator, "predict_action_value"):
+            score = float(
+                evaluator.predict_action_value(
+                    state_snapshot,
+                    b_dict,
+                    play_or_draw=play_or_draw,
+                    archetype=archetype,
+                )
+            )
+        elif callable(evaluator):
+            score = float(evaluator(state_snapshot, b_dict))
+        else:
+            score = float(branch.win_probability)
+        scores[branch.action] = round(max(0.0, min(1.0, score)), 5)
+
+    ordered = sorted(scores.items(), key=lambda kv: -kv[1])
+    top_margin = round(ordered[0][1] - ordered[1][1], 5) if len(ordered) >= 2 else 1.0
+    spread = round(ordered[0][1] - ordered[-1][1], 5) if len(ordered) >= 2 else 0.0
+    return {
+        "root_value": round(max(0.0, min(1.0, root_val)), 5),
+        "branch_scores": scores,
+        "ranked_actions": [action for action, _ in ordered],
+        "top_margin": top_margin,
+        "score_spread": spread,
+    }

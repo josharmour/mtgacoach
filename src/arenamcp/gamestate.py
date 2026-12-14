@@ -18,6 +18,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from arenamcp.card_db import is_unknown_card_name
@@ -77,6 +78,95 @@ if TYPE_CHECKING:
     from arenamcp.match_validator import MatchRecording
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ZoneEvidence:
+    """Source and completeness provenance for a single logical game zone."""
+
+    source: str
+    observed_state_id: int | None
+    complete: bool
+    freshness_ms: int
+    inferred: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "observed_state_id": self.observed_state_id,
+            "complete": self.complete,
+            "freshness_ms": self.freshness_ms,
+            "inferred": self.inferred,
+        }
+
+
+def summarize_state_reliability(snapshot: dict[str, Any] | None) -> dict[str, Any]:
+    """Derive planner-facing reliability flags from snapshot provenance metadata.
+
+    Accepts either a raw/enriched ``GameState`` snapshot carrying
+    ``zone_evidence`` + ``state_provenance`` or a legacy snapshot carrying only
+    ``hand_coverage`` / ``_log_summarized_at_gsid``.
+    """
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    prov = snap.get("state_provenance") if isinstance(snap.get("state_provenance"), dict) else {}
+    ze = snap.get("zone_evidence") if isinstance(snap.get("zone_evidence"), dict) else {}
+    hand_ev = ze.get("hand") if isinstance(ze.get("hand"), dict) else {}
+    bf_ev = ze.get("battlefield") if isinstance(ze.get("battlefield"), dict) else {}
+    stack_ev = ze.get("stack") if isinstance(ze.get("stack"), dict) else {}
+
+    if "complete" in hand_ev:
+        hand_complete = bool(hand_ev.get("complete"))
+    elif "hand_complete" in prov:
+        hand_complete = bool(prov.get("hand_complete"))
+    else:
+        hand_complete = bool((snap.get("hand_coverage") or {}).get("complete", False))
+
+    if "complete" in bf_ev:
+        battlefield_complete = bool(bf_ev.get("complete"))
+    elif "battlefield_complete" in prov:
+        battlefield_complete = bool(prov.get("battlefield_complete"))
+    else:
+        battlefield_complete = False
+
+    if "stack_order_known" in prov:
+        stack_order_known = bool(prov.get("stack_order_known"))
+    elif "complete" in stack_ev:
+        stack_order_known = bool(stack_ev.get("complete"))
+    else:
+        stack_order_known = False
+
+    if "has_legal_request" in prov:
+        has_legal_request = bool(prov.get("has_legal_request"))
+    else:
+        has_legal_request = bool(
+            snap.get("pending_decision") or snap.get("legal_actions") or snap.get("legal_actions_raw")
+        )
+
+    if "summarized_active" in prov:
+        summarized_active = bool(prov.get("summarized_active"))
+    else:
+        summarized_at = snap.get("_log_summarized_at_gsid", -1)
+        summarized_active = isinstance(summarized_at, int) and summarized_at >= 0
+
+    observed_state_id = prov.get("observed_state_id")
+    if observed_state_id is None:
+        raw_gsid = snap.get("_log_game_state_id", 0)
+        observed_state_id = raw_gsid if isinstance(raw_gsid, int) and raw_gsid > 0 else None
+
+    return {
+        "source": str(prov.get("source") or "unobserved"),
+        "observed_state_id": observed_state_id,
+        "hand_complete": hand_complete,
+        "battlefield_complete": battlefield_complete,
+        "stack_order_known": stack_order_known,
+        "has_legal_request": has_legal_request,
+        "summarized_active": summarized_active,
+        "suppress_no_outs_claim": not hand_complete or not battlefield_complete,
+        "suppress_irreversible_conclusions": not battlefield_complete or summarized_active,
+        "avoid_stack_sequencing_claims": not stack_order_known,
+        "advisory_only": not has_legal_request,
+    }
+
 
 __all__ = [
     "MATCH_STATE_MAX_AGE",
@@ -319,8 +409,20 @@ class GameState(_GameStateAnnotationsMixin):
         "match_id": None,
         # gameInfo.gameNumber: 1, 2, 3 in a best-of-three (they share match_id)
         "game_number": None,
+        "log_game_state_id": 0,
         "log_summarized_at_gsid": -1,
         "_hand_invalidated_by_summary": False,
+        "_battlefield_invalidated_by_summary": False,
+        "_stack_invalidated_by_summary": False,
+        "_graveyard_invalidated_by_summary": False,
+        "_exile_invalidated_by_summary": False,
+        "_library_invalidated_by_summary": False,
+        # Per-zone provenance metadata keyed by zone_id
+        "_zone_provenance_meta": dict,
+        "_last_state_source": "unobserved",
+        "_last_state_observed_mono": None,
+        "_last_full_state_id": None,
+        "_last_full_state_mono": None,
         "opponent_name": "",
         "player_names": dict,
         "_player_names_match_id": None,
@@ -1319,6 +1421,20 @@ class GameState(_GameStateAnnotationsMixin):
                     for card in checkpoint.get("sideboard_cards", [])
                     if _coerce_int(card, 0)
                 ]
+                now_mono = time.monotonic()
+                self._last_state_source = "checkpoint_restored"
+                self._last_state_observed_mono = now_mono
+                raw_gsid = getattr(self, "log_game_state_id", 0)
+                restored_gsid = raw_gsid if isinstance(raw_gsid, int) and raw_gsid > 0 else None
+                self._zone_provenance_meta = {
+                    z.zone_id: {
+                        "source": "checkpoint_restored",
+                        "observed_state_id": restored_gsid,
+                        "observed_mono": now_mono,
+                        "inferred": not bool(z.object_ids_known),
+                    }
+                    for z in self.zones.values()
+                }
 
                 self.publish_snapshot()
             logger.info(
@@ -1827,6 +1943,208 @@ class GameState(_GameStateAnnotationsMixin):
         complete = count is not None and len(known) == count
         return {"complete": complete, "known_count": len(known), "total_count": count}
 
+    def _summarize_zone_group_meta_locked(
+        self,
+        zones: list[Zone],
+        *,
+        now_mono: float,
+        invalidated_by_summary: bool = False,
+    ) -> tuple[str, int | None, int, bool]:
+        """Aggregate source, observed_state_id, freshness_ms, and inferred flag across matching zones."""
+        meta_map = getattr(self, "_zone_provenance_meta", {}) or {}
+        best_meta: dict[str, Any] | None = None
+        any_inferred = False
+        any_summarized = False
+        for z in zones:
+            zmeta = meta_map.get(z.zone_id)
+            if not isinstance(zmeta, dict):
+                continue
+            if zmeta.get("inferred"):
+                any_inferred = True
+            if zmeta.get("source") == "gre_summarized":
+                any_summarized = True
+            if best_meta is None:
+                best_meta = zmeta
+            else:
+                prev_mono = best_meta.get("observed_mono")
+                cur_mono = zmeta.get("observed_mono")
+                if isinstance(cur_mono, (int, float)) and (
+                    not isinstance(prev_mono, (int, float)) or cur_mono >= prev_mono
+                ):
+                    best_meta = zmeta
+
+        eff_summarized = bool(invalidated_by_summary or any_summarized)
+        if best_meta is None:
+            source = "gre_summarized" if eff_summarized else "unobserved"
+            obs_gsid = (
+                self.log_game_state_id
+                if eff_summarized and getattr(self, "log_game_state_id", 0) > 0
+                else None
+            )
+            obs_mono = getattr(self, "_last_state_observed_mono", None) if eff_summarized else None
+        else:
+            source = "gre_summarized" if eff_summarized else str(best_meta.get("source") or "unobserved")
+            raw_gsid = best_meta.get("observed_state_id")
+            obs_gsid = raw_gsid if isinstance(raw_gsid, int) and raw_gsid > 0 else None
+            obs_mono = best_meta.get("observed_mono")
+
+        freshness_ms = (
+            max(0, int((now_mono - float(obs_mono)) * 1000)) if isinstance(obs_mono, (int, float)) else -1
+        )
+        return source, obs_gsid, freshness_ms, any_inferred
+
+    def _build_zone_evidence_locked(self, now_mono: float | None = None) -> dict[str, ZoneEvidence]:
+        """Compute per-zone source and completeness evidence under ``self._state_lock``."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        local_seat = self.local_seat_id
+        opponent_seat = self.opponent_seat_id
+
+        hand_zones = [
+            z
+            for z in self.zones.values()
+            if z.zone_type == ZoneType.HAND and local_seat is not None and z.owner_seat_id == local_seat
+        ]
+        opp_hand_zones = [
+            z
+            for z in self.zones.values()
+            if z.zone_type == ZoneType.HAND and opponent_seat is not None and z.owner_seat_id == opponent_seat
+        ]
+        bf_zones = [z for z in self.zones.values() if z.zone_type == ZoneType.BATTLEFIELD]
+        stack_zones = [z for z in self.zones.values() if z.zone_type == ZoneType.STACK]
+        gy_zones = [z for z in self.zones.values() if z.zone_type == ZoneType.GRAVEYARD]
+        exile_zones = [z for z in self.zones.values() if z.zone_type == ZoneType.EXILE]
+        cmd_zones = [z for z in self.zones.values() if z.zone_type == ZoneType.COMMAND]
+        lib_zones = [
+            z
+            for z in self.zones.values()
+            if z.zone_type == ZoneType.LIBRARY and local_seat is not None and z.owner_seat_id == local_seat
+        ]
+        opp_lib_zones = [
+            z
+            for z in self.zones.values()
+            if z.zone_type == ZoneType.LIBRARY
+            and opponent_seat is not None
+            and z.owner_seat_id == opponent_seat
+        ]
+
+        hand_cov = self._hand_coverage_locked()
+        hand_inv = bool(getattr(self, "_hand_invalidated_by_summary", False))
+        bf_inv = bool(getattr(self, "_battlefield_invalidated_by_summary", False))
+        stack_inv = bool(getattr(self, "_stack_invalidated_by_summary", False))
+        gy_inv = bool(getattr(self, "_graveyard_invalidated_by_summary", False))
+        exile_inv = bool(getattr(self, "_exile_invalidated_by_summary", False))
+        lib_inv = bool(getattr(self, "_library_invalidated_by_summary", False))
+
+        # Local hand
+        h_src, h_gsid, h_fresh, h_meta_inf = self._summarize_zone_group_meta_locked(
+            hand_zones, now_mono=now, invalidated_by_summary=hand_inv
+        )
+        h_complete = bool(hand_cov.get("complete")) and not hand_inv and h_src != "gre_summarized"
+        h_inferred = (not h_complete) and (int(hand_cov.get("known_count") or 0) > 0 or h_meta_inf)
+
+        def _public_zone_evidence(
+            zones: list[Zone],
+            objects_present: int,
+            *,
+            invalidated: bool,
+        ) -> ZoneEvidence:
+            src, gsid, fresh, meta_inf = self._summarize_zone_group_meta_locked(
+                zones, now_mono=now, invalidated_by_summary=invalidated
+            )
+            ids_known = bool(zones) and all(z.object_ids_known for z in zones)
+            missing_objs = any(iid not in self.game_objects for z in zones for iid in z.object_instance_ids)
+            zone_summarized = invalidated or src == "gre_summarized"
+            complete = ids_known and not missing_objs and not zone_summarized
+            inferred = (not ids_known and objects_present > 0) or missing_objs or (not complete and meta_inf)
+            return ZoneEvidence(
+                source=src,
+                observed_state_id=gsid,
+                complete=complete,
+                freshness_ms=fresh,
+                inferred=inferred,
+            )
+
+        bf_ev = _public_zone_evidence(bf_zones, len(self.battlefield), invalidated=bf_inv)
+        stack_ev = _public_zone_evidence(stack_zones, len(self.stack), invalidated=stack_inv)
+        gy_ev = _public_zone_evidence(gy_zones, len(self.graveyard), invalidated=gy_inv)
+        exile_ev = _public_zone_evidence(
+            exile_zones, len(self.get_objects_in_zone(ZoneType.EXILE)), invalidated=exile_inv
+        )
+        cmd_ev = _public_zone_evidence(cmd_zones, len(self.command), invalidated=False)
+
+        # Local library (card identities hidden unless empty or all revealed)
+        l_src, l_gsid, l_fresh, _l_meta_inf = self._summarize_zone_group_meta_locked(
+            lib_zones, now_mono=now, invalidated_by_summary=lib_inv
+        )
+        lib_count = self.get_zone_card_count(ZoneType.LIBRARY, local_seat) if local_seat else None
+        lib_visible = len(self.get_objects_in_zone(ZoneType.LIBRARY, local_seat)) if local_seat else 0
+        lib_complete = (
+            lib_count is not None
+            and not lib_inv
+            and l_src != "gre_summarized"
+            and (lib_count == 0 or lib_visible >= lib_count)
+        )
+
+        # Opponent hand (hidden unless empty or all cards revealed)
+        oh_src, oh_gsid, oh_fresh, _oh_meta_inf = self._summarize_zone_group_meta_locked(
+            opp_hand_zones, now_mono=now, invalidated_by_summary=False
+        )
+        opp_hand_count = self._opponent_hand_count_locked(opponent_seat)
+        opp_revealed = len(self._revealed_in_opponent_hand_locked(opponent_seat))
+        opp_hand_complete = (
+            opp_hand_count is not None
+            and oh_src != "gre_summarized"
+            and (opp_hand_count == 0 or opp_revealed >= opp_hand_count)
+        )
+
+        # Opponent library
+        ol_src, ol_gsid, ol_fresh, _ol_meta_inf = self._summarize_zone_group_meta_locked(
+            opp_lib_zones, now_mono=now, invalidated_by_summary=lib_inv
+        )
+        opp_lib_count = self.get_zone_card_count(ZoneType.LIBRARY, opponent_seat) if opponent_seat else None
+        opp_lib_complete = opp_lib_count == 0 and not lib_inv and ol_src != "gre_summarized"
+
+        return {
+            "hand": ZoneEvidence(
+                source=h_src,
+                observed_state_id=h_gsid,
+                complete=h_complete,
+                freshness_ms=h_fresh,
+                inferred=h_inferred,
+            ),
+            "battlefield": bf_ev,
+            "stack": stack_ev,
+            "graveyard": gy_ev,
+            "exile": exile_ev,
+            "command": cmd_ev,
+            "library": ZoneEvidence(
+                source=l_src,
+                observed_state_id=l_gsid,
+                complete=lib_complete,
+                freshness_ms=l_fresh,
+                inferred=False,
+            ),
+            "opponent_hand": ZoneEvidence(
+                source=oh_src,
+                observed_state_id=oh_gsid,
+                complete=opp_hand_complete,
+                freshness_ms=oh_fresh,
+                inferred=False,
+            ),
+            "opponent_library": ZoneEvidence(
+                source=ol_src,
+                observed_state_id=ol_gsid,
+                complete=opp_lib_complete,
+                freshness_ms=ol_fresh,
+                inferred=False,
+            ),
+        }
+
+    def get_zone_evidence(self) -> dict[str, ZoneEvidence]:
+        """Return typed per-zone ``ZoneEvidence`` provenance for the current state."""
+        with self._state_lock:
+            return self._build_zone_evidence_locked()
+
     def _build_raw_snapshot_locked(self) -> dict:
         """Build a complete serializable snapshot from mutable state.
 
@@ -1847,6 +2165,37 @@ class GameState(_GameStateAnnotationsMixin):
         revealed = {}
         for seat_id, grp_ids in self.revealed_cards.items():
             revealed[seat_id] = list(grp_ids)
+
+        now_mono = time.monotonic()
+        zone_evidence_objs = self._build_zone_evidence_locked(now_mono=now_mono)
+        zone_evidence = {name: ev.to_dict() for name, ev in zone_evidence_objs.items()}
+        state_obs_mono = getattr(self, "_last_state_observed_mono", None)
+        state_freshness_ms = (
+            max(0, int((now_mono - float(state_obs_mono)) * 1000))
+            if isinstance(state_obs_mono, (int, float))
+            else -1
+        )
+        log_gsid = getattr(self, "log_game_state_id", 0)
+        summarized_gsid = getattr(self, "log_summarized_at_gsid", -1)
+        state_provenance = {
+            "source": str(getattr(self, "_last_state_source", "unobserved") or "unobserved"),
+            "observed_state_id": log_gsid if isinstance(log_gsid, int) and log_gsid > 0 else None,
+            "last_full_state_id": getattr(self, "_last_full_state_id", None),
+            "summarized_at_state_id": (
+                summarized_gsid if isinstance(summarized_gsid, int) and summarized_gsid >= 0 else None
+            ),
+            "summarized_active": isinstance(summarized_gsid, int) and summarized_gsid >= 0,
+            "freshness_ms": state_freshness_ms,
+            "hand_complete": zone_evidence_objs["hand"].complete,
+            "battlefield_complete": zone_evidence_objs["battlefield"].complete,
+            "stack_order_known": zone_evidence_objs["stack"].complete,
+            "has_legal_request": bool(self.pending_decision or self.legal_actions or self.legal_actions_raw),
+            "zones_complete": bool(
+                zone_evidence_objs["hand"].complete
+                and zone_evidence_objs["battlefield"].complete
+                and zone_evidence_objs["stack"].complete
+            ),
+        }
 
         return {
             "match_id": self.match_id,
@@ -1895,6 +2244,8 @@ class GameState(_GameStateAnnotationsMixin):
                 ),
             },
             "hand_coverage": self._hand_coverage_locked(),
+            "zone_evidence": zone_evidence,
+            "state_provenance": state_provenance,
             "pending_decision": self.pending_decision,
             "_log_game_state_id": getattr(self, "log_game_state_id", 0),
             "_log_summarized_at_gsid": getattr(self, "log_summarized_at_gsid", -1),
@@ -1947,7 +2298,7 @@ class GameState(_GameStateAnnotationsMixin):
             if self.designations
             else {},
             "dungeon_status": dict(self.dungeon_status) if self.dungeon_status else {},
-            "timer_state": dict(self.timer_state) if self.timer_state else {},
+            "timer_state": copy.deepcopy(self.timer_state) if self.timer_state else {},
             "game_engine_busy": self.engine_busy_until > time.time(),
             "engine_busy": copy.deepcopy(self.engine_busy_flags) if self.engine_busy_flags else {},
             # Everything kept (50): mana activations crowd the window, and the
@@ -2106,6 +2457,18 @@ class GameState(_GameStateAnnotationsMixin):
             return "User"
         return "Unknown"
 
+    def _set_local_seat_id_locked(self, seat_id: int, source: int = 2) -> bool:
+        """Update local_seat_id under ``self._state_lock`` without publishing."""
+        if source >= self._seat_source:
+            changed = self.local_seat_id != seat_id or self._seat_source != source
+            self.local_seat_id = seat_id
+            self._seat_source = source
+            source_name = self.get_seat_source_name()
+            logger.info(f"Set local_seat_id to {seat_id} (Source: {source_name})")
+            return changed
+        logger.info(f"Ignored seat update to {seat_id} (Source {source} < Current {self._seat_source})")
+        return False
+
     def set_local_seat_id(self, seat_id: int, source: int = 2) -> None:
         """Explicitly set the local player's seat ID if source priority allows.
 
@@ -2119,15 +2482,7 @@ class GameState(_GameStateAnnotationsMixin):
             source: Priority level (default 2=System).
         """
         with self._state_lock:
-            if source >= self._seat_source:
-                self.local_seat_id = seat_id
-                self._seat_source = source
-                source_name = self.get_seat_source_name()
-                logger.info(f"Set local_seat_id to {seat_id} (Source: {source_name})")
-            else:
-                logger.info(
-                    f"Ignored seat update to {seat_id} (Source {source} < Current {self._seat_source})"
-                )
+            self._set_local_seat_id_locked(seat_id, source=source)
             self._published_snapshot = self._build_raw_snapshot_locked()
 
     def reset_local_player(self, force: bool = False) -> None:
@@ -2214,6 +2569,17 @@ class GameState(_GameStateAnnotationsMixin):
                     and iid not in target_zone.object_instance_ids
                 ):
                     target_zone.object_instance_ids.append(iid)
+                    zmeta = self._zone_provenance_meta.setdefault(target_zone.zone_id, {})
+                    zmeta.setdefault(
+                        "source", str(getattr(self, "_last_state_source", "gre_diff") or "gre_diff")
+                    )
+                    zmeta["observed_state_id"] = (
+                        self.log_game_state_id
+                        if getattr(self, "log_game_state_id", 0) > 0
+                        else zmeta.get("observed_state_id")
+                    )
+                    zmeta["observed_mono"] = time.monotonic()
+                    zmeta["inferred"] = True
             else:
                 for hand_zone in local_hand_zones.values():
                     if not hand_zone.object_ids_known and iid in hand_zone.object_instance_ids:
@@ -2460,135 +2826,160 @@ class GameState(_GameStateAnnotationsMixin):
             message: The GameStateMessage dict from parsed log event.
         """
         with self._state_lock:
-            msg_type = message.get("type", "Unknown")
-            logger.debug(f"Processing GameStateMessage type: {msg_type}")
-
-            # Between BO3 games, late sideboard diffs can restore the previous
-            # turn after IntermissionReq reset us. Arena starts the next game
-            # with a full pregame board whose turnInfo omits turnNumber. Clear
-            # the old game *before* applying that board and its opening draw.
-            info = message.get("gameInfo") or {}
-            if (
-                msg_type == "GameStateType_Full"
-                and info.get("stage") == "GameStage_Start"
-                and self.turn_info.turn_number > 0
-            ):
-                match_id = info.get("matchID") or info.get("matchId")
-                same_room = match_id and self.match_id in (None, match_id)
-                self.reset(keep_room=bool(same_room))
-
-            # Newest gameStateId this log has applied: lets the tactical coach tell when
-            # the bridge's live request is ahead of the board it would plan on.
-            gsid = message.get("gameStateId")
-            if isinstance(gsid, int) and gsid > getattr(self, "log_game_state_id", 0):
-                self.log_game_state_id = gsid
-
-            # A subsequent full frame restores authoritative ground truth across
-            # zones, clearing any superseded summarized-log marker.
-            if msg_type == "GameStateType_Full" and getattr(self, "log_summarized_at_gsid", -1) >= 0:
-                if (
-                    info.get("stage") == "GameStage_Start"
-                    or (isinstance(gsid, int) and gsid > self.log_summarized_at_gsid)
-                    or (gsid is None and bool(message.get("zones")))
-                ):
-                    self.log_summarized_at_gsid = -1
-                    self._hand_invalidated_by_summary = False
-
-            # Update turn info FIRST so that zone updates use the correct turn number
-            turn_info = message.get("turnInfo")
-            if turn_info:
-                self._update_turn_info(turn_info)
-
-            # Update game objects
-            game_objects = _ensure_dict_list(message.get("gameObjects", []))
-            for obj_data in game_objects:
-                self._update_game_object(obj_data)
-
-            # Update zones
-            zones = _ensure_dict_list(message.get("zones", []))
-            is_full_state = msg_type == "GameStateType_Full"
-            for zone_data in zones:
-                self._update_zone(zone_data, is_full=is_full_state)
-
-            # When local hand membership is unconfirmed, surface any objects
-            # explicitly placed into the local hand zone without claiming full
-            # hand membership is known.
-            if game_objects and self.local_seat_id is not None:
-                self._reconcile_local_hand_objects_locked(game_objects)
-
-            # Update players
-            players = _ensure_dict_list(message.get("players", []))
-            players = self._reconcile_terminal_life(players, message.get("annotations", []))
-            for player_data in players:
-                self._update_player(player_data)
-
-            # ConnectResp often omits commanderGrpIds. Learn physical cards
-            # from our command zone once, retaining their identity after they
-            # move to the stack/battlefield. Emblems and abilities also live
-            # here, but are not commanders or part of the submitted deck.
-            if self.local_seat_id is not None:
-                for card in self.command:
-                    if (
-                        card.owner_seat_id == self.local_seat_id
-                        and card.object_kind in (GameObjectKind.CARD, GameObjectKind.UNKNOWN)
-                        and card.grp_id > 4
-                        and card.grp_id not in self.commander_grp_ids
-                    ):
-                        self.commander_grp_ids.append(card.grp_id)
-                if self._connection_deck_metadata is not None:
-                    self._connection_deck_metadata["commander_grp_ids"] = list(self.commander_grp_ids)
-
-            # Process gameInfo after players so team/status data is available.
-            game_info = message.get("gameInfo")
-            metadata = self._connection_deck_metadata
-            if metadata and metadata.get("match_id") is None:
-                observed_match = (game_info or {}).get("matchID") or (game_info or {}).get("matchId")
-                if observed_match:
-                    metadata["match_id"] = observed_match
-                # Gameplay consumed this connection. Without an explicit ID,
-                # retain its deck for this game but never carry it speculatively
-                # across a later match boundary.
-                metadata["unbound"] = False
-            if game_info:
-                self._process_game_info(game_info)
-
-            # Process annotations (damage, counters, zone transfers, reveals, etc.)
-            player_abilities_dirty = self._prepare_player_abilities_for_message(message)
-            annotations = _ensure_list(message.get("annotations", []))
-            if annotations:
-                self._process_annotations(annotations)
-                self._record_observer_facts(annotations)
-            persistent_annotations = _ensure_list(message.get("persistentAnnotations", []))
-            self._track_attachments(message, persistent_annotations)
-            if persistent_annotations:
-                self._process_annotations(persistent_annotations)
-            if player_abilities_dirty:
-                self._sync_player_abilities_locked()
-
-            # Ensure lands_played is correct even when Arena omits player data.
-            # After the annotations: their PlayLand zone transfer is what marks a
-            # land entered_via_play_land, and the GSM that plays a land never
-            # carries player data. Run before them, the drop counted one GSM
-            # late (2026-10-19 T6, match abde2a07: the line search planned a
-            # second Mountain with the land already played).
-            self._infer_lands_played()
-
-            # Clear untap step flag after processing all objects in this message
-            self._in_untap_step = False
-
-            # MEMORY OPTIMIZATION: Periodically clean up stale objects
-            # Objects can accumulate when tokens die or cards are exiled from exile
-            if len(self.game_objects) > 200:  # Only cleanup when dict gets large
-                self._cleanup_stale_objects()
-
-            # After the annotations, which may still name a deleted object (ResolutionComplete).
-            self._apply_deleted_instance_ids(message)
-            self._update_draw_inventory(message)
-
-            # #112: a Room door's promised token may have arrived with this message.
-            self._refresh_room_door_facts()
-
+            self._apply_message_locked(message)
             self._published_snapshot = self._build_raw_snapshot_locked()
+
+    def _apply_message_locked(self, message: dict) -> None:
+        """Apply a GameStateMessage payload under ``self._state_lock`` without publishing."""
+        msg_type = message.get("type", "Unknown")
+        logger.debug(f"Processing GameStateMessage type: {msg_type}")
+
+        # Between BO3 games, late sideboard diffs can restore the previous
+        # turn after IntermissionReq reset us. Arena starts the next game
+        # with a full pregame board whose turnInfo omits turnNumber. Clear
+        # the old game *before* applying that board and its opening draw.
+        info = message.get("gameInfo") or {}
+        if (
+            msg_type == "GameStateType_Full"
+            and info.get("stage") == "GameStage_Start"
+            and self.turn_info.turn_number > 0
+        ):
+            match_id = info.get("matchID") or info.get("matchId")
+            same_room = match_id and self.match_id in (None, match_id)
+            self.reset(keep_room=bool(same_room))
+
+        # Newest gameStateId this log has applied.
+        now_mono = time.monotonic()
+        is_full_state = msg_type == "GameStateType_Full"
+        frame_source = "gre_full" if is_full_state else "gre_diff"
+        gsid = message.get("gameStateId")
+        if isinstance(gsid, int) and gsid > getattr(self, "log_game_state_id", 0):
+            self.log_game_state_id = gsid
+        frame_gsid = (
+            gsid
+            if isinstance(gsid, int) and gsid > 0
+            else (self.log_game_state_id if getattr(self, "log_game_state_id", 0) > 0 else None)
+        )
+        self._last_state_source = frame_source
+        self._last_state_observed_mono = now_mono
+        if is_full_state:
+            self._last_full_state_id = frame_gsid
+            self._last_full_state_mono = now_mono
+
+        # A subsequent full frame restores authoritative ground truth across
+        # zones, clearing any superseded summarized-log marker.
+        if is_full_state and getattr(self, "log_summarized_at_gsid", -1) >= 0:
+            if (
+                info.get("stage") == "GameStage_Start"
+                or (isinstance(gsid, int) and gsid > self.log_summarized_at_gsid)
+                or (gsid is None and bool(message.get("zones")))
+            ):
+                self.log_summarized_at_gsid = -1
+                self._hand_invalidated_by_summary = False
+                self._battlefield_invalidated_by_summary = False
+                self._stack_invalidated_by_summary = False
+                self._graveyard_invalidated_by_summary = False
+                self._exile_invalidated_by_summary = False
+                self._library_invalidated_by_summary = False
+
+        # Update turn info FIRST so that zone updates use the correct turn number
+        turn_info = message.get("turnInfo")
+        if turn_info:
+            self._update_turn_info(turn_info)
+
+        # Update game objects
+        game_objects = _ensure_dict_list(message.get("gameObjects", []))
+        for obj_data in game_objects:
+            self._update_game_object(obj_data)
+
+        # Update zones
+        zones = _ensure_dict_list(message.get("zones", []))
+        for zone_data in zones:
+            self._update_zone(
+                zone_data,
+                is_full=is_full_state,
+                source=frame_source,
+                observed_state_id=frame_gsid,
+                observed_mono=now_mono,
+            )
+
+        # When local hand membership is unconfirmed, surface any objects
+        # explicitly placed into the local hand zone without claiming full
+        # hand membership is known.
+        if game_objects and self.local_seat_id is not None:
+            self._reconcile_local_hand_objects_locked(game_objects)
+
+        # Update players
+        players = _ensure_dict_list(message.get("players", []))
+        players = self._reconcile_terminal_life(players, message.get("annotations", []))
+        for player_data in players:
+            self._update_player(player_data)
+
+        # ConnectResp often omits commanderGrpIds. Learn physical cards
+        # from our command zone once, retaining their identity after they
+        # move to the stack/battlefield. Emblems and abilities also live
+        # here, but are not commanders or part of the submitted deck.
+        if self.local_seat_id is not None:
+            for card in self.command:
+                if (
+                    card.owner_seat_id == self.local_seat_id
+                    and card.object_kind in (GameObjectKind.CARD, GameObjectKind.UNKNOWN)
+                    and card.grp_id > 4
+                    and card.grp_id not in self.commander_grp_ids
+                ):
+                    self.commander_grp_ids.append(card.grp_id)
+            if self._connection_deck_metadata is not None:
+                self._connection_deck_metadata["commander_grp_ids"] = list(self.commander_grp_ids)
+
+        # Process gameInfo after players so team/status data is available.
+        game_info = message.get("gameInfo")
+        metadata = self._connection_deck_metadata
+        if metadata and metadata.get("match_id") is None:
+            observed_match = (game_info or {}).get("matchID") or (game_info or {}).get("matchId")
+            if observed_match:
+                metadata["match_id"] = observed_match
+            # Gameplay consumed this connection. Without an explicit ID,
+            # retain its deck for this game but never carry it speculatively
+            # across a later match boundary.
+            metadata["unbound"] = False
+        if game_info:
+            self._process_game_info(game_info)
+
+        # Process annotations (damage, counters, zone transfers, reveals, etc.)
+        player_abilities_dirty = self._prepare_player_abilities_for_message(message)
+        annotations = _ensure_list(message.get("annotations", []))
+        if annotations:
+            self._process_annotations(annotations)
+            self._record_observer_facts(annotations)
+        persistent_annotations = _ensure_list(message.get("persistentAnnotations", []))
+        self._track_attachments(message, persistent_annotations)
+        if persistent_annotations:
+            self._process_annotations(persistent_annotations)
+        if player_abilities_dirty:
+            self._sync_player_abilities_locked()
+
+        # Ensure lands_played is correct even when Arena omits player data.
+        # After the annotations: their PlayLand zone transfer is what marks a
+        # land entered_via_play_land, and the GSM that plays a land never
+        # carries player data. Run before them, the drop counted one GSM
+        # late (2026-10-19 T6, match abde2a07: the line search planned a
+        # second Mountain with the land already played).
+        self._infer_lands_played()
+
+        # Clear untap step flag after processing all objects in this message
+        self._in_untap_step = False
+
+        # MEMORY OPTIMIZATION: Periodically clean up stale objects
+        # Objects can accumulate when tokens die or cards are exiled from exile
+        if len(self.game_objects) > 200:  # Only cleanup when dict gets large
+            self._cleanup_stale_objects()
+
+        # After the annotations, which may still name a deleted object (ResolutionComplete).
+        self._apply_deleted_instance_ids(message)
+        self._update_draw_inventory(message)
+
+        # #112: a Room door's promised token may have arrived with this message.
+        self._refresh_room_door_facts()
 
     def _update_draw_inventory(self, message: dict) -> None:
         from arenamcp.commentary.library_inventory import DrawInventory
@@ -3347,7 +3738,15 @@ class GameState(_GameStateAnnotationsMixin):
         self.played_cards[owner].append(game_object.grp_id)
         logger.debug(f"Tracked played card: owner={owner}, grpId={game_object.grp_id}")
 
-    def _update_zone(self, zone_data: dict, *, is_full: bool = False) -> None:
+    def _update_zone(
+        self,
+        zone_data: dict,
+        *,
+        is_full: bool = False,
+        source: str | None = None,
+        observed_state_id: int | None = None,
+        observed_mono: float | None = None,
+    ) -> None:
         """Update or create a zone from message data.
 
         Args:
@@ -3425,8 +3824,41 @@ class GameState(_GameStateAnnotationsMixin):
         self.zones[zone_id] = zone
         logger.debug(f"Updated zone {zone_id} ({zone_type.name})")
 
+        existing_meta = self._zone_provenance_meta.get(zone_id) or {}
+        explicit_membership = is_full or zone_data.get("objectInstanceIds") is not None
+        if existing_meta.get("source") == "gre_summarized" and not explicit_membership:
+            eff_source = "gre_summarized"
+        else:
+            eff_source = source or ("gre_full" if is_full else "gre_diff")
+        eff_gsid = (
+            observed_state_id
+            if isinstance(observed_state_id, int) and observed_state_id > 0
+            else (
+                self.log_game_state_id
+                if getattr(self, "log_game_state_id", 0) > 0
+                else existing_meta.get("observed_state_id")
+            )
+        )
+        eff_mono = observed_mono if observed_mono is not None else time.monotonic()
+        self._zone_provenance_meta[zone_id] = {
+            "source": eff_source,
+            "observed_state_id": eff_gsid,
+            "observed_mono": eff_mono,
+            "inferred": not bool(object_ids_known),
+        }
+
         if zone_type == ZoneType.HAND and object_ids_known and owner_seat_id == self.local_seat_id:
             self._hand_invalidated_by_summary = False
+        elif zone_type == ZoneType.BATTLEFIELD and object_ids_known and explicit_membership:
+            self._battlefield_invalidated_by_summary = False
+        elif zone_type == ZoneType.STACK and object_ids_known and explicit_membership:
+            self._stack_invalidated_by_summary = False
+        elif zone_type == ZoneType.GRAVEYARD and object_ids_known and explicit_membership:
+            self._graveyard_invalidated_by_summary = False
+        elif zone_type == ZoneType.EXILE and object_ids_known and explicit_membership:
+            self._exile_invalidated_by_summary = False
+        elif zone_type == ZoneType.LIBRARY and object_ids_known and explicit_membership:
+            self._library_invalidated_by_summary = False
 
         # Track stack update time for delay-tolerant clearing
         if zone_type == ZoneType.STACK and object_instance_ids:
@@ -4259,10 +4691,10 @@ def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
         snapshot_dirty = False
 
         def apply_game_state_update(msg_payload: dict) -> None:
-            """Apply a state diff/full update and publish exactly once."""
+            """Apply a state diff/full update and defer publication until batch end."""
             nonlocal snapshot_dirty
-            game_state.update_from_message(msg_payload)
-            snapshot_dirty = False
+            game_state._apply_message_locked(msg_payload)
+            snapshot_dirty = True
 
         with game_state._state_lock:
             for idx, msg in enumerate(messages):
@@ -4271,15 +4703,41 @@ def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
                 if msg.get("_summarized"):
                     # Arena summarized this event in Player.log; the state ids
                     # it carried will never arrive in detail.
+                    summary_now = time.monotonic()
                     game_state.log_summarized_at_gsid = int(getattr(game_state, "log_game_state_id", 0) or 0)
+                    game_state._last_state_source = "gre_summarized"
+                    game_state._last_state_observed_mono = summary_now
                     game_state._draw_inventory = None
-                    if not _is_library_only_summary_message(msg):
+                    if _is_library_only_summary_message(msg):
+                        game_state._library_invalidated_by_summary = True
+                        for z in game_state.zones.values():
+                            if z.zone_type == ZoneType.LIBRARY:
+                                zmeta = game_state._zone_provenance_meta.setdefault(z.zone_id, {})
+                                zmeta["source"] = "gre_summarized"
+                                zmeta["observed_mono"] = summary_now
+                    else:
                         # Missing GRE details may contain draws/discards/zone changes.
                         # Keep known objects, but don't call their subset the whole hand.
                         for zone in game_state.zones.values():
                             if zone.zone_type == ZoneType.HAND:
                                 zone.object_ids_known = False
+                            if zone.zone_type in (
+                                ZoneType.HAND,
+                                ZoneType.BATTLEFIELD,
+                                ZoneType.STACK,
+                                ZoneType.GRAVEYARD,
+                                ZoneType.EXILE,
+                                ZoneType.LIBRARY,
+                            ):
+                                zmeta = game_state._zone_provenance_meta.setdefault(zone.zone_id, {})
+                                zmeta["source"] = "gre_summarized"
+                                zmeta["observed_mono"] = summary_now
                         game_state._hand_invalidated_by_summary = True
+                        game_state._battlefield_invalidated_by_summary = True
+                        game_state._stack_invalidated_by_summary = True
+                        game_state._graveyard_invalidated_by_summary = True
+                        game_state._exile_invalidated_by_summary = True
+                        game_state._library_invalidated_by_summary = True
                     snapshot_dirty = True
                 msg_type = msg.get("type", "")
                 seat_hint = _coerce_optional_int(msg.get("systemSeatId"))
@@ -4290,7 +4748,8 @@ def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
                 if isinstance(seat_hint, int) and (
                     game_state.local_seat_id != seat_hint or getattr(game_state, "_seat_source", 0) < 2
                 ):
-                    game_state.set_local_seat_id(seat_hint, source=2)
+                    if game_state._set_local_seat_id_locked(seat_hint, source=2):
+                        snapshot_dirty = True
 
                 game_state._record_raw_gre_message(
                     msg,
@@ -4322,11 +4781,17 @@ def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
                                 event_wall_time(payload),
                                 players=game_state_msg.get("players"),
                             )
+                            snapshot_dirty = True
                         if _auto_clear_stale_decision(game_state):
                             snapshot_dirty = True
 
                 # Dispatch known decision/action message types to helpers
                 elif msg_type in _KNOWN_REQ_TYPES:
+                    if msg_type == "GREMessageType_IntermissionReq" and snapshot_dirty:
+                        # Publish pending board/timer deltas from earlier in this
+                        # batch so prepare_for_game_end() captures the final state.
+                        game_state.publish_snapshot()
+                        snapshot_dirty = False
                     if (
                         msg_type == "GREMessageType_ActionsAvailableReq"
                         and game_state._backfill_local_hand_from_actions(msg)
@@ -4346,6 +4811,7 @@ def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
                                 event_wall_time(payload),
                                 players=game_state_msg.get("players"),
                             )
+                            snapshot_dirty = True
 
                 elif msg_type == "GREMessageType_UIMessage":
                     if game_state._record_ui_message_event(msg, event_wall_time(payload)):
@@ -4450,18 +4916,28 @@ def create_game_state_handler(game_state: GameState) -> Callable[[dict], None]:
             # Also handle direct GameStateMessage events (legacy format)
             if "gameObjects" in payload or "zones" in payload or "players" in payload:
                 apply_game_state_update(payload)
+                if payload.get("timers"):
+                    _note_gre_timers(
+                        game_state,
+                        payload.get("timers"),
+                        event_wall_time(payload),
+                        players=payload.get("players"),
+                    )
+                    snapshot_dirty = True
 
-            # Publish once for decision/action-only messages that mutate state
-            # without a full/diff GameState update.
+            # Publish once atomically after the full GRE message batch
+            # (board deltas, timer updates, decisions, annotations).
             if snapshot_dirty:
                 game_state.publish_snapshot()
 
-        # Record frame if recording is active
+        # Record frame only when match recording is active (avoid expensive
+        # snapshot deep-copy and card enrichment on every GRE payload).
         try:
-            from arenamcp.match_validator import record_frame
+            from arenamcp.match_validator import get_current_recording, record_frame
 
-            snapshot = game_state.get_snapshot()
-            record_frame(payload, snapshot)
+            if get_current_recording() is not None:
+                snapshot = game_state.get_snapshot()
+                record_frame(payload, snapshot)
         except ImportError:
             pass  # match_validator not available
         except Exception as e:

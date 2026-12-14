@@ -4235,6 +4235,34 @@ def turns_label(our_turn: bool, turn: int) -> int:
     return turn if our_turn else turn + 1
 
 
+def verified_combat_consequences(state: dict, candidate_ids: list[int] | None = None) -> list[Any]:
+    """Return structured visible-board combat consequences for eligible attackers."""
+    from arenamcp.combat_strategy import evaluate_attack_candidates
+    from arenamcp.combat_targets import attack_candidates
+
+    ids = list(candidate_ids) if candidate_ids is not None else []
+    if not ids:
+        raw = attack_candidates(state) or []
+        ids = [
+            int(entry["attackerInstanceId"])
+            for entry in raw
+            if isinstance(entry, dict) and str(entry.get("attackerInstanceId", "")).isdigit()
+        ]
+    if not ids:
+        local = next((p.get("seat_id") for p in state.get("players") or [] if p.get("is_local")), None)
+        if local is not None:
+            ids = [
+                int(c["instance_id"])
+                for c in state.get("battlefield") or []
+                if isinstance(c, dict)
+                and _controller(c) == local
+                and _is_creature(c)
+                and not c.get("is_tapped")
+                and _int(c.get("instance_id")) is not None
+            ]
+    return evaluate_attack_candidates(state, ids)
+
+
 __all__ = [
     "BoardAssessment",
     "GuardVerdict",
@@ -4252,4 +4280,5 @@ __all__ = [
     "removal_reach",
     "role_guard",
     "turns_label",
+    "verified_combat_consequences",
 ]

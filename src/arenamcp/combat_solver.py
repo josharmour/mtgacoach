@@ -67,6 +67,10 @@ def _card_key(c: dict) -> tuple:
         c.get("combat_hit_bonus"),
         loses_on_combat_hit(c),
         c.get("is_tapped"),
+        c.get("cmc"),
+        c.get("mana_cost"),
+        bool(c.get("is_token")),
+        c.get("object_kind"),
         c.get("_engine_value"),
         swing_of(c),
         token_expires(c),
@@ -378,17 +382,215 @@ class CombatOutcome:
     player_loses: bool = False
 
 
+_MANA_SYMBOL_RE = re.compile(r"\{([^}]+)\}")
+_DEATH_VALUE_TRIGGER_RE = re.compile(
+    r"\bwhen(?:ever)?\b[^.\n]{0,40}\bdies\b[^.\n]{0,100}"
+    r"\b(?:draw|create|return|search|gain control|gains?\s+\d+\s+life|loses?\s+\d+\s+life|deals?\s+\d+\s+damage)\b",
+    re.IGNORECASE,
+)
+_KEYWORD_THREAT_WEIGHTS: tuple[tuple[str, float], ...] = (
+    ("double strike", 2.0),
+    ("deathtouch", 1.5),
+    ("lifelink", 1.25),
+    ("first strike", 1.0),
+    ("flying", 0.75),
+    ("hexproof", 0.75),
+    ("trample", 0.5),
+    ("menace", 0.5),
+)
+
+
+def _mana_value_estimate(card: dict) -> float:
+    """Fast mana-value estimate from cmc/mana_value/mana_cost for combat valuation."""
+    for key in ("cmc", "mana_value"):
+        val = card.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return float(val)
+    cost = card.get("mana_cost")
+    if not isinstance(cost, str) or not cost:
+        return 0.0
+    total = 0.0
+    for sym in _MANA_SYMBOL_RE.findall(cost):
+        token = sym.strip().upper()
+        if not token or token == "X":
+            continue
+        if token.isdigit():
+            total += float(int(token))
+        elif "/" in token:
+            parts = token.split("/")
+            nums = [int(p) for p in parts if p.isdigit()]
+            total += float(max(nums)) if nums else 1.0
+        else:
+            total += 1.0
+    return total
+
+
+def _creature_board_value(card: dict) -> float:
+    """Post-combat board value of a creature for damage-assignment ordering."""
+    power, toughness = _pt(card)
+    value = float(max(0, power) + max(0, toughness))
+    if token_expires(card):
+        value += 0.15
+    elif card.get("is_token") or "token" in str(card.get("object_kind") or "").lower():
+        value += 0.6
+    else:
+        value += 3.5
+    mv = _mana_value_estimate(card)
+    if mv > 0:
+        value += 0.35 * min(mv, 8.0)
+    for kw, weight in _KEYWORD_THREAT_WEIGHTS:
+        if _has(card, kw):
+            value += weight
+    engine = card.get("_engine_value")
+    if isinstance(engine, (int, float)) and not isinstance(engine, bool) and engine > 0:
+        value += 1.5 * float(engine)
+    oracle = str(card.get("oracle_text") or "")
+    if oracle and _resource_roles(oracle):
+        value += 1.25
+    return value
+
+
+def _blocker_kill_value(card: dict) -> float:
+    """Net value to the attacking player of killing ``card`` in combat."""
+    value = _creature_board_value(card)
+    rc = return_credit(card)
+    if rc > 0:
+        value -= 1.2 * float(rc)
+    own_life, opp_life = swing_of(card)
+    adverse_life = own_life - opp_life
+    if adverse_life > 0:
+        value -= 0.6 * float(adverse_life)
+    elif adverse_life < 0:
+        value += 0.4 * float(-adverse_life)
+    oracle = str(card.get("oracle_text") or "")
+    if oracle and _DEATH_VALUE_TRIGGER_RE.search(oracle):
+        value -= 1.5
+    return value
+
+
+def _best_value_kill_subset(
+    power: int,
+    candidates: list[dict],
+    lethal: dict[int, int],
+    kill_values: dict[int, float],
+    *,
+    attacker_survival: tuple[dict, list[dict], list[dict]] | None = None,
+) -> tuple[dict, ...]:
+    """Choose the killable blocker subset maximizing post-combat board value.
+
+    When ``attacker_survival`` is supplied as ``(source, fs_blockers, unkillable)``,
+    models first-strike / double-strike attacker survival and regular-step lifelink
+    denial: killing a regular-strike blocker whose damage would otherwise kill the
+    attacker credits the attacker's survival value.
+    """
+    if not candidates or power <= 0:
+        return ()
+
+    atk_value = 0.0
+    atk_t = 0
+    atk_survives_fs = False
+    fs_dmg = 0
+    fs_dth = False
+    unkillable_reg_dmg = 0
+    unkillable_reg_dth = False
+    reg_info: dict[int, tuple[int, bool, float]] = {}
+
+    if attacker_survival is not None:
+        source, fs_blockers, unkillable = attacker_survival
+        atk_t = _pt(source)[1]
+        atk_indestructible = _has_extended_keyword(source, "indestructible")
+        atk_value = max(3.0, _creature_board_value(source))
+        for b in fs_blockers:
+            if not prevents_damage(source, b):
+                bp = max(0, _pt(b)[0])
+                fs_dmg += bp
+                if bp > 0 and _has(b, "deathtouch"):
+                    fs_dth = True
+        atk_survives_fs = atk_indestructible or not (fs_dmg >= atk_t or (fs_dmg > 0 and fs_dth))
+        for b in unkillable:
+            is_fs_only = _has(b, "first strike") and not _has(b, "double strike")
+            if not is_fs_only and not prevents_damage(source, b):
+                bp = max(0, _pt(b)[0])
+                unkillable_reg_dmg += bp
+                if bp > 0 and _has(b, "deathtouch"):
+                    unkillable_reg_dth = True
+        for b in candidates:
+            is_fs_only = _has(b, "first strike") and not _has(b, "double strike")
+            if is_fs_only or prevents_damage(source, b):
+                reg_info[id(b)] = (0, False, 0.0)
+            else:
+                bp = max(0, _pt(b)[0])
+                reg_info[id(b)] = (
+                    bp,
+                    bp > 0 and _has(b, "deathtouch"),
+                    (0.5 * bp) if _has(b, "lifelink") else 0.0,
+                )
+
+    if len(candidates) <= 8:
+        best_key: tuple[float, int, int] | None = None
+        best_combo: tuple[dict, ...] = ()
+        all_reg_dmg = unkillable_reg_dmg + sum(info[0] for info in reg_info.values())
+        for size in range(1, len(candidates) + 1):
+            for combo in combinations(candidates, size):
+                cost = sum(lethal[id(b)] for b in combo)
+                if cost > power:
+                    continue
+                score = sum(kill_values[id(b)] for b in combo)
+                if attacker_survival is not None:
+                    combo_ids = {id(b) for b in combo}
+                    # Regular-step lifelink blockers killed in FS step never deal damage.
+                    score += sum(reg_info[bid][2] for bid in combo_ids)
+                    if atk_survives_fs:
+                        killed_reg_dmg = sum(reg_info[bid][0] for bid in combo_ids)
+                        surviving_dmg = fs_dmg + all_reg_dmg - killed_reg_dmg
+                        surviving_dth = (
+                            fs_dth
+                            or unkillable_reg_dth
+                            or any(reg_info[id(b)][1] for b in candidates if id(b) not in combo_ids)
+                        )
+                        atk_indestructible = _has_extended_keyword(attacker_survival[0], "indestructible")
+                        if atk_indestructible or not (
+                            surviving_dmg >= atk_t or (surviving_dmg > 0 and surviving_dth)
+                        ):
+                            score += atk_value
+                body_sum = sum(_pt(b)[0] + _pt(b)[1] for b in combo)
+                key = (round(score, 6), len(combo), body_sum)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_combo = combo
+        return best_combo
+
+    # Beyond 8 killable blockers, pick greedily by value density.
+    ranked = sorted(
+        candidates,
+        key=lambda b: (
+            kill_values[id(b)] / max(1, lethal[id(b)]),
+            kill_values[id(b)],
+            -lethal[id(b)],
+        ),
+        reverse=True,
+    )
+    picked: list[dict] = []
+    remaining_power = power
+    for b in ranked:
+        need = lethal[id(b)]
+        if need <= remaining_power and kill_values[id(b)] > 0:
+            picked.append(b)
+            remaining_power -= need
+    return tuple(picked)
+
+
 def _damage_order(
     power: int, blockers: list[dict], deathtouch: bool, source: dict | None = None
 ) -> list[dict]:
-    """The attacker's damage assignment order (rule 510.1c): the blockers it kills first.
+    """The attacker's damage assignment order (rule 510.1c): value-aware post-combat ordering.
 
-    With ``power`` to assign and lethal damage per blocker (its toughness, 1 with
-    deathtouch), the attacker picks the set it can kill outright — the most
-    blockers, then the most power and toughness among them — and puts those
-    first (cheapest lethal leading), the rest after, indestructible last. Up to
-    eight killable blockers are searched exactly; beyond that the cheapest
-    kills lead.
+    Evaluates feasible blocker kill subsets by post-combat board value rather than
+    raw kill count alone: preserves a first-strike or double-strike attacker when
+    killing a high-power or deathtouch regular-strike blocker saves it, prioritizes
+    high-value threats/engines/lifelink blockers, and discounts blockers with
+    adverse death triggers or recurring return effects. Up to eight killable
+    blockers are searched exactly; beyond that, highest value-per-damage leads.
     """
     if len(blockers) <= 1:
         # No ordering decision exists; avoid subset scoring for single blocks.
@@ -396,9 +598,11 @@ def _damage_order(
     unkillable = [
         b
         for b in blockers
-        if _has(b, "indestructible") or (source is not None and prevents_damage(b, source))
+        if _has_extended_keyword(b, "indestructible") or (source is not None and prevents_damage(b, source))
     ]
     killable = [b for b in blockers if b not in unkillable]
+    if not killable:
+        return list(unkillable)
     lethal = {
         id(b): (
             min(1, max(0, _pt(b)[1] - b.get("_combat_damage", 0)))
@@ -407,21 +611,34 @@ def _damage_order(
         )
         for b in killable
     }
-    chosen: tuple[dict, ...] = ()
-    if len(killable) <= 8:
-        for size in range(len(killable), 0, -1):
-            best = None
-            for combo in combinations(killable, size):
-                if sum(lethal[id(b)] for b in combo) <= power:
-                    key = sum(_pt(b)[0] + _pt(b)[1] for b in combo)
-                    if best is None or key > best[0]:
-                        best = (key, combo)
-            if best is not None:
-                chosen = best[1]
-                break
+    kill_values = {id(b): _blocker_kill_value(b) for b in killable}
+
+    atk_fs = source is not None and (_has(source, "first strike") or _has(source, "double strike"))
+    atk_ds = source is not None and _has(source, "double strike")
+    fs_blockers = (
+        [b for b in blockers if _has(b, "first strike") or _has(b, "double strike")] if atk_fs else []
+    )
+    survival_ctx = (source, fs_blockers, unkillable) if (atk_fs and source is not None) else None
+
+    chosen = _best_value_kill_subset(power, killable, lethal, kill_values, attacker_survival=survival_ctx)
     chosen_ids = {id(b) for b in chosen}
-    first = sorted(chosen, key=lambda b: lethal[id(b)])
-    rest = sorted((b for b in killable if id(b) not in chosen_ids), key=lambda b: lethal[id(b)])
+    first = sorted(chosen, key=lambda b: (lethal[id(b)], -kill_values[id(b)]))
+    remaining_killable = [b for b in killable if id(b) not in chosen_ids]
+    if atk_ds and len(remaining_killable) > 1:
+        # For double strike, also order the second strike's kills by value.
+        second = _best_value_kill_subset(power, remaining_killable, lethal, kill_values)
+        second_ids = {id(b) for b in second}
+        rest_head = sorted(second, key=lambda b: (lethal[id(b)], -kill_values[id(b)]))
+        rest_tail = sorted(
+            (b for b in remaining_killable if id(b) not in second_ids),
+            key=lambda b: (-kill_values[id(b)] / max(1, lethal[id(b)]), lethal[id(b)]),
+        )
+        rest = rest_head + rest_tail
+    else:
+        rest = sorted(
+            remaining_killable,
+            key=lambda b: (-kill_values[id(b)] / max(1, lethal[id(b)]), lethal[id(b)]),
+        )
     return first + rest + unkillable
 
 
@@ -632,6 +849,19 @@ def _fight_key(card: dict) -> tuple | None:
         )
     else:
         parts.append(None if (value := card.get("removed_abilities")) is None else tuple(value))
+    parts.extend(
+        (
+            card.get("cmc"),
+            card.get("mana_value"),
+            card.get("mana_cost"),
+            bool(card.get("is_token")),
+            card.get("object_kind"),
+            card.get("_engine_value"),
+            swing_of(card),
+            token_expires(card),
+            return_credit(card),
+        )
+    )
     return tuple(parts)
 
 
@@ -804,11 +1034,17 @@ def _resolve_attacker_damage_uncached(attacker: dict, assigned: list[dict]) -> C
             assigned if atk_trample else [b for b in assigned if not prevents_damage(b, attacker)]
         )
         for blk in damage_targets:
-            lethal = 1 if atk_dth else _pt(blk)[1]
+            blk_t = _pt(blk)[1]
+            lethal = 1 if (atk_dth and blk_t > 0) else max(0, blk_t)
             take = min(dmg_left, lethal)
             prevented = prevents_damage(blk, attacker)
             dealt += 0 if prevented else take
-            if not prevented and take >= lethal and not _has_extended_keyword(blk, "indestructible"):
+            if (
+                not prevented
+                and take > 0
+                and take >= lethal
+                and not _has_extended_keyword(blk, "indestructible")
+            ):
                 out.blockers_died.append(blk)
             dmg_left -= take
             if dmg_left <= 0:
@@ -841,12 +1077,18 @@ def _resolve_attacker_damage_uncached(attacker: dict, assigned: list[dict]) -> C
         damage_targets = alive if atk_trample else [b for b in alive if not prevents_damage(b, attacker)]
         for blk in damage_targets:
             blk_t = _pt(blk)[1]
-            lethal = (1 if marked[id(blk)] == 0 else 0) if atk_dth else max(0, blk_t - marked[id(blk)])
+            remaining = max(0, blk_t - marked[id(blk)])
+            lethal = 1 if (atk_dth and remaining > 0) else remaining
             take = min(dmg_left, lethal)
             prevented = prevents_damage(blk, attacker)
             dealt += 0 if prevented else take
             marked[id(blk)] += 0 if prevented else take
-            if not prevented and take >= lethal and not _has_extended_keyword(blk, "indestructible"):
+            if (
+                not prevented
+                and take > 0
+                and take >= lethal
+                and not _has_extended_keyword(blk, "indestructible")
+            ):
                 out.blockers_died.append(blk)
             dmg_left -= take
             if dmg_left <= 0:
@@ -925,6 +1167,8 @@ class BlockPlan:
     draw_loss_pending: bool = False  # milling alone does not lose the game
     # Name of our own affordable combat trick backing this block plan, if any.
     own_trick_used: str = ""
+    # False when the search fell back to the greedy heuristic or hit a deadline.
+    exhaustive: bool = field(default=True, repr=False, compare=False)
 
     @property
     def net_life_lost(self) -> int:
@@ -2224,6 +2468,7 @@ def _search_blocks(
         if greedy.score > plan.score:
             plan, best_choice, raw_choice = greedy, (), ()
             plan.evaluated = evaluated
+        plan.exhaustive = False
         logger.warning(
             "block search%s hit its %gs deadline with %d attackers x %d blockers after %d assignments; "
             "best so far: %s",
@@ -2740,6 +2985,7 @@ def _greedy_block_plan(
     )
     chosen = no_blocks if no_blocks.score >= plan.score else plan
     chosen.explanation = "greedy: " + chosen.explanation
+    chosen.exhaustive = False
     return chosen
 
 
@@ -2768,6 +3014,7 @@ class AttackPlan:
     # Name of our own affordable combat trick backing this attack, if any.
     trick_used: str = ""
     trick_lethal: bool = False
+    _evaluated: int = field(default=0, repr=False, compare=False)
 
 
 # Attack searches with more candidates than this are "big" for the callers that only show the
@@ -2976,10 +3223,15 @@ def _search_attacks(
         if payment is not None:
             our_defenders = [c for c in our_defenders if c["instance_id"] not in payment.tapped_creatures]
         # The crackback search may run twice (combat_strategy.guarded_block_plan
-        # re-runs it once without the chumps the chump guard refuses).
-        cost = block_search_size(attacking, opponent_blockers, symmetric=True) + 2 * block_search_size(
-            opponent_attackers_next_turn, our_defenders
-        )
+        # re-runs it once without the chumps the chump guard refuses), and killing
+        # a blocker during our attack can drop the surviving crackback count back
+        # under the exhaustive search threshold.
+        crack_size = block_search_size(opponent_attackers_next_turn, our_defenders)
+        if attacking and len(opponent_attackers_next_turn) > 1:
+            shrunk_size = block_search_size(opponent_attackers_next_turn[:-1], our_defenders)
+            if shrunk_size > crack_size:
+                crack_size = shrunk_size
+        cost = block_search_size(attacking, opponent_blockers, symmetric=True) + 2 * crack_size
         if cost > remaining:
             continue
         remaining -= cost
@@ -3002,6 +3254,8 @@ def _search_attacks(
             opponent_attackers_next_turn,
             **subset_extra,
         )
+        if plan._evaluated > cost:
+            remaining -= plan._evaluated - cost
         # Ties go to the lowest bitmask (no attack first), whatever order
         # the subsets were searched in. When every attack dies to their crackback anyway
         # (-1000), the one dealing the most damage now is the better loss (board_assessment's
@@ -3396,6 +3650,7 @@ def _build_attack_plan(
         opponent_life_gained=opp_block.blocker_life_gained if opp_block else 0,
         opponent_loses=bool(opp_block and (opp_block.player_loses or opp_block.draw_loss_pending)),
         lose_to_crackback=bool(crack_block and (crack_block.player_loses or crack_block.draw_loss_pending)),
+        _evaluated=(opp_block.evaluated if opp_block else 0) + (crack_block.evaluated if crack_block else 0),
     )
     plan.score = _score_attack_plan(plan, your_life, opponent_life)
     walker_cost = walker_crackback_cost(crackback, your_life + life_gained, our_walker_loyalties)

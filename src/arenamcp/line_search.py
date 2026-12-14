@@ -88,6 +88,17 @@ from arenamcp.board_assessment import (
     search_hints,
 )
 from arenamcp.board_model import BoardModel, build_board_model
+from arenamcp.combat_keywords import (
+    is_creature_modified,
+    modified_conditional_keywords,
+    printed_combat_keywords,
+)
+from arenamcp.combat_loss import infect_source
+from arenamcp.combat_protection import (
+    damage_is_unpreventable,
+    protection_qualities,
+    source_colors,
+)
 from arenamcp.line_search_moves import (
     ALIVE,
     DEAD,
@@ -106,7 +117,6 @@ from arenamcp.line_search_moves import (
     classify,
     hand_info,
     hold_punishers,
-    ids_of,
     make_tokens,
     mode_label,
     mode_sweep,
@@ -126,6 +136,287 @@ _RACE_HORIZON = 4
 _RACE = 15.0
 # compare_modes: instance ids of the tokens a forced mode makes before T.
 _ROOT_TOKEN_IDS = 800_000_000
+
+_COMBAT_KEYWORD_BITS: dict[str, int] = {
+    kw: 1 << idx
+    for idx, kw in enumerate(
+        (
+            "deathtouch",
+            "defender",
+            "double strike",
+            "first strike",
+            "flying",
+            "haste",
+            "hexproof",
+            "indestructible",
+            "lifelink",
+            "menace",
+            "reach",
+            "shroud",
+            "trample",
+            "vigilance",
+            "infect",
+        )
+    )
+}
+_FLAG_UNBLOCKABLE = 1 << 15
+_FLAG_CAN_ATTACK = 1 << 16
+_FLAG_CAN_BLOCK = 1 << 17
+_FLAG_SICK = 1 << 18
+
+
+def _norm_counter_name(kind: Any) -> str:
+    low = str(kind).lower().removeprefix("countertype_")
+    if low in ("p1p1", "+1/+1"):
+        return "p1p1"
+    if low in ("m1m1", "-1/-1"):
+        return "m1m1"
+    return low
+
+
+def canonical_counters(body: dict) -> tuple:
+    """Return a canonical, sortable, hashable representation of a body's counters."""
+    counters = body.get("counters")
+    if counters is None:
+        raw = body.get("_card")
+        if isinstance(raw, dict):
+            counters = raw.get("counters")
+    if not counters:
+        return ()
+    if isinstance(counters, dict):
+        numeric: dict[str, int | float] = {}
+        other: list[tuple[str, int, str]] = []
+        for k, v in counters.items():
+            if not v:
+                continue
+            name = _norm_counter_name(k)
+            if isinstance(v, int) and not isinstance(v, bool):
+                numeric[name] = numeric.get(name, 0) + v
+            elif isinstance(v, float):
+                val = int(v) if v.is_integer() else v
+                numeric[name] = numeric.get(name, 0) + val
+            else:
+                other.append((name, 1, str(v)))
+        items: list[tuple] = [(name, 0, val) for name, val in numeric.items() if val]
+        items.extend(other)
+        items.sort()
+        return tuple(items)
+    if isinstance(counters, (list, tuple)):
+        return tuple(sorted(str(x) for x in counters))
+    return (str(counters),)
+
+
+def effective_keyword_mask(body: dict, *, has_counters: bool | None = None) -> tuple[int, tuple[str, ...]]:
+    """Compact bitmask of effective combat keywords & capabilities, plus extra keywords."""
+    raw = body.get("_card")
+    raw = raw if isinstance(raw, dict) else body
+    oracle_val = body.get("oracle_text")
+    if oracle_val is None and raw is not body:
+        oracle_val = raw.get("oracle_text")
+    oracle = str(oracle_val or "")
+    mask = 0
+    for kw in printed_combat_keywords(oracle):
+        bit = _COMBAT_KEYWORD_BITS.get(kw)
+        if bit:
+            mask |= bit
+    mod_kws = modified_conditional_keywords(oracle)
+    if mod_kws:
+        modified = has_counters if has_counters is not None else bool(canonical_counters(body))
+        if modified or is_creature_modified(body):
+            for kw in mod_kws:
+                bit = _COMBAT_KEYWORD_BITS.get(kw)
+                if bit:
+                    mask |= bit
+    raw_keywords = body.get("keywords")
+    if raw_keywords is None and raw is not body:
+        raw_keywords = raw.get("keywords")
+    extra: set[str] | None = None
+    for raw_kw in raw_keywords or ():
+        kw = str(raw_kw).lower()
+        bit = _COMBAT_KEYWORD_BITS.get(kw)
+        if bit:
+            mask |= bit
+        elif kw:
+            if extra is None:
+                extra = set()
+            extra.add(kw)
+    if not (mask & _COMBAT_KEYWORD_BITS["infect"]) and infect_source(
+        body if body.get("oracle_text") is not None else raw
+    ):
+        mask |= _COMBAT_KEYWORD_BITS["infect"]
+    if body.get("_unblockable") or body.get("cant_be_blocked"):
+        mask |= _FLAG_UNBLOCKABLE
+    if body.get("_can_attack", True):
+        mask |= _FLAG_CAN_ATTACK
+    if body.get("_can_block", True):
+        mask |= _FLAG_CAN_BLOCK
+    if body.get("_sick"):
+        mask |= _FLAG_SICK
+    return mask, (tuple(sorted(extra)) if extra else ())
+
+
+def active_protection_key(body: dict) -> tuple:
+    """Canonical key for active protection qualities, source colors, and prevention flags."""
+    raw = body.get("_card")
+    raw = raw if isinstance(raw, dict) else body
+    colors = source_colors(body)
+    color_key = (False, ()) if colors is None else (True, tuple(sorted(colors)))
+    prot_players = body.get("protection_from_players")
+    if prot_players is None and raw is not body:
+        prot_players = raw.get("protection_from_players")
+    player_key = tuple(sorted(str(p) for p in prot_players)) if prot_players else ()
+    removed = body.get("removed_abilities")
+    if removed is None and raw is not body:
+        removed = raw.get("removed_abilities")
+    removed_key = tuple(sorted(str(r).lower() for r in removed)) if removed else ()
+    return (
+        bool(body.get("_protection_future")),
+        color_key,
+        tuple(sorted(protection_qualities(body))),
+        bool(damage_is_unpreventable(body)),
+        player_key,
+        removed_key,
+    )
+
+
+def body_search_key(body: dict) -> tuple:
+    """Canonical immutable combat/search identity for one body dict."""
+    power = body.get("power")
+    toughness = body.get("toughness")
+    power_key = (power is not None, int(power) if power is not None else 0)
+    toughness_key = (toughness is not None, int(toughness) if toughness is not None else 0)
+    counters_key = canonical_counters(body)
+    return (
+        body["instance_id"],
+        power_key,
+        toughness_key,
+        int(body.get("_counter_shift") or 0),
+        counters_key,
+        effective_keyword_mask(body, has_counters=bool(counters_key)),
+        active_protection_key(body),
+        int(body.get("_ward") or 0),
+        int(body.get("_combat_damage") or 0),
+    )
+
+
+def _source_attr(source: Any, name: str, default: Any = None) -> Any:
+    if isinstance(source, dict):
+        return source.get(name, default)
+    return getattr(source, name, default)
+
+
+def _canonical_source_field(value: Any) -> tuple:
+    """Normalize an optional mana-source attribute into a homogeneous sortable tuple."""
+    if value is None or value == "" or value == () or value == [] or value == {} or value is False:
+        return ()
+    if isinstance(value, bool):
+        return ("bool", int(value))
+    if isinstance(value, int):
+        return ("int", value)
+    if isinstance(value, float):
+        return ("float", value)
+    if isinstance(value, str):
+        return ("str", value)
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted(_canonical_source_field(v) for v in value)))
+    if isinstance(value, (list, tuple)):
+        return ("seq", tuple(_canonical_source_field(v) for v in value))
+    if isinstance(value, dict):
+        return ("dict", tuple(sorted((str(k), _canonical_source_field(v)) for k, v in value.items())))
+    return ("other", str(value))
+
+
+def rock_search_key(rock: Any) -> tuple:
+    """Canonical immutable identity for one modeled mana rock / mana source."""
+    produces = _source_attr(rock, "produces")
+    if produces is None:
+        produces = _source_attr(rock, "colors")
+    colors = tuple(sorted(str(c) for c in produces)) if produces else ()
+    quantity = _source_attr(rock, "quantity")
+    if quantity is None:
+        quantity = _source_attr(rock, "amount", 1)
+    try:
+        quantity_int = int(quantity)
+    except (TypeError, ValueError):
+        quantity_int = 1
+    creature_iid = _source_attr(rock, "creature_iid")
+    creature_key = (creature_iid is not None, int(creature_iid) if creature_iid is not None else 0)
+    tapped = bool(_source_attr(rock, "tapped", False) or _source_attr(rock, "is_tapped", False))
+    consumed = bool(_source_attr(rock, "consumed", False))
+    restrictions = _source_attr(rock, "activation_restrictions")
+    if restrictions is None:
+        restrictions = _source_attr(rock, "restrictions")
+    if restrictions is None:
+        restrictions = _source_attr(rock, "restriction")
+    sacrifice = bool(_source_attr(rock, "sacrifice", False) or _source_attr(rock, "sacrifices", False))
+    cost = _source_attr(rock, "usage_cost")
+    if cost is None:
+        cost = _source_attr(rock, "sacrifice_cost")
+    if cost is None:
+        cost = _source_attr(rock, "cost")
+    return (
+        str(_source_attr(rock, "name", "") or ""),
+        colors,
+        quantity_int,
+        creature_key,
+        tapped,
+        consumed,
+        _canonical_source_field(restrictions),
+        sacrifice,
+        _canonical_source_field(cost),
+    )
+
+
+def played_search_key(played: Iterable[Any]) -> tuple:
+    """Canonical immutable identity for lands played earlier in the line."""
+    return tuple(
+        sorted(
+            (
+                str(_source_attr(s, "name", "") or ""),
+                tuple(sorted(str(c) for c in (_source_attr(s, "produces") or ()))),
+            )
+            for s in played
+        )
+    )
+
+
+def _build_node_sig(
+    node: Node,
+    *,
+    ours_key: tuple,
+    theirs_key: tuple,
+    rocks_key: tuple,
+    returning_key: tuple,
+) -> tuple:
+    return (
+        node.k,
+        node.our_life,
+        node.opp_life,
+        ours_key,
+        theirs_key,
+        node.our_tapped,
+        node.their_tapped,
+        node.entered,
+        node.hand,
+        tuple(x.iid for x in node.lands),
+        tuple(c.get("instance_id") for c in node.persistent),
+        played_search_key(node.played),
+        rocks_key,
+        returning_key,
+        node.dead_at,
+        node.win_at,
+        node.overkill,
+        node.block,
+        node.walkers,
+        node.our_loss,
+        node.opponent_loss,
+        node.opponent_discards,
+        node.draws,
+        bool(node.history and node.history[0].cast_trigger_lethal),
+        node.fact_permanents,
+        round(node.risk_penalty, 4),
+    )
+
 
 # ('land', (colors, enters_tapped)), ('cast', iid, mode), ('cycle', iid),
 # ('nocast',), ('attack', frozenset(ids)), ('noattack',), ('block', variant).
@@ -554,6 +845,8 @@ class _Search(Moves):
             grp for grp in (explicit_syn or getattr(model, "synergy_groups", ())) if len(grp) >= 2
         )
         self._race_memo: dict = {}
+        self._body_key_memo: dict[int, tuple[dict, tuple]] = {}
+        self._rock_key_memo: dict[int, tuple[Any, tuple]] = {}
         # Their growth and drains count in their clock (ledger #128-#133, #143); ours in ours.
         self._race_engines = (
             ClockEngines(self.engines.static_drain, outlet=self.outlet)
@@ -634,7 +927,13 @@ class _Search(Moves):
 
     def race(self, node: Node) -> float:
         """R: +15/our clock when it is no slower than theirs, else -15/their clock (horizon 4)."""
-        key = (ids_of(node.ours), ids_of(node.theirs), node.their_tapped, node.our_life, node.opp_life)
+        key = (
+            self._bodies_key(node.ours),
+            self._bodies_key(node.theirs),
+            node.their_tapped,
+            node.our_life,
+            node.opp_life,
+        )
         found = self._race_memo.get(key)
         if found is None:
             open_blockers = [b for b in node.theirs if b["instance_id"] not in node.their_tapped]
@@ -813,7 +1112,7 @@ class _Search(Moves):
                 if child.history and child.history[0].public_response:
                     child_keys = keys | child.history[0].keys
                     attacks = bool(child.history[0].attack)
-                sig = self._sig(child)
+                sig = self._node_sig(child) if type(self)._sig is _Search._sig else self._sig(child)
                 if sig in by_sig:  # a transposition: same board, other T step
                     by_sig[sig].aliases |= child_keys
                     continue
@@ -826,17 +1125,58 @@ class _Search(Moves):
         _value, block, _node, land, casts, _keys = pair
         return f"{block}|{land.name if land else ''}|{self.choice_text(casts)}"
 
+    def _bodies_key(self, bodies) -> tuple:
+        if not bodies:
+            return ()
+        memo = self._body_key_memo
+        keys = []
+        for body in bodies:
+            bid = id(body)
+            cached = memo.get(bid)
+            if cached is not None and cached[0] is body:
+                keys.append(cached[1])
+            else:
+                key = body_search_key(body)
+                memo[bid] = (body, key)
+                keys.append(key)
+        keys.sort()
+        return tuple(keys)
+
+    def _rocks_key(self, rocks) -> tuple:
+        if not rocks:
+            return ()
+        memo = self._rock_key_memo
+        keys = []
+        for rock in rocks:
+            rid = id(rock)
+            cached = memo.get(rid)
+            if cached is not None and cached[0] is rock:
+                keys.append(cached[1])
+            else:
+                key = rock_search_key(rock)
+                memo[rid] = (rock, key)
+                keys.append(key)
+        keys.sort()
+        return tuple(keys)
+
+    def _node_sig(self, node: Node) -> tuple:
+        return _build_node_sig(
+            node,
+            ours_key=self._bodies_key(node.ours),
+            theirs_key=self._bodies_key(node.theirs),
+            rocks_key=self._rocks_key(node.rocks),
+            returning_key=self._bodies_key(node.returning),
+        )
+
     @staticmethod
     def _sig(node: Node) -> tuple:
-        return (
-            node.k, node.our_life, node.opp_life, ids_of(node.ours), ids_of(node.theirs), node.our_tapped,
-            node.their_tapped, node.entered, node.hand, tuple(x.iid for x in node.lands),
-            tuple(c.get("instance_id") for c in node.persistent),
-            tuple(sorted(s.name for s in node.played)), len(node.rocks), ids_of(node.returning),
-            node.dead_at, node.win_at, node.overkill, node.block, node.walkers, node.our_loss, node.opponent_loss,
-            node.opponent_discards, node.draws, bool(node.history and node.history[0].cast_trigger_lethal),
-            node.fact_permanents, round(node.risk_penalty, 4),
-        )  # fmt: skip
+        return _build_node_sig(
+            node,
+            ours_key=tuple(sorted(body_search_key(b) for b in node.ours)),
+            theirs_key=tuple(sorted(body_search_key(b) for b in node.theirs)),
+            rocks_key=tuple(sorted(rock_search_key(r) for r in node.rocks)),
+            returning_key=tuple(sorted(body_search_key(b) for b in node.returning)),
+        )
 
     def _rank(self, group: _Group) -> tuple:
         cls, timing, v = self.score(group.node)

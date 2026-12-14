@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
@@ -36,6 +37,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+from arenamcp.card_facts.hashing import normalise
 from arenamcp.card_facts.source_identity import legacy_lookup_hash
 
 logger = logging.getLogger(__name__)
@@ -65,6 +67,49 @@ REQUEST_TIMEOUT_S = 10.0
 
 Fetcher = Callable[[str, bytes, dict[str, str]], tuple[int, str]]
 Resolver = Callable[[int], dict[str, Any] | None]
+
+
+_BRACE_RE = re.compile(r"\{([^{}]*)\}")
+_NATIVE_GROUP_RE = re.compile(r"o([0-9]+|[WUBRGCSXYZTQEP])")
+
+
+def _is_valid_hash(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _normalize_mana_token(inner: str) -> str:
+    if not inner.startswith("o"):
+        return "{" + inner + "}"
+    if "/" in inner:
+        return "{" + "/".join(part[1:] if part.startswith("o") else part for part in inner.split("/")) + "}"
+    parts = _NATIVE_GROUP_RE.findall(inner)
+    if "".join(f"o{p}" for p in parts) == inner and len(parts) > 1:
+        return "".join("{" + p + "}" for p in parts)
+    return "{" + inner[1:] + "}"
+
+
+def _canonical_mana_cost(mana_cost: str) -> str:
+    return _BRACE_RE.sub(lambda match: _normalize_mana_token(match.group(1)), mana_cost)
+
+
+def _record_matches_card_identity(card: Any, record: dict[str, Any]) -> bool:
+    """Verify an aliased canonical record matches a single-face card's printed identity."""
+    if not isinstance(record, dict) or record.get("confidence") == "failed":
+        return False
+    rec_name = record.get("name")
+    rec_type = record.get("type_line")
+    rec_mana = record.get("mana_cost")
+    if not (isinstance(rec_name, str) and isinstance(rec_type, str) and isinstance(rec_mana, str)):
+        return False
+    card_name = _field(card, "name")
+    card_type = _field(card, "type_line")
+    card_mana = _field(card, "mana_cost")
+    if not card_name.strip() or not card_type.strip() or "//" in rec_name or "//" in rec_type:
+        return False
+    if normalise(rec_name) != normalise(card_name) or normalise(rec_type) != normalise(card_type):
+        return False
+    norm_rec_mana = normalise(rec_mana)
+    return norm_rec_mana in (normalise(card_mana), normalise(_canonical_mana_cost(card_mana)))
 
 
 def _field(card: Any, key: str) -> str:
@@ -162,6 +207,8 @@ class CardFactsClient:
         self._wake = threading.Condition(self._lock)
         # hash -> (record, fetched_at)
         self._memory: dict[str, tuple[dict[str, Any], float]] = {}
+        # requested native hash -> verified canonical record rules_hash
+        self._memory_aliases: dict[str, str] = {}
         # hash -> earliest time the next lookup attempt may run
         self._want_fetch: dict[str, float] = {}
         # grp ids awaiting resolution; dict used as an ordered set
@@ -192,7 +239,7 @@ class CardFactsClient:
                 continue
             seen.add(digest)
             record = self._cached(digest, now)
-            if record is not None:
+            if record is not None and self._record_valid_for_card(digest, card, record):
                 results[digest] = record
             else:
                 wanted.append(digest)
@@ -200,32 +247,55 @@ class CardFactsClient:
             self.queue_hashes(wanted)
         return results
 
+    def _record_valid_for_card(self, digest: str, card: Any, record: dict[str, Any]) -> bool:
+        """Accept exact records, legacy hashless test records, or verified canonical aliases."""
+        rec_hash = record.get("rules_hash")
+        if rec_hash is None or rec_hash == digest:
+            return True
+        if not _is_valid_hash(rec_hash):
+            return False
+        with self._lock:
+            alias_for = self._memory_aliases.get(digest)
+        return alias_for == rec_hash and _record_matches_card_identity(card, record)
+
     def fresh_memory_facts(self, cards: Any) -> dict[str, dict[str, Any]]:
         """Read prefetched records without disk I/O, refreshes, or background work."""
         now = self._clock()
-        digests = {digest for card in (cards or []) if (digest := hash_for_card(card))}
+        card_by_digest: dict[str, Any] = {}
+        for card in cards or []:
+            digest = hash_for_card(card)
+            if digest and digest not in card_by_digest:
+                card_by_digest[digest] = card
         results = {}
         with self._lock:
-            for digest in digests:
+            for digest, card in card_by_digest.items():
                 entry = self._memory.get(digest)
                 if entry is None:
                     continue
                 record, fetched_at = entry
                 if type(fetched_at) not in (int, float) or not 0 <= now - fetched_at <= REFRESH_AFTER_S:
                     continue
-                if isinstance(record, dict) and record.get("rules_hash") == digest:
+                if not isinstance(record, dict):
+                    continue
+                rec_hash = record.get("rules_hash")
+                if rec_hash == digest or (
+                    _is_valid_hash(rec_hash)
+                    and self._memory_aliases.get(digest) == rec_hash
+                    and _record_matches_card_identity(card, record)
+                ):
                     results[digest] = record
         return results
 
     def warm_memory_from_disk(self, cards: Any, *, alt_hashes: Iterable[str] = ()) -> int:
         """Load already-cached disk records into memory without queuing network fetches."""
         now = self._clock()
-        digests = {digest for card in (cards or []) if (digest := hash_for_card(card))}
-        digests.update(
-            h
-            for h in (alt_hashes or ())
-            if isinstance(h, str) and len(h) == 64 and all(c in "0123456789abcdef" for c in h)
-        )
+        card_by_digest: dict[str, Any] = {}
+        for card in cards or []:
+            digest = hash_for_card(card)
+            if digest and digest not in card_by_digest:
+                card_by_digest[digest] = card
+        digests = set(card_by_digest)
+        digests.update(h for h in (alt_hashes or ()) if _is_valid_hash(h))
         if not digests:
             return 0
         with self._lock:
@@ -236,24 +306,52 @@ class CardFactsClient:
                 or type(entry[1]) not in (int, float)
                 or not 0 <= now - entry[1] <= REFRESH_AFTER_S
             ]
-        loaded = 0
+        missing_set = set(missing)
+        loaded_digests: set[str] = set()
         for digest in missing:
             disk_entry = self._read_disk(digest)
             if disk_entry is None:
                 continue
             record, fetched_at = disk_entry
             if (
-                type(fetched_at) in (int, float)
-                and 0 <= now - fetched_at <= REFRESH_AFTER_S
-                and isinstance(record, dict)
-                and record.get("rules_hash") == digest
+                type(fetched_at) not in (int, float)
+                or not 0 <= now - fetched_at <= REFRESH_AFTER_S
+                or not isinstance(record, dict)
             ):
-                with self._lock:
-                    existing = self._memory.get(digest)
-                    if existing is None or type(existing[1]) not in (int, float) or fetched_at > existing[1]:
-                        self._memory[digest] = (record, fetched_at)
-                        loaded += 1
-        return loaded
+                continue
+            rec_hash = record.get("rules_hash")
+            alias_target: str | None = None
+            if rec_hash != digest:
+                card = card_by_digest.get(digest)
+                if (
+                    card is None
+                    or not _is_valid_hash(rec_hash)
+                    or self._disk_alias_for(digest) != rec_hash
+                    or not _record_matches_card_identity(card, record)
+                ):
+                    continue
+                alias_target = rec_hash
+            with self._lock:
+                existing = self._memory.get(digest)
+                if existing is None or type(existing[1]) not in (int, float) or fetched_at > existing[1]:
+                    self._memory[digest] = (record, fetched_at)
+                    if alias_target is not None:
+                        self._memory_aliases[digest] = alias_target
+                    else:
+                        self._memory_aliases.pop(digest, None)
+                    loaded_digests.add(digest)
+                if alias_target is not None:
+                    canon_existing = self._memory.get(alias_target)
+                    if (
+                        canon_existing is None
+                        or type(canon_existing[1]) not in (int, float)
+                        or fetched_at > canon_existing[1]
+                    ):
+                        self._memory[alias_target] = (record, fetched_at)
+                        self._memory_aliases.pop(alias_target, None)
+                        if alias_target in missing_set:
+                            loaded_digests.add(alias_target)
+        return len(loaded_digests)
 
     def prefetch_grp_ids(self, grp_ids: Any) -> None:
         """Queue grp ids for background resolution and lookup. Never blocks."""
@@ -301,8 +399,26 @@ class CardFactsClient:
             disk_entry = self._read_disk(digest)
             if disk_entry is not None:
                 record, fetched_at = disk_entry
-                stale = now - fetched_at > REFRESH_AFTER_S
-                self._memory[digest] = (record, fetched_at)
+                rec_hash = record.get("rules_hash") if isinstance(record, dict) else None
+                if rec_hash is not None and rec_hash != digest:
+                    alias_for = self._disk_alias_for(digest) if _is_valid_hash(rec_hash) else None
+                    if alias_for != rec_hash:
+                        return None
+                    stale = now - fetched_at > REFRESH_AFTER_S
+                    self._memory[digest] = (record, fetched_at)
+                    self._memory_aliases[digest] = alias_for
+                    canon_existing = self._memory.get(alias_for)
+                    if (
+                        canon_existing is None
+                        or type(canon_existing[1]) not in (int, float)
+                        or fetched_at > canon_existing[1]
+                    ):
+                        self._memory[alias_for] = (record, fetched_at)
+                        self._memory_aliases.pop(alias_for, None)
+                else:
+                    stale = now - fetched_at > REFRESH_AFTER_S
+                    self._memory[digest] = (record, fetched_at)
+                    self._memory_aliases.pop(digest, None)
             elif record is None:
                 return None
             if stale and digest not in self._want_fetch and digest not in self._in_flight:
@@ -313,6 +429,17 @@ class CardFactsClient:
 
     def _envelope_path(self, digest: str) -> Path:
         return self._cache_dir / f"{digest}.json"
+
+    def _disk_alias_for(self, digest: str) -> str | None:
+        path = self._envelope_path(digest)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            alias_for = payload.get("alias_for")
+            if _is_valid_hash(alias_for):
+                return alias_for
+        except Exception:
+            pass
+        return None
 
     def _read_disk(self, digest: str) -> tuple[dict[str, Any], float] | None:
         path = self._envelope_path(digest)
@@ -328,19 +455,40 @@ class CardFactsClient:
             logger.debug("card facts cache read failed for %s: %s", digest[:12], error)
         return None
 
-    def _store(self, digest: str, record: dict[str, Any]) -> None:
-        now = self._clock()
-        envelope = json.dumps({"fetched_at": now, "record": record})
+    def _write_envelope(self, digest: str, envelope: dict[str, Any]) -> None:
         path = self._envelope_path(digest)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(envelope, encoding="utf-8")
+            tmp = path.with_suffix(f".{threading.get_ident()}.json.tmp")
+            tmp.write_text(json.dumps(envelope), encoding="utf-8")
             tmp.replace(path)
         except OSError as error:
             logger.debug("card facts cache write failed for %s: %s", digest[:12], error)
+
+    def _store(self, digest: str, record: dict[str, Any]) -> None:
+        now = self._clock()
+        rec_hash = record.get("rules_hash") if isinstance(record, dict) else None
+        alias_for = rec_hash if _is_valid_hash(rec_hash) and rec_hash != digest else None
+        envelope: dict[str, Any] = {"fetched_at": now, "record": record}
+        if alias_for is not None:
+            envelope["alias_for"] = alias_for
+        self._write_envelope(digest, envelope)
+        if alias_for is not None:
+            self._write_envelope(alias_for, {"fetched_at": now, "record": record})
         with self._lock:
             self._memory[digest] = (record, now)
+            if alias_for is not None:
+                self._memory_aliases[digest] = alias_for
+                canon_existing = self._memory.get(alias_for)
+                if (
+                    canon_existing is None
+                    or type(canon_existing[1]) not in (int, float)
+                    or now >= canon_existing[1]
+                ):
+                    self._memory[alias_for] = (record, now)
+                    self._memory_aliases.pop(alias_for, None)
+            else:
+                self._memory_aliases.pop(digest, None)
 
     # --------------------------------------------------------------- worker
 
@@ -396,7 +544,8 @@ class CardFactsClient:
             digest = hash_for_card(card) if card else None
             if not digest:
                 continue
-            if self._cached(digest, self._clock()) is not None:
+            cached = self._cached(digest, self._clock())
+            if cached is not None and self._record_valid_for_card(digest, card, cached):
                 # Already cached fresh (a stale copy gets its refresh queued
                 # by _cached): warm prefetch must not refetch it.
                 continue
