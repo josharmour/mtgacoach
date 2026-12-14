@@ -6004,20 +6004,28 @@ class GamePlanManager:
                 logger.debug("playbook seed partition skipped: %s", error)
         return f"DECK PLAYBOOK / STRATEGY:\n{seed}\n", ""
 
-    def _isolated_strategic_lane(self) -> bool:
-        """True when background strategy runs on an isolated GPU/lane and need not be killed by decisions.
+    def _has_dedicated_strategic_hardware(self) -> bool:
+        """True only when strategic calls are explicitly pinned to isolated hardware.
 
-        Dual-GPU LiteLLM routing isolates ``background.game_plan`` onto GPU 1
-        (``current-strategic``) while tactical ``decision.*`` runs on GPU 0
-        (``current-tactical``), so preempting in-flight plans on live clicks only
-        wastes strategic thinking without speeding up decisions. Set
-        ``ARENAMCP_PREEMPT_GAME_PLAN=1`` to force legacy single-slot preemption.
+        Unified TP=2 serving shares one GPU pool across ``current``,
+        ``current-tactical``, ``current-strategic``, and ``current-mtga-strategic``,
+        so distinct model aliases no longer prove isolated compute. Set
+        ``ARENAMCP_ISOLATED_STRATEGIC_GPU=1`` (or ``separate_strategy_planning=True``)
+        when deploying strategic generation onto physically separate GPUs.
         """
         force_preempt = os.environ.get("ARENAMCP_PREEMPT_GAME_PLAN", "").strip().lower()
         if force_preempt in ("1", "true", "yes", "on"):
             return False
         if self.separate_strategy_planning:
             return True
+        iso_env = os.environ.get("ARENAMCP_ISOLATED_STRATEGIC_GPU", "").strip().lower()
+        return iso_env in ("1", "true", "yes", "on")
+
+    def _hosted_shared_strategic_lane(self) -> bool:
+        """True when hosted routing separates strategic/tactical aliases on a shared GPU."""
+        force_preempt = os.environ.get("ARENAMCP_PREEMPT_GAME_PLAN", "").strip().lower()
+        if force_preempt in ("1", "true", "yes", "on"):
+            return False
         backend = getattr(self, "_backend", None)
         if backend is None:
             return False
@@ -6034,7 +6042,22 @@ class GamePlanManager:
             return False
         if strategic_model != tactical_model:
             return True
-        return strategic_model in ("current", "current-strategic")
+        return strategic_model in ("current", "current-strategic", "current-mtga-strategic")
+
+    def _isolated_strategic_lane(self) -> bool:
+        """True when background strategy should NOT be unconditionally preempted on decision start.
+
+        Returns True for explicitly isolated strategic hardware (``separate_strategy_planning``
+        or ``ARENAMCP_ISOLATED_STRATEGIC_GPU=1``) and for hosted shared-GPU aliases when no
+        plan exists yet (protecting Turn 1-3 initial plan formation). Redundant mid-match
+        reforms on shared hosted GPUs yield cleanly to live decisions in
+        :meth:`yield_for_decision` / :meth:`cancel_in_flight_for_decision`.
+        """
+        if self._has_dedicated_strategic_hardware():
+            return True
+        if self._hosted_shared_strategic_lane():
+            return self._plan is None
+        return False
 
     def yield_for_decision(self) -> bool:
         """Cancel an in-flight reform so a per-decision call has the server to itself.
@@ -6051,8 +6074,8 @@ class GamePlanManager:
         with self._lock:
             if not self._inflight or self._inflight_cancel is None or self._inflight_cancel.is_set():
                 return True
-            if self._isolated_strategic_lane():
-                return False  # Isolated strategic lane runs alongside live decisions.
+            if self._has_dedicated_strategic_hardware():
+                return False  # Dedicated strategic hardware runs alongside live decisions.
             # 2026-10-10 Brawl game: decisions came every few seconds on our turn
             # and every reform was cancelled before finishing (no plan by turn
             # 10). The first plan of a game is never cancelled: a plan is worth
@@ -6097,19 +6120,33 @@ class GamePlanManager:
 
         Unlike :meth:`yield_for_decision` (which lets initial, threat, or older
         reforms keep sharing the server), this unconditionally cancels active
-        background game-plan work so live decisions never get downgraded from
-        pivotal effort or blocked on Leg-2 / second-look calls. The reform is
-        armed to resume once no live decision is in flight.
-
-        Returns True when no background reform remains in flight (always True
-        unless ``separate_strategy_planning`` keeps strategy on an isolated
-        lane).
+        background game-plan work on single-slot backends (or when
+        ``ARENAMCP_PREEMPT_GAME_PLAN=1``). On unified shared-GPU hosted aliases,
+        initial plan formation (``self._plan is None``) is preserved while
+        redundant mid-match refreshes yield cleanly to live decisions.
         """
         with self._lock:
             if not self._inflight or self._inflight_cancel is None or self._inflight_cancel.is_set():
                 return True
-            if self._isolated_strategic_lane():
+            if self._has_dedicated_strategic_hardware():
                 return False
+            if self._hosted_shared_strategic_lane() and self._plan is None:
+                return False
+            if self._hosted_shared_strategic_lane() and self._plan is not None:
+                # Preserve threat-driven or nearly-complete reforms on hosted GPUs;
+                # yield fresh redundant mid-match refreshes so tactical latency stays low.
+                newer = board_changes(
+                    self._plan.basis, getattr(self, "_inflight_basis", None), threats_only=True
+                )
+                gone = plan_attackers_gone(self._plan, basis=getattr(self, "_inflight_basis", None) or None)
+                if gone:
+                    newer = [*newer, f"{' and '.join(gone)} left our battlefield"]
+                if newer:
+                    return False
+                started = getattr(self, "_inflight_started_at", None)
+                running = time.monotonic() - float(started) if started else 0.0
+                if running > self._YIELD_GRACE_S:
+                    return False
             logger.info("Game plan reform preempted by live decision; it will resume afterwards")
             self._plan_cancels += 1
             self._plan_outcome = "yielded to a decision"
@@ -6837,8 +6874,14 @@ class GamePlanManager:
             inflight = bool(self._inflight)
             started = getattr(self, "_inflight_started_at", None)
             running = round(time.monotonic() - float(started)) if inflight and started else 0
+            lifecycle = (
+                "ready"
+                if plan is not None
+                else ("forming" if inflight else ("failed" if self._plan_outcome else "never_scheduled"))
+            )
             status: dict[str, Any] = {
                 "state": "ready" if plan is not None else ("forming" if inflight else "none"),
+                "lifecycle": lifecycle,
                 "turn_formed": plan.turn_formed if plan is not None else 0,
                 "age_turns": max(0, turn - plan.turn_formed) if plan is not None and turn else 0,
                 "inflight": inflight,
@@ -6851,12 +6894,21 @@ class GamePlanManager:
             }
             if plan is None and turn >= 3 and self._no_plan_warned_turn != turn:
                 self._no_plan_warned_turn = turn
-                logger.warning(
+                last_label = self._plan_outcome or (
+                    "in flight" if inflight else ("started" if self._plan_attempts > 0 else "never attempted")
+                )
+                # While attempt #1 is actively running within normal strategic latency,
+                # log at INFO rather than WARNING so routine early-turn formation isn't
+                # conflated with a stalled or failed game-plan loop.
+                log_fn = (
+                    logger.info if (inflight and not self._plan_outcome and running < 25) else logger.warning
+                )
+                log_fn(
                     "No game plan on turn %d (%d attempts, %d cancelled; last: %s; reform %s)",
                     turn,
                     self._plan_attempts,
                     self._plan_cancels,
-                    self._plan_outcome or "never attempted",
+                    last_label,
                     f"running {running}s" if inflight else "not running",
                 )
         return status
