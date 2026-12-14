@@ -608,9 +608,21 @@ def _card_value(card: HandCard, lands: list[HandCard], copies: int, *, opening_h
     return value
 
 
-def _keep_land_values(keep: int) -> tuple[float, ...]:
-    """The kept lands' worths (``hand_score``) for an opening hand of ``keep`` cards."""
-    return _SIX_CARD_LAND_VALUES if keep == 6 else _LAND_VALUES
+def _keep_land_values(keep: int, cards: list[HandCard] | None = None) -> tuple[float, ...]:
+    """The kept lands' worths (``hand_score``) for an opening hand of ``keep`` cards.
+
+    A 6-card keep normally boosts the 3rd land (``_SIX_CARD_LAND_VALUES``) so mid-curve
+    hands keep 3 lands. When the hand includes a pre-game opening-hand permanent
+    (``starts_on_battlefield``, e.g. a Leyline) that enters before Turn 1, the Turn-1
+    hand effectively has ``<= 5`` cards, so keeping 3 lands leaves only 2 spells; use
+    ``_LAND_VALUES`` so a cheap castable spell beats a redundant 3rd land while still
+    keeping the 3rd land when higher-cost spells need it.
+    """
+    if keep != 6:
+        return _LAND_VALUES
+    if cards and any(card.starts_on_battlefield for card in cards):
+        return _LAND_VALUES
+    return _SIX_CARD_LAND_VALUES
 
 
 def _usable_opening_lands(cards: list[HandCard]) -> list[HandCard]:
@@ -693,6 +705,7 @@ def best_keep(cards: list[HandCard], keep: int) -> tuple[list[HandCard], list[Ha
     """The keep-card subset with the best land count and curve; ties keep the better
     role (:func:`_role_value`), then cheaper cards, and only then the earlier ones."""
     keep = max(0, min(keep, len(cards)))
+    land_values = _keep_land_values(keep, cards)
     best_key, best = None, None
     for chosen in combinations(range(len(cards)), keep):
         kept = [cards[i] for i in chosen]
@@ -703,7 +716,7 @@ def best_keep(cards: list[HandCard], keep: int) -> tuple[list[HandCard], list[Ha
         kept_color_count = len({color for card in kept_usable_lands for color in _mulligan_produces(card)})
         direct_color_count = len({color for card in kept_usable_lands for color in card.produces})
         key = (
-            round(hand_score(kept, _keep_land_values(keep)), 6),
+            round(hand_score(kept, land_values), 6),
             sum(card.role for card in kept),
             -sum(card.mana_value for card in kept),
             kept_color_count,
@@ -1772,8 +1785,12 @@ def kept_score(state: dict, instance_ids: list[int], bottomed: list[int]) -> flo
     if any(i not in by_id for i in instance_ids):
         return None
     priced = {c.instance_id: c for c in _opening_cards(state, list(by_id.values()))}
+    all_cards = [priced[i] for i in instance_ids]
     kept = [priced[i] for i in instance_ids if i not in set(bottomed)]
-    return hand_score(opening_fetches.after_bottom(kept, set(bottomed)), _keep_land_values(len(kept)))
+    return hand_score(
+        opening_fetches.after_bottom(kept, set(bottomed)),
+        _keep_land_values(len(kept), all_cards),
+    )
 
 
 def kept_land_count(state: dict, instance_ids: list[int], bottomed: list[int]) -> int:
