@@ -24,111 +24,197 @@ SOFT_DIRECTIVE_CAP = 8
 MAX_DIRECTIVES = 12
 _STABLE_KINDS: frozenset[str] = frozenset({"general", "mulligan", "commander"})
 
+BLANK_STRATEGY_TEMPLATE_EN = """# Deck Strategy Template (MTGA Coach)
+## Win Condition & Combos
+- Primary kill line or combo pieces, mana needed, and exact trigger order.
+
+## Mulligan & Bottoming
+- What an opening hand must do by turn 3-4, when to mulligan, and what to bottom.
+
+## Sequencing & Mana
+- Land-drop priority, tap order (e.g. mana dorks vs lands), and key casting order.
+
+## Matchup Pivots
+- Against counterspells: which threats to resolve first or hold up.
+- Against sweepers: how many threats to commit and what to hold in reserve.
+
+## Hate Pieces & Recovery
+- Key opposing hate cards to answer first and how to rebuild after disruption.
+"""
+
+BLANK_STRATEGY_TEMPLATE_JP = """# デッキ戦術テンプレート (MTGA Coach)
+## 勝ち筋・コンボ
+- 主なリーサル手順・必要マナ・誘発や詠唱の順番。
+
+## マリガン・ボトム基準
+- キープに必要な条件（何ターン目に何をするか）、マリガン基準、ボトム優先度。
+
+## 展開順・マナ運用
+- 土地の置き順、マナ生物と土地のタップ順、唱える順番のルール。
+
+## マッチアップ別の立ち回り
+- 打ち消し対策：先に通すカードや構え方。
+- 全除去対策：盤面に並べる数や手札に温存するフィニッシャー。
+
+## 妨害・対策カードへの対処
+- 優先して対処すべき置物・対策カードと、ハンデス・除去後の立て直し方。
+"""
+
+
+def blank_strategy_template(lang: str = "en") -> str:
+    """Return a clean blank strategy template in English (``'en'``) or Japanese (``'ja'``/``'jp'``)."""
+    low = str(lang or "en").strip().lower()
+    if low.startswith(("ja", "jp")):
+        return BLANK_STRATEGY_TEMPLATE_JP
+    return BLANK_STRATEGY_TEMPLATE_EN
+
+
 _MATCHUP_SCOPE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     (
         "sweepers",
         "Mass Removal / Sweepers",
-        re.compile(r"\b(?:board\s*wipes?|mass\s*removal|mass\s*bounce|sweepers?|wraths?)\b", re.I),
+        re.compile(
+            r"\b(?:board\s*wipes?|mass\s*removal|mass\s*bounce|sweepers?|wraths?)\b"
+            r"|全除去|全体除去|(?<![ァ-ヴー])ラスゴ(?![ァ-ヴー])|スイーパー",
+            re.I,
+        ),
     ),
     (
         "counterspells",
         "Counterspells / Permission",
-        re.compile(r"\b(?:counterspells?|counter\s*magic|countermagic|permission)\b", re.I),
+        re.compile(
+            r"\b(?:counterspells?|counter\s*magic|countermagic|permission)\b"
+            r"|打ち消し|打消|パーミッション|カウンター対策",
+            re.I,
+        ),
     ),
     (
         "spot_removal",
         "Heavy Spot Removal",
         re.compile(
-            r"\b(?:spot\s*removal|targeted\s*removal|single[- ]target\s*removal|kill\s*spells?|heavy\s*removal|removal[- ]heavy)\b",
+            r"\b(?:spot\s*removal|targeted\s*removal|single[- ]target\s*removal|kill\s*spells?|heavy\s*removal|removal[- ]heavy)\b"
+            r"|単体除去|除去対策|除去多め",
             re.I,
         ),
     ),
     (
         "aggro_burn",
         "Aggro / Burn",
-        re.compile(r"\b(?:aggro|burn|mono[- ]red|red\s*deck|prowess)\b", re.I),
+        re.compile(
+            r"\b(?:aggro|burn|mono[- ]red|red\s*deck|prowess)\b"
+            r"|アグロ|バーン|赤単|ボロスアグロ",
+            re.I,
+        ),
     ),
     (
         "wide_board",
         "Wide Board / Tokens",
-        re.compile(r"\b(?:wide\s*boards?|go[- ]wide|token\s*swarm|token\s*decks?)\b", re.I),
+        re.compile(
+            r"\b(?:wide\s*boards?|go[- ]wide|token\s*swarm|token\s*decks?)\b"
+            r"|横並び|トークンデッキ",
+            re.I,
+        ),
     ),
     (
         "tall_voltron",
         "Tall / Voltron Threats",
-        re.compile(r"\b(?:voltron|boggles|bogles|aura\s*decks?|equipment\s*decks?)\b", re.I),
+        re.compile(
+            r"\b(?:voltron|boggles|bogles|aura\s*decks?|equipment\s*decks?)\b"
+            r"|オーラデッキ|装備品デッキ",
+            re.I,
+        ),
     ),
     (
         "tempo_fliers",
         "Tempo / Evasive Disruption",
-        re.compile(r"\b(?:tempo\s*decks?|evasive\s*tempo)\b", re.I),
+        re.compile(r"\b(?:tempo\s*decks?|evasive\s*tempo)\b|テンポデッキ", re.I),
     ),
     (
         "flyers",
         "Flyers / Evasion",
-        re.compile(r"\b(?:flyers?|fliers)\b", re.I),
+        re.compile(r"\b(?:flyers?|fliers)\b|飛行デッキ|フライヤー", re.I),
     ),
     (
         "midrange_value",
         "Midrange / Value Attrition",
-        re.compile(r"\b(?:midrange|attrition\s*decks?)\b", re.I),
+        re.compile(r"\b(?:midrange|attrition\s*decks?)\b|ミッドレンジ", re.I),
     ),
     (
         "ramp_big_mana",
         "Ramp / Big Mana",
-        re.compile(r"\b(?:ramp|big\s*mana|domain\s*ramp|landfall)\b", re.I),
+        re.compile(
+            r"\b(?:ramp|big\s*mana|domain\s*ramp|landfall)\b|(?<![ァ-ヴー])ランプ(?![ァ-ヴー])|ビッグマナ",
+            re.I,
+        ),
     ),
     (
         "fast_combo",
         "Fast Combo",
-        re.compile(r"\b(?:fast\s*combo|combo\s*decks?|storm\s*decks?)\b", re.I),
+        re.compile(r"\b(?:fast\s*combo|combo\s*decks?|storm\s*decks?)\b|ストーム|高速コンボ", re.I),
     ),
     (
         "discard_hand_attack",
         "Discard / Hand Attack",
-        re.compile(r"\b(?:hand\s*attack|hand\s*disruption|discard\s*decks?|thoughtseize)\b", re.I),
+        re.compile(
+            r"\b(?:hand\s*attack|hand\s*disruption|discard\s*decks?|thoughtseize)\b"
+            r"|ハンデス|手札破壊|思考囲い",
+            re.I,
+        ),
     ),
     (
         "stax_prison_tax",
         "Stax / Prison / Tax",
-        re.compile(r"\b(?:stax|prison|tax\s*effects?)\b", re.I),
+        re.compile(
+            r"\b(?:stax|prison|tax\s*effects?|hate\s*pieces?|rule\s+of\s+law|high\s+noon|damping\s+sphere|torpor\s+orb|grafdigger'?s\s+cage)\b"
+            r"|スタックス|ロック対策|真昼の決闘|減衰球|倦怠の宝珠|墓掘りの檻|法の定め",
+            re.I,
+        ),
     ),
     (
         "graveyard",
         "Graveyard / Recursion",
-        re.compile(r"\b(?:graveyard\s*(?:decks?|strategies?|recursion)|reanimator|dredge|delirium)\b", re.I),
+        re.compile(
+            r"\b(?:graveyard\s*(?:decks?|strategies?|recursion)|reanimator|dredge|delirium)\b"
+            r"|リアニメイト|墓地利用|墓地デッキ",
+            re.I,
+        ),
     ),
     (
         "planeswalkers",
         "Planeswalkers / Superfriends",
-        re.compile(r"\b(?:superfriends|planeswalker\s*decks?)\b", re.I),
+        re.compile(r"\b(?:superfriends|planeswalker\s*decks?)\b|プレインズウォーカー", re.I),
     ),
     (
         "artifacts_enchantments",
         "Artifacts & Enchantments",
-        re.compile(r"\b(?:artifact\s*decks?|enchantment\s*decks?|enchantress|affinity)\b", re.I),
+        re.compile(
+            r"\b(?:artifact\s*decks?|enchantment\s*decks?|enchantress|affinity)\b"
+            r"|親和|アーティファクトデッキ|エンチャントレス",
+            re.I,
+        ),
     ),
     (
         "lifegain_drain",
         "Lifegain / Drain",
-        re.compile(r"\b(?:lifegain|life\s*gain|drain\s*decks?|soul\s*sisters)\b", re.I),
+        re.compile(r"\b(?:lifegain|life\s*gain|drain\s*decks?|soul\s*sisters)\b|ライフゲイン", re.I),
     ),
     (
         "mill_alternate_win",
         "Mill / Alternate Win",
-        re.compile(r"\b(?:mill\s*decks?|alternate\s*win)\b", re.I),
+        re.compile(r"\b(?:mill\s*decks?|alternate\s*win)\b|ライブラリーアウト|LOデッキ", re.I),
     ),
     (
         "commander_centric",
         "Commander-Centric",
-        re.compile(r"\b(?:commander[- ]centric)\b", re.I),
+        re.compile(r"\b(?:commander[- ]centric)\b|統率者依存", re.I),
     ),
 )
-_VS_PHRASE_RE = re.compile(r"\b(?:against|versus|vs\.?)\s+([^,.;:!?\n]{2,64})", re.I)
+_VS_PHRASE_RE = re.compile(r"\b(?:against|versus|vs\.?)\s+([^,.;:!?\n：:]{2,64})", re.I)
+_VS_JP_RE = re.compile(r"(?:^|[\s・\-])対(?!戦|象|策|応|処|峙)\s*([^\s、。，,:：!！?？\n]{2,32})")
 
 
 def infer_matchup_scope(user_text: str) -> tuple[str, list[str]]:
-    """Infer ``(opponent_style, opponent_classes)`` from a plain-English strategy note."""
+    """Infer ``(opponent_style, opponent_classes)`` from a plain-English or Japanese strategy note."""
     text = " ".join(str(user_text or "").split()).strip()
     if not text:
         return "", []
@@ -141,6 +227,11 @@ def infer_matchup_scope(user_text: str) -> tuple[str, list[str]]:
     vs_match = _VS_PHRASE_RE.search(text)
     if vs_match:
         phrase = vs_match.group(1).strip(" -:()[]")
+        if phrase:
+            return phrase[:80], matched_classes[:4]
+    jp_match = _VS_JP_RE.search(text)
+    if jp_match:
+        phrase = jp_match.group(1).strip(" -:()[]")
         if phrase:
             return phrase[:80], matched_classes[:4]
     if matched_labels:
@@ -445,24 +536,55 @@ def _fuzzy_match_cards(user_text: str, cat: dict[int, dict[str, Any]]) -> tuple[
     return matched_gids, matched_names
 
 
-def _infer_offline_kind(user_text: str, matched_gids: list[int]) -> str:
+def _has_explicit_vs_scope(text: str) -> bool:
+    return bool(_VS_PHRASE_RE.search(text) or _VS_JP_RE.search(text))
+
+
+def _scoped_matchup_for_hint(text: str, *, kind_hint: str = "") -> tuple[str, list[str]]:
+    """Avoid tagging own-deck words (e.g. 'ramp', 'combo') as opposing matchups inside non-matchup sections."""
+    if (
+        kind_hint in DIRECTIVE_KINDS
+        and kind_hint not in ("general", "matchup")
+        and not _has_explicit_vs_scope(text)
+    ):
+        return "", []
+    return infer_matchup_scope(text)
+
+
+def _infer_offline_kind(user_text: str, matched_gids: list[int], *, kind_hint: str = "") -> str:
     low = user_text.lower()
-    if any(w in low for w in ("mulligan", "opening hand", "keep hand", "bottom ")):
+    is_mulligan = (
+        kind_hint == "mulligan"
+        or any(w in low for w in ("mulligan", "opening hand", "keep hand", "bottom "))
+        or any(w in user_text for w in ("マリガン", "初手", "ボトム", "キープ"))
+    )
+    if is_mulligan:
         return "mulligan"
-    opp_style, opp_classes = infer_matchup_scope(user_text)
+    opp_style, opp_classes = _scoped_matchup_for_hint(user_text, kind_hint=kind_hint)
     if opp_style or opp_classes:
         return "matchup"
-    if any(w in low for w in ("commander", "command zone", "tax")):
+    if kind_hint in DIRECTIVE_KINDS and kind_hint not in ("general", "matchup"):
+        return kind_hint
+    if any(w in low for w in ("commander", "command zone", "tax")) or any(
+        w in user_text for w in ("統率者", "コマンダー")
+    ):
         return "commander"
-    if any(w in low for w in ("tutor", "search for", "seek ")):
+    if any(w in low for w in ("tutor", "search for", "seek ")) or any(
+        w in user_text for w in ("サーチ", "チューター")
+    ):
         return "tutor"
-    if any(w in low for w in ("attack", "block", "combat")):
+    if any(w in low for w in ("attack", "block", "combat")) or any(
+        w in user_text for w in ("戦闘", "攻撃", "ブロック")
+    ):
         return "combat"
-    if len(matched_gids) >= 2 and any(
-        w in low for w in ("combo", "sac", "sacrifice", "before", "trigger", "stack", "win")
+    if len(matched_gids) >= 2 and (
+        any(w in low for w in ("combo", "sac", "sacrifice", "before", "trigger", "stack", "win", "lethal"))
+        or any(w in user_text for w in ("コンボ", "速殺", "リーサル", "誘発"))
     ):
         return "combo"
-    if any(w in low for w in ("first", "before", "after", "hold up", "sequence", "order")):
+    if any(w in low for w in ("first", "before", "after", "hold up", "sequence", "order")) or any(
+        w in user_text for w in ("手順", "順番", "展開", "マナ", "先に")
+    ):
         return "sequence"
     return "general"
 
@@ -535,10 +657,11 @@ def _compiler_response_format(catalog: dict[int, dict[str, Any]]) -> dict[str, A
 
 
 _COMPILER_SYSTEM_PROMPT = (
-    "You translate a Magic: The Gathering player's plain-English deck strategy note into a crisp, "
-    "Oracle-grounded rule for MTGA Coach.\n\n"
+    "You translate a Magic: The Gathering player's deck strategy note (which may be written in English, "
+    "Japanese, or another language) into a crisp, Oracle-grounded English rule for MTGA Coach.\n\n"
     "Verify every claim against the supplied COMPLETE DECK ORACLE REFERENCE (including conjured/spellbook cards):\n"
-    "1. Link every deck card mentioned (by exact grp_id in `cards` and exact name in `card_names`). "
+    "1. Link every deck card mentioned (by exact grp_id in `cards` and exact English name in `card_names`), "
+    "even if the player wrote card names in Japanese or shorthand. "
     "Conjured/spellbook cards cannot appear in `cards` (keep `cards` restricted to starting deck catalog grp_ids), "
     "so name conjured cards in `card_names` and cite their source card grp_id in `cards`.\n"
     "2. If the player misremembered a card rule (for example claiming creature-only ETB damage hits a player, "
@@ -555,8 +678,482 @@ _COMPILER_SYSTEM_PROMPT = (
     "tall_voltron, flyers, tempo_fliers, midrange_value, ramp_big_mana, fast_combo, discard_hand_attack, "
     "stax_prison_tax, graveyard, planeswalkers, artifacts_enchantments, lifegain_drain, mill_alternate_win, "
     "commander_centric); otherwise leave `opponent_style` empty and `opponent_classes` as [].\n"
-    "6. Keep `rule_text` concrete, conditional, and <= 450 chars. Return ONLY valid JSON matching the schema."
+    "6. Keep `rule_text` concrete, conditional, and <= 450 chars using exact English deck card names. "
+    "Return ONLY valid JSON matching the schema."
 )
+
+_BATCH_COMPILER_SYSTEM_PROMPT = (
+    "You translate a Magic: The Gathering player's multi-rule Deck Strategy Template (written in English, "
+    "Japanese, or mixed language) into a list of crisp, Oracle-grounded English directives for MTGA Coach.\n\n"
+    "Follow these rules for EVERY item in the template:\n"
+    "1. Produce one concise directive per numbered template rule (up to 12 total), preserving the player's "
+    "intent and section context (Win Condition/Combo, Mulligan, Sequencing/Mana, Matchup Pivots, Hate/Recovery).\n"
+    "2. Link every deck card referenced by exact grp_id in `cards` and exact English name in `card_names` "
+    "(resolving Japanese names or shorthand against the COMPLETE DECK ORACLE REFERENCE). Keep `cards` restricted "
+    "to starting deck catalog grp_ids.\n"
+    "3. Verify every rules claim against the supplied Oracle text. Record any mismatch in `oracle_warnings` "
+    "and write accurate `rule_text` (<= 450 chars) using exact English card names.\n"
+    "4. Populate `synergy_pieces` for 2+ card combos/sequences, set `defer_mulligan_guard=true` for mulligan rules, "
+    "and set `defer_fast_pass=true` / `boost_thinking=true` for sequencing, combo, tutor, or matchup pivots.\n"
+    '5. Only set `kind="matchup"` with `opponent_classes` when the rule targets a specific opposing playstyle '
+    'or hate package; general recovery or universal rules should use `kind="general"` or `kind="sequence"`.\n'
+    "Return ONLY valid JSON matching the schema."
+)
+
+_DECK_HEADER_RE = re.compile(
+    r"^(?:about|deck|sideboard|commander|companion|デッキ|サイドボード|統率者|相棒)\s*$",
+    re.I,
+)
+_DECK_CARD_LINE_RE = re.compile(r"^\d{1,3}\s+\S+")
+_TEMPLATE_HEADING_RE = re.compile(r"^#{1,4}\s+(.+?)\s*#*$")
+_BRACKET_HEADING_RE = re.compile(r"^\[([^\]]{2,64})\]\s*$")
+_COLON_HEADING_RE = re.compile(r"^([^\-•・*\d][^:：]{1,44})[:：]\s*$")
+_BULLET_PREFIX_RE = re.compile(r"^(?:(?:[-*]|(?:\d+[.)]))\s+|[•・]\s*)")
+_PLACEHOLDER_ONLY_RE = re.compile(r"^(?:\.{2,}|…+|tbd|todo|\(example.*\))$", re.I)
+
+
+def _looks_like_deck_card_line(stripped: str) -> bool:
+    """True when a line looks like an Arena card entry (``4 Forest``) rather than prose."""
+    if not _DECK_CARD_LINE_RE.match(stripped):
+        return False
+    if any(p in stripped for p in (".", "。", "!", "?", "！", "？", ":", "：", ";")):
+        return False
+    return len(stripped.split()) <= 7
+
+
+_SECTION_KIND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("mulligan", re.compile(r"mulligan|opening\s*hand|bottom|keep|マリガン|初手|ボトム|キープ", re.I)),
+    ("combo", re.compile(r"combo|win\s*condition|wincon|lethal|kill|勝ち筋|コンボ|速殺|リーサル", re.I)),
+    ("sequence", re.compile(r"sequenc|mana|land|curve|order|展開|手順|順番|マナ|土地", re.I)),
+    ("tutor", re.compile(r"tutor|search|toolbox|サーチ|チューター", re.I)),
+    ("combat", re.compile(r"combat|attack|block|戦闘|攻撃|ブロック", re.I)),
+    ("commander", re.compile(r"commander|統率者|コマンダー", re.I)),
+    ("matchup", re.compile(r"matchup|pivot|sideboard|マッチアップ|対面|相手別|立ち回り", re.I)),
+    ("general", re.compile(r"hate|disrupt|recovery|rebuild|general|notes?|妨害|対策|立て直し|全般", re.I)),
+)
+
+
+def _section_to_kind_hint(section_title: str) -> str:
+    for kind, pattern in _SECTION_KIND_PATTERNS:
+        if pattern.search(section_title):
+            return kind
+    return "general"
+
+
+def parse_strategy_template(template_text: str) -> list[dict[str, str]]:
+    """Parse an English or Japanese multi-section strategy template into rule items.
+
+    Automatically skips embedded Arena decklist sections (``About`` / ``Deck`` /
+    ``Sideboard`` / ``4 Card Name`` lines) so a combined Deck + Strategy paste works cleanly.
+    """
+    raw_lines = str(template_text or "").splitlines()
+    items: list[dict[str, str]] = []
+    section = "General"
+    kind_hint = "general"
+    in_deck_block = False
+    in_strategy_section = False
+    current_item: dict[str, str] | None = None
+
+    def _flush() -> None:
+        nonlocal current_item
+        if current_item is None:
+            return
+        text = " ".join(current_item["text"].split()).strip()
+        if text and not _PLACEHOLDER_ONLY_RE.fullmatch(text):
+            items.append(
+                {
+                    "section": current_item["section"],
+                    "kind_hint": current_item["kind_hint"],
+                    "text": text,
+                }
+            )
+        current_item = None
+
+    for raw in raw_lines:
+        stripped = raw.strip()
+        if not stripped:
+            _flush()
+            continue
+        if stripped.startswith("<!--") and stripped.endswith("-->"):
+            continue
+        if stripped in ("---", "===", "***"):
+            _flush()
+            continue
+
+        # Check explicit Markdown or bracket section headings first — they exit any deck block.
+        m_md = _TEMPLATE_HEADING_RE.match(stripped)
+        m_br = _BRACKET_HEADING_RE.match(stripped) if not m_md else None
+        m_col = _COLON_HEADING_RE.match(stripped) if not (m_md or m_br) else None
+        if m_md or m_br or m_col:
+            heading = (m_md or m_br or m_col).group(1).strip()  # type: ignore[union-attr]
+            if _DECK_HEADER_RE.match(heading):
+                _flush()
+                in_deck_block = True
+                continue
+            _flush()
+            in_deck_block = False
+            in_strategy_section = True
+            # Level-1 title banners like "# Deck Strategy Template" reset to General without emitting.
+            if m_md and stripped.startswith("# ") and not stripped.startswith("##"):
+                section = "General"
+                kind_hint = "general"
+            else:
+                section = heading[:64]
+                kind_hint = _section_to_kind_hint(heading)
+            continue
+
+        if _DECK_HEADER_RE.match(stripped):
+            _flush()
+            in_deck_block = True
+            continue
+        if in_deck_block:
+            if stripped.lower().startswith("name ") or _DECK_CARD_LINE_RE.match(stripped):
+                continue
+            # Non-card prose outside a deck line exits the deck block gracefully.
+            in_deck_block = False
+
+        if not in_strategy_section and (
+            stripped.lower().startswith("name ") or _looks_like_deck_card_line(stripped)
+        ):
+            continue
+
+        is_bullet = bool(_BULLET_PREFIX_RE.match(stripped))
+        body = _BULLET_PREFIX_RE.sub("", stripped).strip() if is_bullet else stripped
+        if not body:
+            continue
+
+        if is_bullet:
+            _flush()
+            in_strategy_section = True
+            current_item = {"section": section, "kind_hint": kind_hint, "text": body}
+        elif current_item is not None and raw[:1] in (" ", "\t"):
+            # Indented continuation line belongs to the active bullet.
+            current_item["text"] = f"{current_item['text']} {body}".strip()
+        else:
+            _flush()
+            in_strategy_section = True
+            current_item = {"section": section, "kind_hint": kind_hint, "text": body}
+
+    _flush()
+    return items
+
+
+def _batch_compiler_response_format(catalog: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    single_schema = _compiler_response_format(catalog)["json_schema"]["schema"]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "deck_strategy_template_import",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "directives": {
+                        "type": "array",
+                        "items": single_schema,
+                        "minItems": 1,
+                        "maxItems": MAX_DIRECTIVES,
+                    }
+                },
+                "required": ["directives"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _offline_compile_item(
+    text: str,
+    catalog: dict[int, dict[str, Any]],
+    *,
+    kind_hint: str = "",
+    existing_ids: set[str],
+    offline_warning: bool = False,
+) -> dict[str, Any] | None:
+    matched_gids, matched_names = _fuzzy_match_cards(text, catalog)
+    kind = _infer_offline_kind(text, matched_gids, kind_hint=kind_hint)
+    opp_style, opp_classes = _scoped_matchup_for_hint(text, kind_hint=kind_hint)
+    synergy = (
+        {
+            "pieces": [
+                {"card": gid, "zone": "battlefield" if idx == 0 else "hand"}
+                for idx, gid in enumerate(matched_gids[:3])
+            ],
+            "mana": {"generic": 0},
+            "first_turn": 1,
+        }
+        if kind == "combo" and len(matched_gids) >= 2
+        else None
+    )
+    warnings = ["Compiled offline without rules verification."] if offline_warning else []
+    words = text.split()
+    raw_title = " ".join(words[:6]).rstrip(".,;:：") if len(words) > 1 else text[:40].rstrip(".,;:：")
+    return normalize_directive(
+        {
+            "id": "",
+            "enabled": True,
+            "title": raw_title,
+            "user_text": text,
+            "rule_text": text[:500],
+            "kind": kind,
+            "cards": matched_gids,
+            "card_names": matched_names,
+            "opponent_style": opp_style,
+            "opponent_classes": opp_classes,
+            "synergy": synergy,
+            "oracle_check": {"status": "warning" if warnings else "ok", "warnings": warnings},
+        },
+        catalog,
+        existing_ids=existing_ids,
+    )
+
+
+def compile_strategy_template(
+    template_text: str,
+    playbook_or_catalog: Any,
+    *,
+    backend: Any = None,
+    turn_context: dict[str, Any] | None = None,
+    existing_directives: list[dict[str, Any]] | None = None,
+    replace_existing: bool = False,
+) -> dict[str, Any]:
+    """Compile a multi-rule EN or JP strategy template into Oracle-checked Pilot Notes."""
+    from arenamcp.deck_strategy import analysis_reference
+    from arenamcp.game_plan import accepted_call_kwargs
+
+    items = parse_strategy_template(template_text)
+    if not items:
+        raise ValueError(
+            "No strategy rules found in template. Add bullet points under sections like "
+            "'## Win Condition & Combos', '## Mulligan & Bottoming', or '## マリガン・ボトム基準'."
+        )
+
+    truncated_count = max(0, len(items) - MAX_DIRECTIVES)
+    items = items[:MAX_DIRECTIVES]
+
+    if hasattr(playbook_or_catalog, "catalog") and hasattr(playbook_or_catalog, "data"):
+        catalog = _catalog_by_gid(playbook_or_catalog.catalog)
+        commanders = list(getattr(playbook_or_catalog, "commanders", ()) or ())
+        data = playbook_or_catalog.data or {}
+    elif isinstance(playbook_or_catalog, dict):
+        catalog = _catalog_by_gid(playbook_or_catalog)
+        commanders = []
+        data = {}
+    else:
+        catalog = {}
+        commanders = []
+        data = {}
+
+    current_directives = (
+        []
+        if replace_existing
+        else (
+            existing_directives
+            if existing_directives is not None
+            else list(data.get("user_directives") or ())
+        )
+    )
+    existing_ids = {str(d.get("id") or "") for d in current_directives if isinstance(d, dict)}
+
+    compiled_directives: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
+    summary_diff: list[str] = []
+
+    if backend is not None and catalog:
+        state_stub = {"deck_cards": sorted(catalog), "commander_grp_ids": commanders}
+        try:
+            oracle_block = analysis_reference(state_stub, catalog)
+        except Exception:
+            oracle_block = "\n".join(
+                f"{c.get('name', '?')} [grp:{gid}] | {c.get('mana_cost', '')} | "
+                f"{c.get('type_line', '')}: {c.get('oracle_text', '')}"
+                for gid, c in sorted(catalog.items())
+            )
+        context_parts = [oracle_block]
+        if data.get("primary_plan"):
+            context_parts.append(f"CURRENT PRIMARY PLAN: {data['primary_plan']}")
+        if isinstance(turn_context, dict) and turn_context:
+            context_parts.append(
+                "RECENT TURN CONTEXT:\n" + json.dumps(turn_context, ensure_ascii=False)[:1200]
+            )
+        numbered = "\n".join(
+            f"{idx}. [{item['section']} | hint={item['kind_hint']}] {item['text']}"
+            for idx, item in enumerate(items, start=1)
+        )
+        context_parts.append(f"PLAYER STRATEGY TEMPLATE RULES ({len(items)} items):\n{numbered}")
+        user_prompt = "\n\n".join(context_parts)
+
+        options: dict[str, Any] = {
+            "temperature": 0.0,
+            "response_format": _batch_compiler_response_format(catalog),
+        }
+        options.update(
+            accepted_call_kwargs(
+                backend,
+                call_class="background.deck_playbook",
+                reasoning_effort="medium",
+                thinking_token_budget=1536,
+            )
+        )
+        try:
+            raw_reply = backend.complete(_BATCH_COMPILER_SYSTEM_PROMPT, user_prompt, **options)
+        except TypeError:
+            raw_reply = backend.complete(_BATCH_COMPILER_SYSTEM_PROMPT, user_prompt)
+        except Exception as exc:
+            logger.warning("Batch strategy template LLM compile failed; using offline fallback: %s", exc)
+            raw_reply = None
+
+        if raw_reply is not None:
+            try:
+                parsed = _strip_json_object(raw_reply)
+                raw_list = parsed.get("directives") if isinstance(parsed.get("directives"), list) else []
+                seen_ids = set(existing_ids)
+                for idx, entry in enumerate(raw_list[:MAX_DIRECTIVES]):
+                    if not isinstance(entry, dict):
+                        continue
+                    src_text = items[idx]["text"] if idx < len(items) else str(entry.get("rule_text") or "")
+                    synergy_payload = None
+                    if len(entry.get("synergy_pieces") or []) >= 2:
+                        synergy_payload = {
+                            "pieces": entry["synergy_pieces"],
+                            "mana": {"generic": int(entry.get("synergy_mana_generic") or 0)},
+                            "first_turn": int(entry.get("synergy_first_turn") or 1),
+                        }
+                    entry_kind = str(entry.get("kind") or "").strip().lower()
+                    inferred_style, inferred_classes = (
+                        infer_matchup_scope(src_text) if entry_kind == "matchup" else ("", [])
+                    )
+                    opp_style = str(entry.get("opponent_style") or "").strip() or inferred_style
+                    opp_classes = list(entry.get("opponent_classes") or []) or inferred_classes
+                    raw_dir = {
+                        "id": "",
+                        "enabled": True,
+                        "title": entry.get("title"),
+                        "user_text": src_text,
+                        "rule_text": entry.get("rule_text"),
+                        "kind": entry.get("kind"),
+                        "cards": entry.get("cards") or [],
+                        "card_names": entry.get("card_names") or [],
+                        "decision_kinds": entry.get("decision_kinds") or [],
+                        "synergy": synergy_payload,
+                        "opponent_style": opp_style,
+                        "opponent_classes": opp_classes,
+                        "guard_overrides": {
+                            "defer_mulligan_guard": bool(entry.get("defer_mulligan_guard", False)),
+                            "defer_fast_pass": bool(entry.get("defer_fast_pass", False)),
+                            "defer_commander_return": bool(entry.get("defer_commander_return", False)),
+                            "boost_thinking": bool(entry.get("boost_thinking", False)),
+                        },
+                        "oracle_check": {
+                            "status": "warning" if entry.get("oracle_warnings") else "ok",
+                            "warnings": list(entry.get("oracle_warnings") or []),
+                        },
+                        "needs_review": False,
+                    }
+                    norm = normalize_directive(raw_dir, catalog, existing_ids=seen_ids)
+                    if norm is None:
+                        continue
+                    if norm["id"] in seen_ids:
+                        norm["id"] = _slug_id(norm["title"], seen_ids)
+                    seen_ids.add(norm["id"])
+                    compiled_directives.append(norm)
+                    summary_diff.append(f"{norm['kind'].title()}: {norm['rule_text']}")
+                    for w in norm["oracle_check"]["warnings"]:
+                        if w not in all_warnings:
+                            all_warnings.append(w)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to parse batch strategy template JSON; using offline fallback: %s", exc
+                )
+                compiled_directives = []
+
+    if not compiled_directives:
+        seen_ids = set(existing_ids)
+        offline_warn = backend is not None
+        for item in items:
+            norm = _offline_compile_item(
+                item["text"],
+                catalog,
+                kind_hint=item["kind_hint"],
+                existing_ids=seen_ids,
+                offline_warning=offline_warn,
+            )
+            if norm is None:
+                continue
+            if norm["id"] in seen_ids:
+                norm["id"] = _slug_id(norm["title"], seen_ids)
+            seen_ids.add(norm["id"])
+            compiled_directives.append(norm)
+            summary_diff.append(f"{norm['kind'].title()}: {norm['rule_text']}")
+        if offline_warn:
+            all_warnings.append("Compiled offline without rules verification.")
+
+    if not compiled_directives:
+        raise ValueError("Could not compile any valid strategy rules from that template.")
+    if truncated_count > 0:
+        all_warnings.append(
+            f"Template had {len(items) + truncated_count} rules; imported the first {MAX_DIRECTIVES}."
+        )
+
+    return {
+        "ok": True,
+        "directives": compiled_directives,
+        "count": len(compiled_directives),
+        "replace_existing": bool(replace_existing),
+        "truncated_count": truncated_count,
+        "summary_diff": summary_diff,
+        "oracle_warnings": all_warnings[:6],
+    }
+
+
+def apply_user_directives_batch(
+    playbook: Any,
+    directives: list[dict[str, Any]],
+    *,
+    replace_existing: bool = False,
+) -> Any:
+    """Apply a batch of compiled directives atomically with a single Undo snapshot."""
+    if not isinstance(directives, list) or not directives:
+        raise ValueError("No directives to apply.")
+    catalog = getattr(playbook, "catalog", {})
+    existing = [] if replace_existing else list((playbook.data or {}).get("user_directives") or [])
+    seen_ids = {str(item.get("id") or "") for item in existing if isinstance(item, dict)}
+
+    normalized_batch: list[dict[str, Any]] = []
+    for raw in directives:
+        norm = normalize_directive(raw, catalog, existing_ids=seen_ids)
+        if norm is None:
+            continue
+        normalized_batch.append(norm)
+        seen_ids.add(norm["id"])
+
+    if not normalized_batch:
+        raise ValueError("Batch contained no valid directives.")
+
+    if replace_existing:
+        final_list = normalized_batch[:MAX_DIRECTIVES]
+    else:
+        existing_id_set = {
+            str(item.get("id") or "") for item in existing if isinstance(item, dict) and item.get("id")
+        }
+        updated: list[dict[str, Any]] = list(existing)
+        new_items: list[dict[str, Any]] = []
+        allocated = set(existing_id_set)
+        for norm in normalized_batch:
+            item_copy = dict(norm)
+            if item_copy["id"] in allocated:
+                item_copy["id"] = _slug_id(item_copy["title"], allocated)
+            allocated.add(item_copy["id"])
+            new_items.append(item_copy)
+        if len(updated) + len(new_items) > MAX_DIRECTIVES:
+            avail = max(0, MAX_DIRECTIVES - len(updated))
+            raise ValueError(
+                f"Importing {len(new_items)} new notes would exceed the {MAX_DIRECTIVES}-note cap "
+                f"({avail} slots left). Enable 'Replace existing notes' or remove older notes first."
+            )
+        final_list = new_items + updated
+
+    return _with_directives(playbook, final_list, snapshot_prev=True)
 
 
 def compile_strategy_edit(
@@ -863,19 +1460,25 @@ def is_stable_directive(directive: dict[str, Any]) -> bool:
 
 
 __all__ = [
+    "BLANK_STRATEGY_TEMPLATE_EN",
+    "BLANK_STRATEGY_TEMPLATE_JP",
     "DIRECTIVE_KINDS",
     "MAX_DIRECTIVES",
     "SOFT_DIRECTIVE_CAP",
     "VALID_ZONES",
     "apply_user_directive",
+    "apply_user_directives_batch",
+    "blank_strategy_template",
     "carry_over_user_directives",
     "compile_strategy_edit",
+    "compile_strategy_template",
     "compute_strategy_rev",
     "delete_user_directive",
     "infer_matchup_scope",
     "is_stable_directive",
     "normalize_directive",
     "normalize_user_directives",
+    "parse_strategy_template",
     "reset_user_directives",
     "toggle_user_directive",
     "undo_user_directives",

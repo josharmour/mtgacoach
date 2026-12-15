@@ -1452,6 +1452,9 @@ class BoardAssessment:
     poison_fact: str = ""
     poison_turns: int | None = None
     poison_urgent: bool = False
+    devotion: dict[str, int] = field(default_factory=dict)
+    devotion_fact: str = ""
+    library_threshold_fact: str = ""
     unknown_bodies: tuple[str, ...] = ()
 
     @property
@@ -1531,6 +1534,10 @@ class BoardAssessment:
             line += " | " + self.decking_fact
         if self.poison_fact:
             line += " | " + self.poison_fact
+        if self.devotion_fact:
+            line += " | " + self.devotion_fact
+        if self.library_threshold_fact:
+            line += " | " + self.library_threshold_fact
         if self.flags:
             line += " | !! " + "; ".join(self.flags)
         return line
@@ -1757,6 +1764,7 @@ def _signature(state: dict) -> tuple:
             c.get("is_copy"),
             c.get("is_phased_out"),
             c.get("face_down"),
+            c.get("mana_cost"),
             tuple(c.get("removed_abilities") or ()),
         )
         for c in state.get("battlefield") or []
@@ -1836,6 +1844,9 @@ def _signature(state: dict) -> tuple:
         hand,
         len(state.get("graveyard") or []),
         zones.get("library_count"),
+        zones.get("library_count_source"),
+        state.get("starting_deck_size"),
+        len(state.get("deck_cards") or []) if isinstance(state.get("deck_cards"), list) else 0,
         zones.get("opponent_hand_count"),
         bool(state.get("deck_catalog")),  # the deck curve only exists on prepared states
         command,
@@ -2657,6 +2668,15 @@ def _assess(state: dict) -> BoardAssessment | None:
     if str(zones.get("library_count_source") or "") == "unknown":
         library = None
 
+    own_bf_cards = [c for c in battlefield if isinstance(c, dict) and _controller(c) == model.local]
+    devotion_map, devotion_fact, library_threshold_fact = _devotion_and_library_facts(
+        state,
+        local_seat=model.local,
+        own_battlefield=own_bf_cards,
+        hand=hand,
+        library_count=library,
+    )
+
     result = BoardAssessment(
         turn=turn,
         our_turn=our_turn,
@@ -2705,6 +2725,9 @@ def _assess(state: dict) -> BoardAssessment | None:
         poison_fact=poison.fact() if poison is not None else "",
         poison_turns=poison.turns if poison is not None else None,
         poison_urgent=bool(poison and poison.urgent),
+        devotion=devotion_map,
+        devotion_fact=devotion_fact,
+        library_threshold_fact=library_threshold_fact,
         line_search=search,
         lines=list(found.lines) if found is not None else [],
         posture=posture,
@@ -2722,6 +2745,118 @@ def _assess(state: dict) -> BoardAssessment | None:
     )
     result.elapsed_ms = (time.perf_counter() - started) * 1000
     return result
+
+
+_DEVOTION_COLOR_WORD_RE = re.compile(
+    r"\bdevotion to (white|blue|black|red|green)(?:\s+and\s+(white|blue|black|red|green))?\b",
+    re.I,
+)
+_DEVOTION_ANY_RE = re.compile(
+    r"\bdevotion to (?:that|the chosen) colou?r\b|\bdevotion to each\b",
+    re.I,
+)
+_DEVOTION_WORD_TO_LETTER = {
+    "white": "W",
+    "blue": "U",
+    "black": "B",
+    "red": "R",
+    "green": "G",
+}
+
+
+def _devotion_and_library_facts(
+    state: dict,
+    *,
+    local_seat: int | None,
+    own_battlefield: list[dict],
+    hand: list[dict],
+    library_count: int | None,
+) -> tuple[dict[str, int], str, str]:
+    """Oracle-gated devotion totals and library-vs-starting-deck threshold facts.
+
+    Returns ``({}, '', '')`` unless one of our visible cards (battlefield, hand,
+    graveyard, or command zone) references devotion or a library-vs-starting-deck
+    comparison, keeping unrelated games completely free of extra prompt lines.
+    """
+    visible: list[dict] = list(own_battlefield) + [c for c in hand if isinstance(c, dict)]
+    for zone_name in ("graveyard", "command", "stack"):
+        zone_cards = state.get(zone_name)
+        if not isinstance(zone_cards, (list, tuple)):
+            continue
+        for card in zone_cards:
+            if not isinstance(card, dict):
+                continue
+            owner = card.get("owner_seat_id") or card.get("controller_seat_id")
+            if local_seat is not None and owner is not None and owner != local_seat:
+                continue
+            visible.append(card)
+
+    wanted_colors: list[str] = []
+    any_devotion = False
+    wants_starting_deck = False
+    for card in visible:
+        text = str(card.get("oracle_text") or "")
+        if not text:
+            continue
+        low = text.lower()
+        if "devotion" in low:
+            for match in _DEVOTION_COLOR_WORD_RE.finditer(low):
+                for grp in (match.group(1), match.group(2)):
+                    if not grp:
+                        continue
+                    letter = _DEVOTION_WORD_TO_LETTER[grp]
+                    if letter not in wanted_colors:
+                        wanted_colors.append(letter)
+            if _DEVOTION_ANY_RE.search(low):
+                any_devotion = True
+        if "starting deck" in low and "library" in low:
+            wants_starting_deck = True
+
+    devotion_map: dict[str, int] = {}
+    devotion_fact = ""
+    if wanted_colors or any_devotion:
+        from arenamcp.mana_potential import devotion_by_color
+
+        devotion_map = devotion_by_color(own_battlefield)
+        if any_devotion:
+            ordered_colors = [
+                c for c, v in sorted(devotion_map.items(), key=lambda kv: (-kv[1], kv[0])) if v > 0
+            ]
+            for c in wanted_colors:
+                if c not in ordered_colors:
+                    ordered_colors.append(c)
+        else:
+            ordered_colors = wanted_colors
+        if ordered_colors:
+            devotion_fact = "devotion " + ", ".join(f"{c}={devotion_map[c]}" for c in ordered_colors)
+        else:
+            devotion_fact = "devotion 0"
+
+    library_threshold_fact = ""
+    if wants_starting_deck and isinstance(library_count, int) and not isinstance(library_count, bool):
+        starting_size = _int(state.get("starting_deck_size"))
+        if not starting_size:
+            deck_cards = state.get("deck_cards") or []
+            if isinstance(deck_cards, list) and len(deck_cards) >= 40:
+                cmd_ids = state.get("commander_grp_ids") or []
+                extra_cmd = (
+                    len(cmd_ids)
+                    if isinstance(cmd_ids, list) and cmd_ids and len(deck_cards) in (59, 99)
+                    else 0
+                )
+                starting_size = len(deck_cards) + extra_cmd
+        if starting_size and starting_size > 0:
+            if library_count > starting_size:
+                library_threshold_fact = (
+                    f"library {library_count} vs starting {starting_size} "
+                    f"(exceeds by {library_count - starting_size})"
+                )
+            else:
+                need = starting_size - library_count + 1
+                library_threshold_fact = (
+                    f"library {library_count} vs starting {starting_size} (need +{need} to exceed)"
+                )
+    return devotion_map, devotion_fact, library_threshold_fact
 
 
 def _their_walkers(battlefield: list[dict], opponent: int | None) -> str:

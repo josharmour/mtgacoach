@@ -1142,7 +1142,15 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 raw_ud = prior_pb.data.get("user_directives")
                 if isinstance(raw_ud, list) and raw_ud:
                     existing_directives = list(raw_ud)
-            playbook = None if refresh else prior_pb
+            # A skeleton playbook created only to hold imported Pilot Notes still needs full base analysis.
+            is_skeleton_pb = (
+                prior_pb is not None
+                and isinstance(getattr(prior_pb, "data", None), dict)
+                and not str(prior_pb.data.get("primary_plan") or "").strip()
+                and not (prior_pb.data.get("mechanisms") or [])
+                and not isinstance(prior_pb.data.get("study"), dict)
+            )
+            playbook = None if (refresh or is_skeleton_pb) else prior_pb
             source = "cache"
             waits = 0
             while playbook is None:
@@ -1360,7 +1368,20 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             # mid-build (tests/test_deck_analysis_cancel.py:42).
             return not (cancel and cancel.is_set()) and not (in_match and in_match())
 
-        playbook = None if refresh else self._cached_playbook(identity, game_state, modes=("idle",))
+        prior_pb = self._cached_playbook(identity, game_state, modes=("idle",))
+        existing_directives: list[dict] | None = None
+        if prior_pb is not None and isinstance(getattr(prior_pb, "data", None), dict):
+            raw_ud = prior_pb.data.get("user_directives")
+            if isinstance(raw_ud, list) and raw_ud:
+                existing_directives = list(raw_ud)
+        is_skeleton_pb = (
+            prior_pb is not None
+            and isinstance(getattr(prior_pb, "data", None), dict)
+            and not str(prior_pb.data.get("primary_plan") or "").strip()
+            and not (prior_pb.data.get("mechanisms") or [])
+            and not isinstance(prior_pb.data.get("study"), dict)
+        )
+        playbook = None if (refresh or is_skeleton_pb) else prior_pb
         if playbook is not None:
             playbook, built = self._ensure_cached_study(
                 playbook,
@@ -1411,6 +1432,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 progress=progress,
                 cancel=cancel_event,
                 outside_match=True,
+                existing_user_directives=existing_directives,
             )
             if not wanted():
                 raise ValueError("Deck preparation paused for active play")
