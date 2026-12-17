@@ -210,10 +210,39 @@ def _effect_text(card: dict) -> str:
     return cleaned.lower()
 
 
+def _aura_grant(card: dict, target: dict, text: str) -> str:
+    """Only unconditional attachments and immediate grants on the enchanted creature."""
+    from arenamcp.combat_keywords import has_combat_keyword, is_creature_now
+    from arenamcp.combat_protection import protected_from_source
+    from arenamcp.target_effects import creature_aura_scope
+
+    if not is_creature_now(target) or target.get("is_phased_out"):
+        return ""
+    if not hand_card({**card, "rarity": card.get("rarity") or "-"}).instant_speed:
+        return ""
+    host = str(target.get("oracle_text") or "").lower()
+    if has_combat_keyword(target, "shroud") or protected_from_source(target, card):
+        return ""
+    if re.search(r"can['’]t be (?:enchanted|the target)|protection from (?:auras|enchantments)", host):
+        return ""
+    if creature_aura_scope(card) not in ("either", "self"):
+        return ""
+    match = re.search(
+        r"(?m)^(?:enchanted creature has (hexproof|shroud|indestructible)"
+        r"|when this aura enters(?: the battlefield)?, enchanted creature gains "
+        r"(hexproof|shroud|indestructible) until end of turn)\.?$",
+        text,
+    )
+    return (match[1] or match[2]) if match else ""
+
+
 def _shield_kind(card: dict, target: dict, threat_text: str) -> str:
     """Return the supported mechanism, not a blanket promise of protection."""
     target_types = str(target.get("type_line") or "").lower()
     text = _effect_text(card)
+    if re.search(r"\baura\b", str(card.get("type_line") or "").lower()):
+        grant = _aura_grant(card, target, text)
+        return _grant_kind(grant, target_types, threat_text)
     matches = [*_SHIELD.finditer(text), *_GROUP_SHIELD.finditer(text)]
     for match in matches:
         what = match.group(0).split(" you control")[0]
@@ -226,21 +255,27 @@ def _shield_kind(card: dict, target: dict, threat_text: str) -> str:
         keywords = str(target.get("oracle_text") or "").lower()
         if targeted and ("shroud" in keywords or "shroud" in target.get("keywords", ())):
             continue
-        # Unqualified hexproof/shroud stops opposing targeting regardless of color.
-        if re.search(r"\b(?:hexproof(?! from)|shroud)\b", grant):
-            return "targeting"
-        if "protection from the color of your choice" in grant:
-            # Do not promise protection from colorless sources or unknown colors.
-            continue
-        if _INDESTRUCTIBLE.search(grant) and not _NOT_DESTROY.search(threat_text):
-            if re.search(r"\bdestroy\b", threat_text):
-                return "destruction"
-            if (
-                "creature" in target_types
-                and "planeswalker" not in target_types
-                and re.search(r"\bdeals?\b.*\bdamage\b", threat_text)
-            ):
-                return "destruction"
+        kind = _grant_kind(grant, target_types, threat_text)
+        if kind:
+            return kind
+    return ""
+
+
+def _grant_kind(grant: str, target_types: str, threat_text: str) -> str:
+    # Unqualified hexproof/shroud stops opposing targeting regardless of color.
+    if re.search(r"\b(?:hexproof(?! from)|shroud)\b", grant):
+        return "targeting"
+    if "protection from the color of your choice" in grant:
+        return ""
+    if _INDESTRUCTIBLE.search(grant) and not _NOT_DESTROY.search(threat_text):
+        if re.search(r"\bdestroy\b", threat_text):
+            return "destruction"
+        if (
+            "creature" in target_types
+            and "planeswalker" not in target_types
+            and re.search(r"\bdeals?\b.*\bdamage\b", threat_text)
+        ):
+            return "destruction"
     return ""
 
 
@@ -272,6 +307,7 @@ def shield_responses(state: dict[str, Any], *, payable_ids=None) -> list[ShieldR
     ]
     if not castable:
         return []
+    targets_by_cast = state.get("_shield_cast_targets") or {}
     found: list[ShieldResponse] = []
     for obj in stack:
         if not isinstance(obj, dict):
@@ -290,7 +326,14 @@ def shield_responses(state: dict[str, Any], *, payable_ids=None) -> list[ShieldR
         for target in hit:
             answers = tuple(
                 dict.fromkeys(
-                    str(c.get("name") or "?") for c in castable if _protects(c, target, threat_text)
+                    str(c.get("name") or "?")
+                    for c in castable
+                    if (
+                        "aura" not in str(c.get("type_line") or "").lower()
+                        or not (hosts := targets_by_cast.get(c.get("instance_id")))
+                        or target.get("instance_id") in hosts
+                    )
+                    and _protects(c, target, threat_text)
                 )
             )
             if answers:
@@ -313,7 +356,7 @@ def shield_responses(state: dict[str, Any], *, payable_ids=None) -> list[ShieldR
 def shield_response_note(state: dict[str, Any]) -> str:
     """One prompt line per protectable target, or "" (no opponent removal aimed at us we can answer)."""
     lines = []
-    for response in shield_responses(state):
+    for response in shield_responses(state, payable_ids=state.get("_shield_cast_targets")):
         outcome = (
             "it then has no legal target and does nothing"
             if response.fizzles

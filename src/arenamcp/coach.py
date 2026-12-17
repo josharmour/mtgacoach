@@ -1066,7 +1066,9 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             ):
                 self._deck_yielded_for_first_plan = True
                 if manager is not None:
-                    STRATEGIC_LANE.reserve_next("game_plan", 30.0)
+                    STRATEGIC_LANE.reserve_next(
+                        "game_plan", 30.0, opening=getattr(manager, "_opening_timing", None)
+                    )
                 logger.info(
                     "Deck playbook yields its occupied lane: first game plan has waited %.0fs",
                     time.monotonic() - since,

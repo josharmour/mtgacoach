@@ -171,6 +171,27 @@ def is_skipped_call_text(text: Any) -> bool:
     )
 
 
+@dataclass
+class _OpeningTiming:
+    """First quiet settled poll to prompt snapshot. Never include IDs, cards or text."""
+
+    on_play: bool
+    settled_ns: int = field(default_factory=time.monotonic_ns)
+    marks: dict[str, int] = field(default_factory=dict)
+    result: str = "pending"
+
+    def mark(self, stage: str) -> None:
+        self.marks.setdefault(stage, (time.monotonic_ns() - self.settled_ns) // 1_000_000)
+
+    def snapshot(self) -> dict:
+        return {
+            "on_play": self.on_play,
+            **self.marks.copy(),
+            "first_result": self.result,
+            "prompt_ms": (time.monotonic_ns() - self.settled_ns) // 1_000_000,
+        }
+
+
 class StrategicLane:
     """At most one background strategic model job in flight, process-wide.
 
@@ -190,10 +211,17 @@ class StrategicLane:
         self._since = 0.0
         self._reserved_job = ""
         self._reserved_until = 0.0
+        self._deck_handoff: _OpeningTiming | None = None
 
-    def reserve_next(self, job: str, seconds: float) -> None:
+    def reserve_next(self, job: str, seconds: float, *, opening: _OpeningTiming | None = None) -> None:
         """Bounded handoff: the cancelled owner must still release its own token."""
         with self._cond:
+            # Reservation signals cancellation intent. Only the current deck
+            # owner's matching release confirms the client lane became free.
+            if opening is not None:
+                opening.mark("deck_cancel_requested_ms")
+                if self._job == "deck_playbook":
+                    self._deck_handoff = opening
             self._reserved_job = job
             self._reserved_until = time.monotonic() + max(0.0, seconds)
             self._cond.notify_all()
@@ -219,6 +247,7 @@ class StrategicLane:
 
     def _take_locked(self, job: str) -> object:
         token = object()
+        self._deck_handoff = None  # a presumed leak is not a release
         self._token, self._job, self._since = token, job, time.monotonic()
         if self._reserved_job == job or self._since >= self._reserved_until:
             self._reserved_job, self._reserved_until = "", 0.0
@@ -243,6 +272,9 @@ class StrategicLane:
     def release(self, token: object | None) -> None:
         with self._cond:
             if token is not None and token is self._token:
+                if self._deck_handoff is not None:
+                    self._deck_handoff.mark("deck_lane_released_ms")
+                    self._deck_handoff = None
                 self._token, self._job = None, ""
                 self._cond.notify_all()
 
@@ -6437,6 +6469,7 @@ class GamePlanManager:
         self._generation = 0
         self._match_id: str | None = None
         self._game_number = 0
+        self._opening_timing: _OpeningTiming | None = None
         self._observed_turn = 0
         # The match ledger (plan_ledger.py): per-turn plan step, decisions and
         # board swing, fed to every reform. Decisions come from the planner
@@ -6526,6 +6559,7 @@ class GamePlanManager:
             self._stall_hint = ""
             self._match_id = None
             self._game_number = 0
+            self._opening_timing = None
             self._observed_turn = 0
             self._ledger.reset()
             self._opponent_read = OpponentRead()
@@ -6569,6 +6603,17 @@ class GamePlanManager:
                 self._match_id = match_id
             if game_number:
                 self._game_number = game_number
+            if (
+                turn == 1
+                and self._opening_timing is None
+                and not self._plan_attempts
+                and self._plan is None
+                and not game_state.get("game_over")
+                and not game_state.get("stack")
+                and _settled_opening(game_state)
+                and not _opening_hand_pending(game_state)
+            ):
+                self._opening_timing = _OpeningTiming(self._our_turn(game_state))
             if turn > self._observed_turn:
                 # Refresh the structured upkeep snapshot BEFORE the ledger
                 # captures it: a new turn's entry must describe the board as it
@@ -6936,7 +6981,13 @@ class GamePlanManager:
             step = {**step, "attack": ""}
         return step
 
-    def strategy_block(self, game_state: dict[str, Any] | None, *, with_lines: bool = True) -> str:
+    def strategy_block(
+        self,
+        game_state: dict[str, Any] | None,
+        *,
+        with_lines: bool = True,
+        opening_timing: dict | None = None,
+    ) -> str:
         """Fresh ROLE + this turn + facts for ``game_state``, then the plan spine.
 
         Adds the opponent's instant-speed interaction verdict (no card names)
@@ -6951,6 +7002,16 @@ class GamePlanManager:
             if self._plan is not None and state is not None:
                 self._update_plan_synergies_locked(self._plan, state)
             plan, refresh_failed = self._snapshot_plan_locked()
+            # Sample under the same lock as the prompt's plan, even when it
+            # is absent. A response arriving during rendering is too late.
+            if (
+                opening_timing is not None
+                and self._opening_timing is not None
+                and state
+                and state.get("match_id") == self._match_id
+                and _round(state.get("game_number")) == self._game_number
+            ):
+                opening_timing.update(self._opening_timing.snapshot())
         assessment = assess(state) if state is not None else None
         risk = opponent_interaction(state, self._tricks()) if state is not None else None
         verdict = risk.verdict_line() if risk is not None and risk.known else ""
@@ -7269,6 +7330,8 @@ class GamePlanManager:
             if token is None:
                 logger.debug("Game plan reform (%s) waits: %s holds the lane", reason, STRATEGIC_LANE.holder)
                 return False
+            if self._opening_timing is not None and not self._plan_attempts:
+                self._opening_timing.mark("admitted_ms")
             snapshot = deepcopy(game_state)
             generation = self._generation
             cancel = threading.Event()
@@ -7304,6 +7367,10 @@ class GamePlanManager:
                     # An abandoned reform (superseded or reset) already
                     # cleared these; a newer reform may own them by now.
                     if self._inflight_cancel is cancel:
+                        if self._opening_timing is not None and self._plan_attempts == 1:
+                            timing = self._opening_timing
+                            if timing.result == "pending":
+                                timing.result = "not_adopted"
                         self._inflight = False
                         self._inflight_cancel = None
                         self._inflight_lane = None
@@ -7452,6 +7519,12 @@ class GamePlanManager:
         self._inflight = False
         self._inflight_cancel = None
         self._inflight_lane = None
+        if (
+            self._opening_timing is not None
+            and self._plan_attempts == 1
+            and self._opening_timing.result == "pending"
+        ):
+            self._opening_timing.result = "abandoned"
         STRATEGIC_LANE.release(lane)
 
     def maybe_reform(
@@ -7586,6 +7659,9 @@ class GamePlanManager:
                     )
                 self._plan_outcome = "late objective only" if plan.objective_only else "ok"
                 self._plan = plan
+                if _cancel is not None and self._opening_timing is not None and self._plan_attempts == 1:
+                    self._opening_timing.mark("adopted_ms")
+                    self._opening_timing.result = "objective_only" if plan.objective_only else "validated"
                 try:
                     if not plan.objective_only:
                         self._refresh_upkeep_state_locked(game_state)
@@ -8682,6 +8758,14 @@ class GamePlanManager:
         remaining = self._timeout if deadline is None else min(self._timeout, deadline - time.monotonic())
         if remaining <= 0:
             raise TimeoutError("game-plan reform time budget exhausted")
+        timing = self._opening_timing
+        if (
+            timing is not None
+            and cancel is not None
+            and cancel is self._inflight_cancel
+            and self._plan_attempts == 1
+        ):
+            timing.mark("backend_dispatch_ms")  # client call boundary, not server admission
         return self._backend.complete(
             system_prompt,
             user_message,
