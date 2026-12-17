@@ -387,6 +387,8 @@ class GamePlan:
     one_step_synergies: list[dict] = field(default_factory=list)
     active_switches: list[dict] = field(default_factory=list)
     applied_directives: list[dict] = field(default_factory=list)
+    # A late first answer can supply an objective, never a current turn line.
+    objective_only: bool = False
 
     def is_empty(self) -> bool:
         return not (self.win_conditions or self.path or self.develop_next or self.turn_plan)
@@ -401,6 +403,11 @@ class GamePlan:
         :func:`compose_strategy_block` has already rendered them up front.
         """
         wins = "; ".join(w for w in self.win_conditions if w) or "(undetermined)"
+        if self.objective_only:
+            return (
+                f"\nEarlier objective from turn {self.turn_formed} (unverified): {wins}. "
+                "Recheck viability against the current board. Choose a fresh line."
+            )
         lines = [f"\nGAME PLAN (formed turn {self.turn_formed} — your strategic spine for this game):"]
         if self.role and with_role_and_turns:
             reason = f" — {self.role_reason}" if self.role_reason else ""
@@ -498,6 +505,8 @@ class GamePlan:
 
     def as_coach_intro(self) -> str:
         """One-line plan framing prepended to spoken coach advice."""
+        if self.objective_only:
+            return ""
         primary = next((w for w in self.win_conditions if w), "")
         bits = []
         if self.path:
@@ -5880,6 +5889,7 @@ class GamePlanManager:
     # call does not share the server with the decision call it would delay.
     _ROUTINE_REASONS = frozenset(
         {
+            "late plan refresh",
             "deck playbook changed",
             "new opposing permanent",
             "new opposing threat",
@@ -6892,6 +6902,8 @@ class GamePlanManager:
                 "cancels": self._plan_cancels,
                 "effort": plan.effort if plan is not None else "",
             }
+            if plan is not None and plan.objective_only:
+                status["state"] = status["lifecycle"] = "objective_only"
             if plan is None and turn >= 3 and self._no_plan_warned_turn != turn:
                 self._no_plan_warned_turn = turn
                 last_label = self._plan_outcome or (
@@ -6924,7 +6936,8 @@ class GamePlanManager:
             if self._plan is not None and isinstance(game_state, dict):
                 self._update_plan_synergies_locked(self._plan, game_state)
             payload: dict[str, Any] = dict(self._plan.as_payload()) if self._plan else {}
-        payload["plan_status"] = self.plan_status(game_state)
+            # Never pair an earlier objective with a newer plan's ready flag.
+            payload["plan_status"] = self.plan_status(game_state)
         if isinstance(game_state, dict):
             try:
                 from arenamcp.board_assessment import assess
@@ -7373,17 +7386,27 @@ class GamePlanManager:
                 self._plan_outcome = "arrived late"
                 return self._plan
             if plan is not None and self._observed_turn > plan_turn:
-                # 2026-10-10 Brawl: with no plan at all (or after 2+ consecutive
-                # supersedes, #141), a late one still carries the win condition,
-                # path and lessons; the validator's turn steps are re-grounded on
-                # the next reform.
+                # Validation ran on the dispatch snapshot. Never publish its
+                # actionable fields after their turn, even on the first call.
+                # Keep the previous plan if the answer has no usable objective.
+                if not any(str(w).strip() for w in plan.win_conditions):
+                    self._plan_outcome = "arrived late without objective"
+                    self._last_attempt_at = time.monotonic()
+                    return self._plan
                 logger.info(
-                    "Keeping the late game plan for turn %d (arrived on turn %d): %s",
+                    "Keeping only the objective for turn %d (arrived on turn %d): %s",
                     plan_turn,
                     self._observed_turn,
                     "there was no plan"
                     if self._plan is None
                     else f"after {self._consecutive_supersedes} consecutive supersedes",
+                )
+                plan = GamePlan(
+                    win_conditions=list(plan.win_conditions),
+                    turn_formed=plan.turn_formed,
+                    effort=plan.effort,
+                    basis=plan.basis,
+                    objective_only=True,
                 )
             if plan is None and not self._plan_outcome.startswith(("yielded", "superseded")):
                 failure = getattr(self, "_reform_failure", "") or "no usable plan from the model"
@@ -7403,10 +7426,11 @@ class GamePlanManager:
                         plan_turn,
                         "; ".join(late),
                     )
-                self._plan_outcome = "ok"
+                self._plan_outcome = "late objective only" if plan.objective_only else "ok"
                 self._plan = plan
                 try:
-                    self._refresh_upkeep_state_locked(game_state)
+                    if not plan.objective_only:
+                        self._refresh_upkeep_state_locked(game_state)
                 except Exception as error:  # pragma: no cover - defensive
                     logger.debug("plan upkeep refresh on adopt skipped: %s", error)
                 self._refresh_failed = None
@@ -7600,6 +7624,8 @@ class GamePlanManager:
                 "planned step unavailable",
                 f"the plan's step for turn {target} names cards we no longer have",
             )
+        if self._plan.objective_only:
+            return fire("late plan refresh", "the initial line expired before it arrived")
         # E5b: no time-based refresh — an unchanged board keeps its plan.
         return ""
 
