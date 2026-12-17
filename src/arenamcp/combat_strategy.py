@@ -1968,12 +1968,17 @@ def losing_attack_prompt(state: dict, context: dict) -> str:
     losing = losing_attackers(state, identities)
     blocks: list[str] = []
     if losing:
+        # Token swarms often have identical counter-blocks. Keep every ID and
+        # group only exact explanations, including the effect on other attackers.
+        by_reason: dict[str, list[str]] = {}
+        for iid, reason in losing.items():
+            by_reason.setdefault(reason, []).append(f"Attacker [{iid}]")
         blocks.append(
             "\nCOMPUTED COUNTER-BLOCKS (attacks at the opponent):\n"
             + "\n".join(
                 [
                     "The defending player chooses blockers. Do not assume they accept your preferred trade.",
-                    *(f"- Attacker [{iid}]: {reason}" for iid, reason in losing.items()),
+                    *(f"- {', '.join(labels)}: {reason}" for reason, labels in by_reason.items()),
                     "Reassess for a different attacker group or planeswalker recipient; these are not legality restrictions. "
                     "Verified strictly dominated attacks (0 damage through, attacker dies, blocker survives, no trigger/trick/lethal) "
                     "are enforced by the combat verifier.",
