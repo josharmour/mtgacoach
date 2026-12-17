@@ -389,6 +389,7 @@ class GameState(_GameStateAnnotationsMixin):
         # Persistent loss-of-all annotations and the native GRE abilities they
         # masked, until a newer explicit ability list supersedes that evidence.
         "_ability_loss_targets": dict,
+        "_masked_hexproof_targets": dict,
         "_masked_ability_ids": dict,
         # Persistent player-targeted AnnotationType_AddAbility records:
         # annotation id -> (sorted seat_ids, sorted ability_grp_ids). Cleared on
@@ -1012,6 +1013,9 @@ class GameState(_GameStateAnnotationsMixin):
                     for annotation_id, (source, target) in self._attachments.items()
                 },
                 "ability_loss_targets": {str(k): list(v) for k, v in self._ability_loss_targets.items()},
+                "masked_hexproof_targets": {
+                    str(k): list(v) for k, v in self._masked_hexproof_targets.items()
+                },
                 "masked_ability_ids": {str(k): list(v) for k, v in self._masked_ability_ids.items()},
                 "player_ability_annotations": {
                     str(annotation_id): [list(seats), list(gids)]
@@ -1319,7 +1323,7 @@ class GameState(_GameStateAnnotationsMixin):
                             source, target = _coerce_int(pair[0], 0), _coerce_int(pair[1], 0)
                             if _coerce_int(annotation_id, 0) and source and target:
                                 self._attachments[_coerce_int(annotation_id, 0)] = (source, target)
-                for key in ("ability_loss_targets", "masked_ability_ids"):
+                for key in ("ability_loss_targets", "masked_ability_ids", "masked_hexproof_targets"):
                     saved = checkpoint.get(key)
                     values = {}
                     if isinstance(saved, dict):

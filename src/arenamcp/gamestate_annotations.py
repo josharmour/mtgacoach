@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 
 from arenamcp.combat_keywords import ability_keywords
 from arenamcp.gamestate_models import GameObjectKind, ZoneType
@@ -61,7 +62,7 @@ class _GameStateAnnotationsMixin:
         to abilities in that frame. Later native lists can show new grants.
         """
         losses = self._ability_loss_targets
-        if not losses and not persistent:
+        if not losses and not persistent and not self._masked_hexproof_targets:
             return
         previous = {iid for ids in losses.values() for iid in ids}
         if message.get("type") == "GameStateType_Full":
@@ -94,16 +95,20 @@ class _GameStateAnnotationsMixin:
                 losses.pop(aid, None)
 
         active = {iid for ids in losses.values() for iid in ids}
-        if not (previous or active):
+        if not (previous or active or self._masked_hexproof_targets):
             return
         refreshed = {
             _coerce_int(data.get("instanceId"), 0)
             for data in objects
             if "uniqueAbilities" in data or "abilities" in data
         }
+        protected = self._expire_masked_hexproof(message, persistent, active, refreshed)
         for iid in previous | active:
             obj = self.game_objects.get(iid)
-            if obj is None or iid in refreshed:
+            # An exact temporary grant while masked says nothing about the
+            # underlying card. A native list on unmask always supersedes it.
+            veil_only = obj and iid in active and iid in protected and obj.ability_grp_ids == [10]
+            if obj is None or (iid in refreshed and not veil_only):
                 self._masked_ability_ids.pop(iid, None)
             if obj is None:
                 continue
@@ -112,6 +117,8 @@ class _GameStateAnnotationsMixin:
                 obj.removed_abilities = [a for a in obj.removed_abilities if a != "all"]
                 saved = self._masked_ability_ids.pop(iid, None)
                 if saved is not None and zone and zone.zone_type == ZoneType.BATTLEFIELD:
+                    if iid in protected and 10 in obj.ability_grp_ids:
+                        saved = [*saved, 10]
                     obj.ability_grp_ids = saved
                     obj.keywords = ability_keywords(saved)
                 continue
@@ -125,6 +132,56 @@ class _GameStateAnnotationsMixin:
                 obj.granted_abilities = []
             if "all" not in obj.removed_abilities:
                 obj.removed_abilities = [*obj.removed_abilities, "all"]
+
+    def _expire_masked_hexproof(
+        self, message: dict, persistent: list, active: set[int], refreshed: set[int]
+    ) -> set[int]:
+        """Snakeskin Veil on an Elk. GRE can end the grant by annotation ID alone.
+
+        Limit inference to explicit hexproof grants on objects whose printed
+        abilities are suppressed. A fresh native list always wins. Do not
+        generalize this to abilities with per-instance costs such as ward.
+        """
+        grants = self._masked_hexproof_targets
+        before = Counter(iid for targets in grants.values() for iid in targets)
+        if message.get("type") == "GameStateType_Full":
+            grants.clear()
+        for aid in _ensure_int_list(message.get("diffDeletedPersistentAnnotationIds")):
+            grants.pop(aid, None)
+        for ann in _ensure_dict_list(persistent):
+            aid = _coerce_int(ann.get("id"), 0)
+            if aid <= 0 or "AnnotationType_AddAbility" not in _ensure_list(ann.get("type")):
+                continue
+            gids = _extract_ability_grp_ids(_ensure_dict_list(ann.get("details")), {})
+            if gids and "affectedIds" in ann:
+                grants[aid] = _ensure_int_list(ann["affectedIds"]) if 10 in gids else []
+        # A tracked grant can outlive the Aura. Follow it through unmasking.
+        tracked = active | before.keys()
+        for aid, targets in list(grants.items()):
+            remaining = tracked.intersection(targets)
+            if remaining:
+                grants[aid] = sorted(remaining)
+            else:
+                del grants[aid]
+        current = Counter(iid for targets in grants.values() for iid in targets)
+        for iid, count in (before - current).items():
+            obj = self.game_objects.get(iid)
+            if (
+                not obj
+                or (zone := self.zones.get(obj.zone_id)) is None
+                or zone.zone_type != ZoneType.BATTLEFIELD
+            ):
+                continue
+            if iid not in current:
+                obj.granted_abilities = [a for a in obj.granted_abilities if a != "10"]
+            if iid not in refreshed and 10 in obj.ability_grp_ids:
+                # GRE can list the keyword once even with two grants.
+                ids = list(obj.ability_grp_ids)
+                for _ in range(min(count, ids.count(10) - int(iid in current))):
+                    ids.remove(10)
+                obj.ability_grp_ids = ids
+                obj.keywords = ability_keywords(obj.ability_grp_ids)
+        return set(current)
 
     def _is_battlefield_zone_dest(self, zone_dest: object, obj: object) -> bool:
         """True when a ZoneTransfer destination names the battlefield zone."""
