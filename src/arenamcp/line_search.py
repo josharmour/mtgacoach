@@ -107,6 +107,7 @@ from arenamcp.combat_protection import (
     protection_qualities,
     source_colors,
 )
+from arenamcp.cost_reduction import _STATIC_REDUCER, _reduction_for, _static_reducers, reduced_mana_value
 from arenamcp.line_search_moves import (
     ALIVE,
     DEAD,
@@ -121,6 +122,7 @@ from arenamcp.line_search_moves import (
     ParanoidOpponent,
     Step,
     Variant,
+    _bodies,
     bullets,
     classify,
     hand_info,
@@ -2021,31 +2023,42 @@ def _our_creature_mana_sources(
     return found
 
 
-def _swept_creature_mana_indices(
+def _swept_creature_ids(
     spell: dict,
     mode: str,
-    creature_mana: list[tuple[dict, frozenset[str], bool]],
+    permanents: list[dict],
+    attachments: dict,
     *,
-    turn_index: int,
-    our_turn: bool,
-) -> list[int]:
-    """Indices into ``creature_mana`` removed by casting ``spell`` (with ``mode``) on ``turn_index``."""
-    if not creature_mana:
-        return []
+    check_phased: bool,
+) -> set[int]:
+    """Python identities of projected creatures removed, including cards without Arena IDs."""
     effects = _creature_sweeper_effects(spell, mode)
     if not effects:
-        return []
-    check_phased = turn_index == 0 and our_turn
+        return set()
+    return {
+        id(card) for card in permanents if _swept_on_board(card, spell, effects, attachments, check_phased)
+    }
+
+
+def _swept_on_board(card, spell, effects, attachments, check_phased):
+    return _creature_swept_by(
+        card,
+        spell,
+        effects,
+        phased_out_now=bool(check_phased and card.get("is_phased_out")),
+        attached_indestructible=any(
+            kw.lower() == "indestructible"
+            for kw in attached_granted_keywords(attachments.get(_int(card.get("instance_id")), []))
+        ),
+    )
+
+
+def _after_replay_sweep(bodies, spell_card, effects, later, attachments, check_phased):
     return [
-        idx
-        for idx, (card, _produces, att_indestructible) in enumerate(creature_mana)
-        if _creature_swept_by(
-            card,
-            spell,
-            effects,
-            phased_out_now=bool(check_phased and card.get("is_phased_out")),
-            attached_indestructible=att_indestructible,
-        )
+        body
+        for body in bodies
+        if body["instance_id"] in later
+        or not _swept_on_board(body.get("_card") or body, spell_card, effects, attachments, check_phased)
     ]
 
 
@@ -2141,6 +2154,23 @@ def _evaluate_plan(
     )
     swept_at: dict[int, int] = {}
     swept_cast_iids: set[int] = set()
+    # A replayed wipe can be outside combat search's effect vocabulary.
+    # Even then it retires a discount, including for later casts this turn.
+    attachments = attachments_by_host(bf or [])
+    discount_sources = [c for c in search.model.our_permanents if _static_reducers([c])]
+    consumed: set[int] = set()
+
+    def record_sweep(card, mode, effects):
+        nonlocal reducers, discount_sources
+        turn_sweeps.append((len(casts), card, effects))
+        if discount_sources:
+            removed = _swept_creature_ids(
+                card, mode, discount_sources, attachments, check_phased=node.k == 0 and search.our_turn
+            )
+            if removed:
+                discount_sources = [c for c in discount_sources if id(c) not in removed]
+                reducers = _static_reducers([c for c in discount_sources if id(c) in active])
+
     node = _root(search)
     budgets: list[dict] = []
     issues: list[str] = []
@@ -2173,10 +2203,19 @@ def _evaluate_plan(
         if swept_cast_iids:
             sources = [s for s in sources if getattr(s, "creature_iid", None) not in swept_cast_iids]
         casts: list = []
-        hand = list(node.hand)
+        hand = [i for i in node.hand if i not in consumed]
         unmodelled_mv = 0
         unmodelled_pips: tuple = ()
         turn_sweeps: list[tuple[int, dict, tuple[tuple[str, int | None], ...]]] = []
+        # Take the replay's surviving creatures at turn start. A new reducer
+        # counts next turn, matching the planner's conservative schedule.
+        if discount_sources:
+            live = {(body.get("_card") or body).get("instance_id") for body in node.ours}
+            discount_sources = [
+                c for c in discount_sources if not is_creature_now(c) or c.get("instance_id") in live
+            ]
+        active = {id(c) for c in discount_sources}
+        reducers = _static_reducers(discount_sources)
         names = raw.get("cast") or []
         noted_modes = raw.get("modes") if isinstance(raw.get("modes"), dict) else {}
         for entry in [names] if isinstance(names, str) else names:
@@ -2207,8 +2246,22 @@ def _evaluate_plan(
                     unmodelled.append(f"{label}: {hs.name} ({why})")
                 if apply_sweeps:
                     effects = _creature_sweeper_effects(hs.spell.card, mode)
-                    if effects:
-                        trial_mv = search.set_cost(node.ours, casts) + unmodelled_mv + hs.spell.mana_value
+                    # A plain Medallion may have no combat variant. Require
+                    # its entire rules text to be the unconditional grant.
+                    medallion = (
+                        "artifact" in str(hs.spell.card.get("type_line") or "").lower()
+                        and not is_creature_now(hs.spell.card)
+                        and _STATIC_REDUCER.fullmatch(
+                            str(hs.spell.card.get("oracle_text") or "").lower().strip()
+                        )
+                    )
+                    if effects or medallion:
+                        mv = reduced_mana_value(
+                            hs.spell.mana_value,
+                            len(hs.spell.pips),
+                            _reduction_for(hs.spell.card, hs.spell.pips, reducers),
+                        )
+                        trial_mv = search.set_cost(node.ours, casts) + unmodelled_mv + mv
                         trial_pips = (
                             tuple(p for v, _ in casts for p in v.pips) + unmodelled_pips + hs.spell.pips
                         )
@@ -2216,9 +2269,13 @@ def _evaluate_plan(
                             not trial_pips or _pip_matching(trial_pips, sources)
                         ):
                             hand.remove(index)
-                            unmodelled_mv += hs.spell.mana_value
+                            unmodelled_mv += mv
                             unmodelled_pips += hs.spell.pips
-                            turn_sweeps.append((len(casts), hs.spell.card, effects))
+                            consumed.add(index)
+                            if effects:
+                                record_sweep(hs.spell.card, mode, effects)
+                            elif medallion:
+                                discount_sources.append(hs.spell.card)
                 continue
             taken = {t["instance_id"] for _v, t in casts if t is not None}
             options = (
@@ -2240,6 +2297,12 @@ def _evaluate_plan(
                 body = next((b for b in node.theirs if _plain(b["name"]) == _plain(aim)), None)
                 if chip is not None and body is not None and search.burn(chip, body, len(sources)):
                     var, target = chip, body
+            if var.kind == "cast" and (discount := _reduction_for(hs.spell.card, var.pips, reducers)):
+                # A replay-local variant keeps pips, ward and the spell's own
+                # reduction in set_cost without changing the shared candidate.
+                var = dataclasses.replace(
+                    var, mana_value=reduced_mana_value(var.mana_value, len(var.pips), discount)
+                )
             trial = casts + [(var, target)]
             if sum(v.loss for v, _ in trial) >= node.our_life:
                 issues.append(f"{label}: {name} costs the life we have left")
@@ -2268,10 +2331,12 @@ def _evaluate_plan(
                 if colors:
                     var = dataclasses.replace(var, rock=True, rock_produces=colors)
             casts.append((var, target))
+            if var.kind == "cast" and not var.ephemeral and _static_reducers([hs.spell.card]):
+                discount_sources.append(hs.spell.card)
             if apply_sweeps and var.kind == "cast":
                 effects = _creature_sweeper_effects(hs.spell.card, mode)
                 if effects:
-                    turn_sweeps.append((len(casts), hs.spell.card, effects))
+                    record_sweep(hs.spell.card, mode, effects)
         mid = search.begin(node, land, tuple(casts))
         if dropped_colors:
             mid.base_sources = _subtract_mana_sources(mid.base_sources, dropped_colors)
@@ -2284,7 +2349,7 @@ def _evaluate_plan(
             for resolved, spell_card, effects in turn_sweeps:
                 # begin() plays the full turn. Creatures cast after this wipe
                 # were never in its affected set.
-                later = {v.body["instance_id"] for v, _ in casts[resolved:] if v.body is not None}
+                later = {body["instance_id"] for v, _ in casts[resolved:] for body in _bodies(v)}
                 for cid, (card, _produces, att_indestructible) in enumerate(creature_mana):
                     if _creature_swept_by(
                         card,
@@ -2294,6 +2359,17 @@ def _evaluate_plan(
                         attached_indestructible=att_indestructible,
                     ):
                         swept_at.setdefault(cid, node.k)
+                # With no attack declared, the wipe resolves before the
+                # opponent's next attack. A swept enemy cannot force a
+                # post-wipe reducer to trade as a blocker. Preserve explicit
+                # attacks here: they can precede the wipe.
+                if _plain(raw.get("attack")) in ("", "none", "no attack", "hold") and not mid.responses:
+                    mid.ours = _after_replay_sweep(
+                        mid.ours, spell_card, effects, later, attachments, check_phased
+                    )
+                    mid.theirs = _after_replay_sweep(
+                        mid.theirs, spell_card, effects, set(), attachments, check_phased
+                    )
                 if rock_iids:
                     for body in mid.ours:
                         iid = body.get("instance_id")

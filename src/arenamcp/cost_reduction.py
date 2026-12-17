@@ -1,11 +1,11 @@
-"""A spell's own cost reduction, read from its Oracle text.
+"""Generic mana cost reductions read from Oracle text.
 
 "This spell costs {X} less to cast, where X is the greatest power among
 creatures you control" (Ghalta the Unstoppable), "This spell costs {1} less
 to cast for each artifact you control", "... where X is the number of
-creatures you control". Only the spell's own static reduction ("this spell")
-is read; another permanent's "spells you cast cost {1} less" is not. The
-reduction pays generic mana only (``reduced_mana_value``).
+creatures you control". ``parse_cost_reduction`` reads the spell's own
+reduction ("this spell"). The plan validator and replay also read
+unconditional static reductions granted by other permanents.
 
 Pro YFRA game 2026-10-18 (match 1 turn 15): Seed Suture made the Beast 5/5,
 then Ghalta cost {3}{G}. The planner read Ghalta at its printed nine.
@@ -75,3 +75,73 @@ def reduced_mana_value(mana_value: int, pips: int, reduction: int) -> int:
     """The mana to pay once ``reduction`` generic is taken off: coloured pips stay."""
     generic = max(0, mana_value - pips)
     return mana_value - min(generic, max(0, reduction))
+
+
+# A permanent that makes some of its controller's spells cheaper, as one whole sentence:
+# "White spells you cast cost {1} less to cast." (Pearl Medallion), "Instant and sorcery
+# spells you cast cost {1} less to cast.", "Spells you cast cost {1} less to cast." A
+# condition or count after it ("for each", "if", "during") is not read: no reduction.
+_STATIC_REDUCER = re.compile(r"(?P<what>[a-z ,]*?)\s*spells you cast cost \{o?(?P<n>\d+)\} less to cast\.?")
+_COLOR_WORDS = {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}
+
+
+def _static_reducers(cards: list[dict]) -> list[tuple[list[list[str]], int]]:
+    """(qualifier groups, generic mana off) for each static cost reduction on ``cards`` (#170).
+
+    "instant and sorcery" is two groups (either), "white creature" one (both);
+    no qualifier at all reduces every spell.
+    """
+    from arenamcp.combat_keywords import printed_abilities_suppressed
+
+    found: list[tuple[list[list[str]], int]] = []
+    for card in cards:
+        if not isinstance(card, dict) or card.get("is_phased_out") or printed_abilities_suppressed(card):
+            continue
+        text = re.sub(r"<[^>]*>", "", str(card.get("oracle_text") or "")).lower()
+        for sentence in re.split(r"\n|(?<=\.)\s+", text):
+            match = _STATIC_REDUCER.fullmatch(sentence.strip())
+            if not match:
+                continue
+            groups: list[list[str]] = [[]]
+            for word in match.group("what").replace(",", " ").split():
+                if word in ("and", "or"):
+                    groups.append([])
+                else:
+                    groups[-1].append(word)
+            found.append(([group for group in groups if group], int(match.group("n"))))
+    return found
+
+
+def _spell_colors(card: dict, pips: tuple) -> set[str]:
+    colors = set()
+    for color in card.get("colors") or card.get("color") or []:
+        word = str(color).lower().replace("cardcolor_", "")
+        colors.add(_COLOR_WORDS.get(word, word.upper()[:1]))
+    if not colors:
+        colors = {color for pip in pips for color in pip} - {"C"}
+    return colors & set(_COLOR_WORDS.values())
+
+
+def _reduction_for(card: dict, pips: tuple, reducers: list[tuple[list[list[str]], int]]) -> int:
+    """The generic mana our static reducers take off this spell (#170)."""
+    if not reducers:
+        return 0
+    types = f"{card.get('type_line') or ''} {' '.join(str(t) for t in card.get('card_types') or [])}".lower()
+    colors = _spell_colors(card, pips)
+
+    def fits(word: str) -> bool:
+        if word in _COLOR_WORDS:
+            return _COLOR_WORDS[word] in colors
+        if word == "colorless":
+            return not colors
+        if word == "multicolored":
+            return len(colors) > 1
+        if word == "monocolored":
+            return len(colors) == 1
+        if word.startswith("non") and len(word) > 3:
+            return not fits(word[3:])
+        return bool(re.search(rf"\b{re.escape(word)}s?\b", types))
+
+    return sum(
+        amount for groups, amount in reducers if not groups or any(all(fits(w) for w in g) for g in groups)
+    )

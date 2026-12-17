@@ -55,6 +55,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from arenamcp.backend_health import is_backend_error_text
+from arenamcp.cost_reduction import _reduction_for, _spell_colors, _static_reducers
 from arenamcp.loyalty_timing import (
     LOYALTY_TIMING,
     additional_activation,
@@ -1894,14 +1895,15 @@ def _reprice_land_schedule(assessment: Any, state: dict, drops: dict[str, str]) 
 
 def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[str]) -> list[dict]:
     from arenamcp.board_assessment import NON_BOARD_ROLES, card_role
-    from arenamcp.combat_keywords import has_combat_keyword
+    from arenamcp.combat_keywords import attachments_by_host, has_combat_keyword
     from arenamcp.legend_rule import resolve_legends
     from arenamcp.line_search import (
         _cast_entry,
+        _creature_sweeper_effects,
         _our_creature_mana_sources,
         _simple_creature_output,
         _subtract_source_colors,
-        _swept_creature_mana_indices,
+        _swept_creature_ids,
     )
     from arenamcp.mulligan_policy import _pip_matching, hand_card
 
@@ -1968,21 +1970,8 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
     land_names = [_plain(c["name"]) for c in hand if c.get("name") and _is_hand_land(c)]
     played_hand_lands = 0
     creature_names = _our_creature_names(state)
-    haste_for_all = _our_global_haste(state)
     # Back in hand after each of our turns (Fleeting Effigy): cast again on a later turn.
     leavers = _end_step_leavers(state)
-    # Our permanents that make our spells cheaper (#170, match 639c5fe1 T6: with Pearl Medallion
-    # out the plan's T7 was Hare Apparent {W} + Leonardo {1}{W}, 3 of 4 mana; the trim read the
-    # printed 2 + 3 and dropped Leonardo: "needs 5 mana, budget 4"). One the plan casts counts
-    # from its next turn.
-    reducers = _static_reducers(
-        [
-            card
-            for card in state.get("battlefield") or []
-            if isinstance(card, dict)
-            and (card.get("controller_seat_id") or card.get("owner_seat_id")) == local
-        ]
-    )
     used: set[int] = set()
     rocks: list[SimpleNamespace] = []
     discarded_hand_lands = 0
@@ -2011,7 +2000,12 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
         plan_turn,
         battlefield=battlefield_cards,
     )
-    swept_at: dict[int, int] = {}
+    # Keep card identity across turns. Two copies of one creature can have
+    # different protection or enter on opposite sides of a wipe.
+    projected = list(our_battlefield)
+    attachments = attachments_by_host(battlefield_cards)
+    swept: set[int] = set()
+    swept_names: set[str] = set()
     new_mana_creatures = []
     steps: list[dict] = []
     for index, raw in _indexed_plan_turns(raw_turns).items():
@@ -2029,22 +2023,24 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
             else:
                 played_hand_lands += 1
         source_colors = list(planned_sources.get(label, budget.source_colors))
-        dropped_creature_mana = [
-            produces
-            for cid, (_card, produces, _att_ind) in enumerate(creature_mana)
-            if swept_at.get(cid, len(assessment.lookahead)) < index
-        ]
+        dropped_creature_mana = [produces for card, produces, _att_ind in creature_mana if id(card) in swept]
         if dropped_creature_mana:
             source_colors = _subtract_source_colors(source_colors, dropped_creature_mana)
         sources = [SimpleNamespace(produces=frozenset(colors)) for colors in source_colors] + list(rocks)
         sources.extend(SimpleNamespace(produces=colors) for _, colors, _ in new_mana_creatures)
         reserved_hand_lands = played_hand_lands + discarded_hand_lands
+
+        def swept_by(name, card, board, check_phased=index == 0 and our_turn):
+            _base_name, mode, _aim = _cast_entry(name, {_plain(card.get("name"))})
+            return _swept_creature_ids(card, mode, board, attachments, check_phased=check_phased)
+
+        modes = raw.get("modes") if isinstance(raw.get("modes"), dict) else {}
         casts_raw = raw.get("cast") or []
         if isinstance(casts_raw, str):
             casts_raw = [part.strip() for part in re.split(r",|\+| and ", casts_raw) if part.strip()]
         holds = [str(raw.get("hold") or "").strip()] if str(raw.get("hold") or "").strip() else []
         # (as stored: the card's name plus any note, mana value, pips, card)
-        chosen: list[tuple[str, int, tuple, dict]] = []
+        pending: list[tuple[str, int, tuple, dict]] = []
         this_turn: set[int] = set()
         for name in casts_raw:
             # "Archive Arbiter (gain 4 life)" from CANDIDATE LINES, the line check's own
@@ -2116,20 +2112,40 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
                 card, identity = twin, id(twin)
             this_turn.add(identity)
             info = hand_card(dict(card, mana_cost=cost_text or card.get("mana_cost") or ""))
+            if modes and not note and "•" in str(card.get("oracle_text") or ""):
+                # Preserve a structured sweep selection through subsequent
+                # validation and the line replay, which read the cast note.
+                mode = next(
+                    (str(m) for mk, m in modes.items() if _plain(mk) == _plain(card.get("name"))),
+                    "",
+                )
+                if mode and _creature_sweeper_effects(card, mode):
+                    # Only publish an actual choice printed on the card.
+                    bullets = str(card["oracle_text"]).split("•")[1:]
+                    matches = [
+                        part.strip()
+                        for part in bullets
+                        if _plain(mode)
+                        and (_plain(mode).startswith(_plain(part)) or _plain(part).startswith(_plain(mode)))
+                    ]
+                    if len(matches) == 1:
+                        note = f"choose: {matches[0]}"
             stored = str(card.get("name")) + (f" ({note})" if note else "")
             if cycle:
                 if info.landcycling is None:
                     issues.append(f"{label}: dropped {name} ({card.get('name')} has no landcycling)")
                     continue
-                chosen.append((f"landcycle {card.get('name')}", info.landcycling, (), card))
+                pending.append((f"landcycle {card.get('name')}", info.landcycling, (), card))
                 continue
-            chosen.append((stored, _reduced_mana_value(card, info, reducers), info.pips, card))
+            pending.append((stored, info.mana_value, info.pips, card))
         # Trim until the turn is mana-legal: when defending, card draw / rocks /
         # selection go first; otherwise (and then) the most expensive cast.
         survival = bool(getattr(assessment, "survival_mode", False))
         colors = "".join(sorted(set("".join(source_colors)) - {"C"}))
         dropped = False
-        while chosen:
+        chosen: list[tuple[str, int, tuple, dict]] = []
+        while pending:
+            chosen = _price_plan_casts(pending, projected, swept_by)
             total = sum(c[1] for c in chosen)
             pips = tuple(p for c in chosen for p in c[2])
             if total <= len(sources) and _pip_matching(pips, sources):
@@ -2163,7 +2179,9 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
                 chosen,
                 key=lambda c: (survival and card_role(c[3]) in NON_BOARD_ROLES, c[1]),
             )
-            chosen.remove(drop)
+            pos = chosen.index(drop)
+            pending.pop(pos)
+            chosen.pop(pos)
             dropped = True
             budget_n = len(sources) + len(bonus)
             effective_colors = (
@@ -2184,9 +2202,8 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
                 if card is not None and id(card) not in used:
                     cost = command_costs.get(id(card))
                     info = hand_card(card if cost is None else dict(card, mana_cost=cost))
-                    fill.append(
-                        (str(card.get("name")), _reduced_mana_value(card, info, reducers), info.pips, card)
-                    )
+                    fill.append((str(card.get("name")), info.mana_value, info.pips, card))
+            fill = _price_plan_casts(fill, projected, swept_by)
             total = sum(c[1] for c in fill)
             if (
                 fill
@@ -2202,7 +2219,23 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
         if isinstance(attack, list):
             attack = ", ".join(name for name in attack if isinstance(name, str))
         attack = str(attack or "").strip()[:80]
-        ready = _ready_attacker_names(state, assessment, index)
+        attack_state = {**state, "battlefield": projected} if swept else state
+        ready = _ready_attacker_names(attack_state, assessment, index)
+        haste_for_all = _our_global_haste(attack_state)
+        if swept_names and attack and (named := _explicit_attackers(attack, creature_names)):
+            remaining = Counter(c.get("name") for c in projected if _is_creature_card(c))
+            for name, _, _, card in chosen:
+                if not name.startswith("landcycle ") and (haste_for_all or has_combat_keyword(card, "haste")):
+                    remaining[card.get("name")] += 1
+            kept = []
+            for name in named:
+                if name in swept_names and remaining[name] <= 0:
+                    issues.append(f"{label}: {name} can't attack after the earlier board wipe")
+                else:
+                    kept.append(name)
+                    remaining[name] -= 1
+            if kept != named:
+                attack = ", ".join(kept) or "none"
         if attack and leavers:
             attack = _leaver_attacks(attack, chosen, sources, leavers, ready, creature_names, label, issues)
         # A creature cast this turn can't attack this turn (unless it has haste), but
@@ -2221,17 +2254,15 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
         if attack and chosen and (creature_mana or new_mana_creatures):
             active = [
                 (card, colors, ind)
-                for cid, (card, colors, ind) in enumerate(creature_mana)
-                if cid not in swept_at and card.get("name") in ready and _simple_creature_output(card)
+                for card, colors, ind in creature_mana
+                if id(card) not in swept and card.get("name") in ready and _simple_creature_output(card)
             ]
             attack = _reserve_mana_attackers(
                 attack, creature_names, active + new_mana_creatures, chosen, sources, label, issues
             )
-        for name, _mv, _pips, card in chosen:
+        for position, (name, _mv, _pips, card) in enumerate(chosen):
             if str(card.get("name")) not in leavers:
                 used.add(id(card))
-            if not name.startswith("landcycle "):
-                reducers = reducers + _static_reducers([card])
             text = str(card.get("oracle_text") or "").lower()
             type_line = str(card.get("type_line") or "").lower()
             sacrifices_for_mana = bool(re.search(r"\{o?t\}[^:\n]*\bsacrifice\b[^:\n]*:\s*add\b", text))
@@ -2246,30 +2277,26 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
                 bf_artifacts += 1
             if not name.startswith("landcycle ") and "discard a land card" in _normalize_mana_oracle(text):
                 discarded_hand_lands += 1
-            if not name.startswith("landcycle ") and (creature_mana or new_mana_creatures):
-                _base_name, mode, _aim = _cast_entry(name, {_plain(card.get("name"))})
-                if not mode and isinstance(raw.get("modes"), dict):
-                    mode = next(
-                        (str(m) for mk, m in raw["modes"].items() if _plain(mk) == _plain(card.get("name"))),
-                        "",
-                    )
-                for cid in _swept_creature_mana_indices(
-                    card,
-                    mode,
-                    creature_mana,
-                    turn_index=index,
-                    our_turn=our_turn,
-                ):
-                    swept_at.setdefault(cid, index)
-                removed = _swept_creature_mana_indices(
-                    card,
-                    mode,
-                    new_mana_creatures,
-                    turn_index=index,
-                    our_turn=our_turn,
-                )
-                for cid in reversed(removed):
-                    del new_mana_creatures[cid]
+            if not name.startswith("landcycle "):
+                removed = swept_by(name, card, projected)
+                if removed:
+                    if attack and position + 1 < len(chosen):
+                        attack = _one_combat_window(
+                            attack,
+                            creature_names,
+                            projected,
+                            removed,
+                            chosen[position + 1 :],
+                            local,
+                            label,
+                            issues,
+                        )
+                    swept.update(removed)
+                    swept_names.update(c["name"] for c in projected if id(c) in removed and c.get("name"))
+                    projected = [c for c in projected if id(c) not in removed]
+                    new_mana_creatures = [item for item in new_mana_creatures if id(item[0]) not in removed]
+                if "instant" not in type_line and "sorcery" not in type_line:
+                    projected.append(card)
             if not name.startswith("landcycle ") and (colors := _simple_creature_output(card)):
                 new_mana_creatures.append((card, colors, False))
         requested = str(raw.get("land") or "").strip()
@@ -3080,79 +3107,27 @@ def _our_global_haste(state: dict) -> bool:
         return False
 
 
-# A permanent that makes some of its controller's spells cheaper, as one whole sentence:
-# "White spells you cast cost {1} less to cast." (Pearl Medallion), "Instant and sorcery
-# spells you cast cost {1} less to cast.", "Spells you cast cost {1} less to cast." A
-# condition or count after it ("for each", "if", "during") is not read: no reduction.
-_STATIC_REDUCER = re.compile(r"(?P<what>[a-z ,]*?)\s*spells you cast cost \{o?(?P<n>\d+)\} less to cast\.?")
-_COLOR_WORDS = {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}
+def _price_plan_casts(casts: list, projected: list[dict], swept_by) -> list:
+    """Price in order, starting from unmodified costs on every trim attempt.
 
-
-def _static_reducers(cards: list[dict]) -> list[tuple[list[list[str]], int]]:
-    """(qualifier groups, generic mana off) for each static cost reduction on ``cards`` (#170).
-
-    "instant and sorcery" is two groups (either), "white creature" one (both);
-    no qualifier at all reduces every spell.
+    A creature can discount a wipe, but not the next spell if it dies. If
+    trimming drops the wipe, restore that discount. As before, newly cast
+    reducers are budgeted from the following turn (#170).
     """
-    found: list[tuple[list[list[str]], int]] = []
-    for card in cards:
-        if not isinstance(card, dict):
-            continue
-        text = re.sub(r"<[^>]*>", "", str(card.get("oracle_text") or "")).lower()
-        for sentence in re.split(r"\n|(?<=\.)\s+", text):
-            match = _STATIC_REDUCER.fullmatch(sentence.strip())
-            if not match:
-                continue
-            groups: list[list[str]] = [[]]
-            for word in match.group("what").replace(",", " ").split():
-                if word in ("and", "or"):
-                    groups.append([])
-                else:
-                    groups[-1].append(word)
-            found.append(([group for group in groups if group], int(match.group("n"))))
-    return found
-
-
-def _reduced_mana_value(card: dict, info: Any, reducers: list[tuple[list[list[str]], int]]) -> int:
-    """The spell's mana value less our static reductions, which pay generic mana only (#170)."""
     from arenamcp.cost_reduction import reduced_mana_value
 
-    return reduced_mana_value(info.mana_value, len(info.pips), _reduction_for(card, info.pips, reducers))
-
-
-def _spell_colors(card: dict, pips: tuple) -> set[str]:
-    colors = set()
-    for color in card.get("colors") or card.get("color") or []:
-        word = str(color).lower().replace("cardcolor_", "")
-        colors.add(_COLOR_WORDS.get(word, word.upper()[:1]))
-    if not colors:
-        colors = {color for pip in pips for color in pip} - {"C"}
-    return colors & set(_COLOR_WORDS.values())
-
-
-def _reduction_for(card: dict, pips: tuple, reducers: list[tuple[list[list[str]], int]]) -> int:
-    """The generic mana our static reducers take off this spell (#170)."""
+    reducers = _static_reducers(projected)
     if not reducers:
-        return 0
-    types = f"{card.get('type_line') or ''} {' '.join(str(t) for t in card.get('card_types') or [])}".lower()
-    colors = _spell_colors(card, pips)
-
-    def fits(word: str) -> bool:
-        if word in _COLOR_WORDS:
-            return _COLOR_WORDS[word] in colors
-        if word == "colorless":
-            return not colors
-        if word == "multicolored":
-            return len(colors) > 1
-        if word == "monocolored":
-            return len(colors) == 1
-        if word.startswith("non") and len(word) > 3:
-            return not fits(word[3:])
-        return bool(re.search(rf"\b{re.escape(word)}s?\b", types))
-
-    return sum(
-        amount for groups, amount in reducers if not groups or any(all(fits(w) for w in g) for g in groups)
-    )
+        return list(casts)
+    priced = []
+    for name, mv, pips, card in casts:
+        if not name.startswith("landcycle "):
+            mv = reduced_mana_value(mv, len(pips), _reduction_for(card, pips, reducers))
+            if reducers and (removed := swept_by(name, card, projected)):
+                projected = [c for c in projected if id(c) not in removed]
+                reducers = _static_reducers(projected)
+        priced.append((name, mv, pips, card))
+    return priced
 
 
 def _named_creatures(text: str, candidates: list[str]) -> list[str]:
@@ -3170,6 +3145,61 @@ def _named_creatures(text: str, candidates: list[str]) -> list[str]:
         if any(_mentions(text, key) for key in keys):
             found.append(name)
     return found
+
+
+def _explicit_attackers(attack: str, creatures: list[str]) -> list[str]:
+    # Rewrite explicit attacker lists only. A mention in prose can be a
+    # blocker, a condition, or the creature deliberately held back for mana.
+    # Keep normalized spellings for simple lists (e.g. Arena apostrophes).
+    # A comma or "and" may also be part of a card's full name.
+    by_name = {_plain(name): name for name in creatures}
+    parts = re.split(r"\s*(?:,|\+|\band\b)\s*", attack, flags=re.I)
+    if all(_plain(part) in by_name for part in parts):
+        return [by_name[_plain(part)] for part in parts]
+    names = sorted((name for name in creatures if name), key=len, reverse=True)
+    remaining = attack.strip()
+    found = []
+    while remaining:
+        for name in names:
+            if remaining[: len(name)].casefold() != name.casefold():
+                continue
+            rest = remaining[len(name) :]
+            if not rest:
+                return [*found, name]
+            if separator := re.match(r"\s*(?:,|\+|\band\b)\s*", rest, re.I):
+                found.append(name)
+                remaining = rest[separator.end() :]
+                break
+        else:
+            return []
+    return []
+
+
+def _one_combat_window(attack, creatures, board, removed, later, local, label, issues):
+    """A named attacker entering only after a wipe rules out attacking before it."""
+    from arenamcp.combat_keywords import has_combat_keyword
+
+    named = _explicit_attackers(attack, creatures)
+    if not named:
+        return attack
+    before = {c.get("name") for c in board if _is_creature_card(c)}
+    survivors = [c for c in board if id(c) not in removed]
+    haste = _our_global_haste({"battlefield": survivors, "local_seat_id": local})
+    entrants = [c for name, _, _, c in later if not name.startswith("landcycle ") and _is_creature_card(c)]
+    hasty = Counter(c.get("name") for c in entrants if haste or has_combat_keyword(c, "haste"))
+    after_only = {c.get("name") for c in entrants} - before
+    after = any(name in after_only and hasty[name] for name in named)
+    remaining = Counter(c.get("name") for c in survivors if _is_creature_card(c)) + hasty
+    kept = []
+    for name in named:
+        if name in after_only and remaining[name] <= 0:
+            issues.append(f"{label}: {name} cannot attack without haste after the wipe")
+        elif after and name in before and remaining[name] <= 0:
+            issues.append(f"{label}: {name} cannot attack alongside a creature cast after the wipe")
+        else:
+            kept.append(name)
+            remaining[name] -= 1
+    return (", ".join(kept) or "none") if kept != named else attack
 
 
 def _reserve_mana_attackers(
@@ -3192,13 +3222,9 @@ def _reserve_mana_attackers(
 
     if not producers or _NO_ATTACK.match(_plain(attack)):
         return attack
-    # Rewrite explicit attacker lists only. A mention in prose can be a
-    # blocker, a condition, or the creature deliberately held back for mana.
-    by_name = {_plain(name): name for name in creatures}
-    parts = re.split(r"\s*(?:,|\+|\band\b)\s*", attack, flags=re.I)
-    if any(_plain(part) not in by_name for part in parts):
+    named = _explicit_attackers(attack, creatures)
+    if not named:
         return attack
-    named = [by_name[_plain(part)] for part in parts]
     total = sum(c[1] for c in chosen)
     pips = tuple(p for c in chosen for p in c[2])
     reserved = set()
@@ -3226,7 +3252,8 @@ def _without_sick_attackers(
     plain = _plain(attack)
     if not plain or _NO_ATTACK.match(plain) or _ALL_ATTACK.search(plain):
         return attack  # "everything": a creature that can't attack yet simply doesn't
-    named = _named_creatures(attack, list(dict.fromkeys([*creatures, *sick])))
+    candidates = list(dict.fromkeys([*creatures, *sick]))
+    named = _explicit_attackers(attack, candidates) or _named_creatures(attack, candidates)
     cast_now = [name for name in named if name in sick]
     if not cast_now:
         return attack
@@ -3259,7 +3286,7 @@ def _leaver_attacks(
     plain = _plain(attack)
     if not plain or _NO_ATTACK.match(plain) or _ALL_ATTACK.search(plain):
         return attack
-    named = _named_creatures(attack, creatures)
+    named = _explicit_attackers(attack, creatures) or _named_creatures(attack, creatures)
     cast_here = {_plain(c[3].get("name")) for c in chosen if not c[0].startswith("landcycle ")}
     out = []
     for name in named:
@@ -4532,7 +4559,8 @@ def _plan_eval_steps(
         elif _ALL_ATTACK.search(plain):
             attack = "all"
         else:
-            named = _named_creatures(str(raw.get("attack")), creatures)
+            raw_attack = str(raw.get("attack"))
+            named = _explicit_attackers(raw_attack, creatures) or _named_creatures(raw_attack, creatures)
             if "token" in plain:
                 # Tokens the plan's casts make exist only in the replay ("attack with Elemental
                 # token, Elemental token" from CANDIDATE LINES): it matches them by name there.
