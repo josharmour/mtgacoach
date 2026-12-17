@@ -551,8 +551,13 @@ def _rarity(card: dict) -> str:
     try:  # only an already-initialized card DB: never load one inside a timed window
         from arenamcp import card_db
 
+        # A missing ID can otherwise trigger a remote card lookup for ID 0
+        # while the planner is waiting to dispatch a timed decision.
+        arena_id = int(card.get("grp_id") or 0)
+        if arena_id <= 0:
+            return ""
         db = card_db._card_db
-        info = db.get_card_by_arena_id(int(card.get("grp_id") or 0)) if db is not None else None
+        info = db.get_card_by_arena_id(arena_id) if db is not None else None
         return str(getattr(info, "rarity", "") or "").lower()
     except Exception:
         return ""
