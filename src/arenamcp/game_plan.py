@@ -184,6 +184,10 @@ class _OpeningTiming:
     def mark(self, stage: str) -> None:
         self.marks.setdefault(stage, (time.monotonic_ns() - self.started_ns) // 1_000_000)
 
+    def close_shadow_window(self) -> None:
+        if "shadow_quiet_ms" in self.marks and "shadow_closed_ms" not in self.marks:
+            self.mark("shadow_closed_ms")
+
     def snapshot(self) -> dict:
         return {
             "origin": self.origin,
@@ -6621,6 +6625,12 @@ class GamePlanManager:
             self._trick_predicted = None
             self._trick_seen = None
 
+    def close_opening_observation(self) -> None:
+        """Record a busy snapshot even when normal planning skips that poll."""
+        with self._lock:
+            if self._opening_timing is not None:
+                self._opening_timing.close_shadow_window()
+
     def observe(self, game_state: dict[str, Any]) -> None:
         """Invalidate old-match plans before any tactical prompt can use them.
 
@@ -6637,6 +6647,14 @@ class GamePlanManager:
                 or 0 < turn < self._observed_turn
             ):
                 self.reset()
+            timing = self._opening_timing
+            if (
+                timing is not None
+                and "shadow_quiet_ms" in timing.marks
+                and "shadow_closed_ms" not in timing.marks
+                and not self._quiet_opening_window(game_state)
+            ):
+                timing.close_shadow_window()
             pending = self._inflight_cancel
             if isinstance(pending, _EarlyOpeningRefresh) and not self._quiet_opening_window(game_state):
                 # Quiet time is over, even if context is still being built.
@@ -7228,15 +7246,31 @@ class GamePlanManager:
     def _early_opening_refresh(self, state: dict[str, Any]) -> bool:
         """Experiment: replace an expired first line in the opponent's immediately following turn."""
         if (
-            os.environ.get("ARENAMCP_EARLY_OPENING_REFRESH") != "1"
-            or self._expired_opening is None
+            self._expired_opening is None
             or self._plan_attempts != 1
             or self._plan is None
             or not self._plan.objective_only
             or self._plan_outcome != "late objective only"
         ):
             return False
-        return self._quiet_opening_window(state) and self._confirmed_opening_window(state)
+        if os.environ.get("ARENAMCP_EARLY_OPENING_REFRESH") == "1":
+            return self._quiet_opening_window(state) and self._confirmed_opening_window(state)
+
+        # Observe only the first opportunity. A fresh idle sample is necessary
+        # but does not guarantee lane availability or uninterrupted quiet.
+        timing = self._opening_timing
+        if (
+            timing is not None
+            and "shadow_bound_ms" in timing.marks
+            and "shadow_closed_ms" not in timing.marks
+            and "shadow_verified_ms" not in timing.marks
+            and os.environ.get("ARENAMCP_OBSERVE_OPENING_REFRESH") == "1"
+            and self._quiet_opening_window(state)
+        ):
+            timing.mark("shadow_quiet_ms")
+            if self._confirmed_opening_window(state):
+                timing.mark("shadow_verified_ms")
+        return False
 
     def _confirmed_opening_window(self, state: dict[str, Any]) -> bool:
         # Missing evidence does not establish that the client can spare a call.
@@ -7465,6 +7499,8 @@ class GamePlanManager:
             self._last_attempt_at = now
             self._last_lethal_attempt = key[0][1:] if reason == "lethal flip" else None
             self._plan_attempts += 1
+            if self._opening_timing is not None:
+                self._opening_timing.close_shadow_window()
             if early_refresh:
                 logger.info("Early opening refresh admitted on turn %d", turn)
             if reason == "new opposing threat" or self._threat_superseded_turn == sig[0]:
@@ -7807,6 +7843,11 @@ class GamePlanManager:
                         and self._match_id == game_state.get("match_id")
                     ):
                         self._expired_opening = (self._match_id, game, local, plan_turn + 1)
+                        if (
+                            os.environ.get("ARENAMCP_OBSERVE_OPENING_REFRESH") == "1"
+                            and os.environ.get("ARENAMCP_EARLY_OPENING_REFRESH") != "1"
+                        ):
+                            self._opening_timing.mark("shadow_bound_ms")
                 try:
                     if not plan.objective_only:
                         self._refresh_upkeep_state_locked(game_state)
