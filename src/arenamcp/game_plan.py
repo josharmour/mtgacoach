@@ -6004,6 +6004,10 @@ def _settled_opening(state: dict[str, Any]) -> bool:
     )
 
 
+class _EarlyOpeningRefresh(threading.Event):
+    """Cancellation token for one experimental call. No immediate resume or repair calls."""
+
+
 class GamePlanManager:
     """Owns the current :class:`GamePlan` and decides when to (re)form it.
 
@@ -6266,14 +6270,22 @@ class GamePlanManager:
             if running > self._YIELD_GRACE_S:
                 logger.info("Game plan reform keeps running (%.0fs in) alongside a decision call", running)
                 return False
-            logger.info("Game plan reform yields to a decision call; it will be re-requested afterwards")
-            self._plan_cancels += 1
-            self._plan_outcome = "yielded to a decision"
-            self._abandon_inflight_locked("live_decision")
-            self._resume_after_yield = True
-            # Let the re-request happen as soon as no decision is pending.
-            self._last_attempt_at = None
+            self._yield_locked(
+                "Game plan reform yields to a decision call; it will be re-requested afterwards"
+            )
             return True
+
+    def _yield_locked(self, message: str) -> None:
+        early_refresh = isinstance(self._inflight_cancel, _EarlyOpeningRefresh)
+        logger.info("Early opening refresh yielded to a decision" if early_refresh else message)
+        self._plan_cancels += 1
+        self._plan_outcome = "yielded to a decision"
+        self._abandon_inflight_locked("live_decision")
+        # A yielded early call consumes the sole exception. Keep its cooldown.
+        if not early_refresh:
+            if self._plan is not None:
+                self._resume_after_yield = True
+            self._last_attempt_at = None
 
     def cancel_in_flight_for_decision(self) -> bool:
         """Preempt any in-flight background reform when a live decision begins.
@@ -6307,14 +6319,7 @@ class GamePlanManager:
                 running = time.monotonic() - float(started) if started else 0.0
                 if running > self._YIELD_GRACE_S:
                     return False
-            logger.info("Game plan reform preempted by live decision; it will resume afterwards")
-            self._plan_cancels += 1
-            self._plan_outcome = "yielded to a decision"
-            self._abandon_inflight_locked("live_decision")
-            if self._plan is not None:
-                self._resume_after_yield = True
-            # Allow immediate retry on the next quiet moment after the decision.
-            self._last_attempt_at = None
+            self._yield_locked("Game plan reform preempted by live decision; it will resume afterwards")
             return True
 
     def set_turn_decisions_source(self, source: Callable[[int], list[str]] | None) -> None:
@@ -6472,6 +6477,7 @@ class GamePlanManager:
         self._match_id: str | None = None
         self._game_number = 0
         self._opening_timing: _OpeningTiming | None = None
+        self._expired_opening: tuple[str, int, int, int] | None = None
         self._observed_turn = 0
         # The match ledger (plan_ledger.py): per-turn plan step, decisions and
         # board swing, fed to every reform. Decisions come from the planner
@@ -6562,6 +6568,7 @@ class GamePlanManager:
             self._match_id = None
             self._game_number = 0
             self._opening_timing = None
+            self._expired_opening = None
             self._observed_turn = 0
             self._ledger.reset()
             self._opponent_read = OpponentRead()
@@ -7182,6 +7189,40 @@ class GamePlanManager:
         return payload
 
     # ----- reform decision -------------------------------------------------
+    def _early_opening_refresh(self, state: dict[str, Any]) -> bool:
+        """Experiment: replace an expired first line in the opponent's immediately following turn."""
+        from arenamcp.coaching_hooks import live_request_info
+
+        if (
+            os.environ.get("ARENAMCP_EARLY_OPENING_REFRESH") != "1"
+            or self._expired_opening is None
+            or self._plan_attempts != 1
+            or self._plan is None
+            or not self._plan.objective_only
+            or self._plan_outcome != "late objective only"
+        ):
+            return False
+        turn = state.get("turn") or {}
+        local, active = state.get("local_seat_id"), turn.get("active_player")
+        number, game = turn.get("turn_number"), state.get("game_number")
+        request = live_request_info(state)
+        return (
+            all(type(value) is int for value in (local, active, number, game))
+            and (state.get("match_id"), game, local, number) == self._expired_opening
+            and active == 3 - local
+            and local == self._local_seat(state)
+            and number == self._observed_turn
+            and state.get("stack") == []
+            and not state.get("game_over")
+            and not state.get("decision_context")
+            and not request.get("request_payload")
+            and not request.get("has_actions")
+            and _settled_opening(state)
+            and not _opening_hand_pending(state)
+            and not critical_decision_call_inflight()
+            and not live_decision_inflight()
+        )
+
     def request_reform(
         self,
         game_state: dict[str, Any],
@@ -7244,10 +7285,15 @@ class GamePlanManager:
             reason = self._should_reform(
                 sig, our_turn=our_turn, key=key, board=self._live_basis, state=game_state
             )
+            early_refresh = False
             if self._last_attempt_at is not None and now - self._last_attempt_at < cooldown:
                 # Act once on a genuinely new lethal situation. A failed request
                 # for the same flags still observes the normal retry cooldown.
-                if reason != "lethal flip" or self._last_lethal_attempt == key[0][1:]:
+                if reason == "late plan refresh":
+                    early_refresh = self._early_opening_refresh(game_state)
+                    if not early_refresh:
+                        return False
+                elif reason != "lethal flip" or self._last_lethal_attempt == key[0][1:]:
                     return False
             if not reason:
                 return False
@@ -7328,6 +7374,8 @@ class GamePlanManager:
                         pass
                 if suspended(**options):
                     return False
+            if early_refresh and not self._early_opening_refresh(game_state):
+                return False
             token = STRATEGIC_LANE.try_acquire("game_plan")
             if token is None:
                 logger.debug("Game plan reform (%s) waits: %s holds the lane", reason, STRATEGIC_LANE.holder)
@@ -7350,7 +7398,7 @@ class GamePlanManager:
                     )
             snapshot = deepcopy(game_state)
             generation = self._generation
-            cancel = threading.Event()
+            cancel = _EarlyOpeningRefresh() if early_refresh else threading.Event()
             self._resume_after_yield = False
             self._inflight = True
             self._inflight_cancel = cancel
@@ -7362,6 +7410,8 @@ class GamePlanManager:
             self._last_attempt_at = now
             self._last_lethal_attempt = key[0][1:] if reason == "lethal flip" else None
             self._plan_attempts += 1
+            if early_refresh:
+                logger.info("Early opening refresh admitted on turn %d", turn)
             if reason == "new opposing threat" or self._threat_superseded_turn == sig[0]:
                 self._threat_turn = sig[0]
                 self._threat_superseded_turn = 0
@@ -7678,6 +7728,23 @@ class GamePlanManager:
                 if _cancel is not None and self._opening_timing is not None and self._plan_attempts == 1:
                     self._opening_timing.mark("adopted_ms")
                     self._opening_timing.result = "objective_only" if plan.objective_only else "validated"
+                    # Bind to the original request, never fill missing identity from a later poll.
+                    game = game_state.get("game_number")
+                    local = game_state.get("local_seat_id")
+                    if (
+                        plan.objective_only
+                        and turn_num == 1
+                        and plan_turn in (1, 2)
+                        and type(game) is int
+                        and game > 0
+                        and type(local) is int
+                        and local in (1, 2)
+                        and local == self._local_seat(game_state)
+                        and isinstance(self._match_id, str)
+                        and self._match_id.strip()
+                        and self._match_id == game_state.get("match_id")
+                    ):
+                        self._expired_opening = (self._match_id, game, local, plan_turn + 1)
                 try:
                     if not plan.objective_only:
                         self._refresh_upkeep_state_locked(game_state)
@@ -8446,6 +8513,15 @@ class GamePlanManager:
         # Parsing repair is part of this reform, not a second full occupation
         # of the background lane (#141/#223). Share one wall-clock deadline.
         deadline = time.monotonic() + budget
+        early_refresh = isinstance(cancel, _EarlyOpeningRefresh)
+        if early_refresh and (
+            cancel.is_set()
+            or turn_num != self._observed_turn
+            or critical_decision_call_inflight()
+            or live_decision_inflight()
+        ):
+            self._reform_failure = "opening window closed"
+            return None
         try:
             # 2026-10-10 Brawl: the first plan after a mid-game restart took 35 s
             # at high effort on a 21k-token prompt. With no plan at all, a quick
@@ -8474,9 +8550,11 @@ class GamePlanManager:
             self._consecutive_failures = getattr(self, "_consecutive_failures", 0) + 1
             return None
 
-        plan = self._usable_plan(response, turn_num, cancel=cancel, effort=effort, defer_if_busy=True)
+        plan = self._usable_plan(
+            response, turn_num, cancel=cancel, effort=effort, defer_if_busy=not early_refresh
+        )
         json_retried = False
-        if plan is None and self._reform_failure == "no usable plan from the model":
+        if not early_refresh and plan is None and self._reform_failure == "no usable plan from the model":
             json_retried = True
             retry_effort = "none" if compact else "low"
             plan = self._retry_for_json(
@@ -8510,7 +8588,7 @@ class GamePlanManager:
             logger.warning("game-plan validation failed (plan kept unvalidated): %s", error)
         # A compact update can use the validated legal fallback immediately.
         # Keep the optional second mana-repair call for deeper strategic reviews.
-        if not compact and not json_retried and assessment is not None:
+        if not early_refresh and not compact and not json_retried and assessment is not None:
             plan = self._repair_mana_plan(
                 plan,
                 assessment,
