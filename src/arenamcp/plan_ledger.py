@@ -45,7 +45,9 @@ def snapshot_from_assessment(assessment: Any) -> dict[str, int]:
     try:
         from arenamcp.outlook import outlook
 
-        snapshot["outlook"] = int(outlook(assessment).get("pct") or 0)
+        pct = outlook(assessment).get("pct")
+        if pct is not None:
+            snapshot["outlook"] = int(pct)
     except Exception:  # the outlook is decoration; the ledger stands without it
         pass
     return snapshot
@@ -216,8 +218,18 @@ class PlanLedger:
         return out[:4]
 
     def outlook_trend(self) -> list[tuple[int, int]]:
-        """(turn, outlook pct) at the start of each recorded turn that has one."""
-        return [(e.turn, int(e.start["outlook"])) for e in self._entries if "outlook" in e.start]
+        """Recent turn-start estimates, stopping at the last unscored turn.
+
+        The display uses the penultimate point as the previous observation.
+        A stack warning without a percentage breaks that comparison.
+        """
+        trend = []
+        for entry in reversed(self._entries):
+            pct = entry.start.get("outlook")
+            if pct is None:
+                break
+            trend.append((entry.turn, int(pct)))
+        return trend[::-1]
 
     def prompt_block(self) -> str:
         if not self._entries:

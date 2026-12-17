@@ -1792,6 +1792,14 @@ def postcombat_sacrifice_step(raw, attack):
 def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[str]) -> list[dict]:
     from arenamcp.board_assessment import NON_BOARD_ROLES, card_role
     from arenamcp.combat_keywords import has_combat_keyword
+    from arenamcp.legend_rule import resolve_legends
+    from arenamcp.line_search import (
+        _cast_entry,
+        _our_creature_mana_sources,
+        _simple_creature_output,
+        _subtract_source_colors,
+        _swept_creature_mana_indices,
+    )
     from arenamcp.mulligan_policy import _pip_matching, hand_card
 
     hand = [c for c in state.get("hand") or [] if isinstance(c, dict)]
@@ -1815,7 +1823,9 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
     # The plan replayed through the line search: each planned turn's sources
     # from the plan's own land drops (a land that enters tapped pays from the
     # next turn), and the lands it can't play. Without it, the board math's.
-    replay = _evaluate_plan_line(raw_turns, assessment, state, keep_land_turns=True)
+    # Leave sweeper creature-mana subtraction to the post-trim loop below so
+    # dropped sweepers never remove mana and surviving ones are not subtracted twice.
+    replay = _evaluate_plan_line(raw_turns, assessment, state, keep_land_turns=True, apply_sweeps=False)
     planned_sources = {b["label"]: list(b["source_colors"]) for b in (replay.budgets if replay else [])}
     unplayable_lands = {
         issue.split(":", 1)[0]
@@ -1860,6 +1870,22 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
         and "artifact"
         in f"{card.get('type_line') or ''} {' '.join(str(t) for t in card.get('card_types') or ())}".lower()
     )
+    battlefield_cards = [c for c in state.get("battlefield") or [] if isinstance(c, dict)]
+    battlefield_cards = resolve_legends(battlefield_cards, battlefield=battlefield_cards)
+    our_battlefield = [
+        card
+        for card in battlefield_cards
+        if (card.get("controller_seat_id") or card.get("owner_seat_id")) == local
+    ]
+    plan_turn = _round(getattr(assessment, "turn", 0))
+    our_turn = bool(getattr(assessment, "our_turn", False))
+    creature_mana = _our_creature_mana_sources(
+        our_battlefield,
+        plan_turn,
+        battlefield=battlefield_cards,
+    )
+    swept_at: dict[int, int] = {}
+    new_mana_creatures = []
     steps: list[dict] = []
     for k, raw in enumerate(raw_turns[:3]):
         if not isinstance(raw, dict):
@@ -1869,8 +1895,16 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
             continue
         budget = assessment.lookahead[index]
         label = budget.label
-        source_colors = planned_sources.get(label, list(budget.source_colors))
+        source_colors = list(planned_sources.get(label, budget.source_colors))
+        dropped_creature_mana = [
+            produces
+            for cid, (_card, produces, _att_ind) in enumerate(creature_mana)
+            if swept_at.get(cid, len(assessment.lookahead)) < index
+        ]
+        if dropped_creature_mana:
+            source_colors = _subtract_source_colors(source_colors, dropped_creature_mana)
         sources = [SimpleNamespace(produces=frozenset(colors)) for colors in source_colors] + list(rocks)
+        sources.extend(SimpleNamespace(produces=colors) for _, colors, _ in new_mana_creatures)
         if label in planned_sources:
             lands_from_hand_in_sources = planned_lands_used.get(label, 0)
         else:
@@ -2062,6 +2096,32 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
                 bf_artifacts += 1
             if not name.startswith("landcycle ") and "discard a land card" in _normalize_mana_oracle(text):
                 discarded_hand_lands += 1
+            if not name.startswith("landcycle ") and (creature_mana or new_mana_creatures):
+                _base_name, mode, _aim = _cast_entry(name, {_plain(card.get("name"))})
+                if not mode and isinstance(raw.get("modes"), dict):
+                    mode = next(
+                        (str(m) for mk, m in raw["modes"].items() if _plain(mk) == _plain(card.get("name"))),
+                        "",
+                    )
+                for cid in _swept_creature_mana_indices(
+                    card,
+                    mode,
+                    creature_mana,
+                    turn_index=index,
+                    our_turn=our_turn,
+                ):
+                    swept_at.setdefault(cid, index)
+                removed = _swept_creature_mana_indices(
+                    card,
+                    mode,
+                    new_mana_creatures,
+                    turn_index=index,
+                    our_turn=our_turn,
+                )
+                for cid in reversed(removed):
+                    del new_mana_creatures[cid]
+            if not name.startswith("landcycle ") and (colors := _simple_creature_output(card)):
+                new_mana_creatures.append((card, colors, False))
         land = str(raw.get("land") or "").strip()
         if land and _plain(land) not in hand_names:
             if index == 0:
@@ -4301,7 +4361,14 @@ def _plan_eval_steps(
     return out
 
 
-def _evaluate_plan_line(steps: list, assessment: Any, state: dict, *, keep_land_turns: bool = False) -> Any:
+def _evaluate_plan_line(
+    steps: list,
+    assessment: Any,
+    state: dict,
+    *,
+    keep_land_turns: bool = False,
+    apply_sweeps: bool = True,
+) -> Any:
     """``line_search.evaluate_plan`` for these steps, or None (no usable search, or it failed)."""
     result = getattr(assessment, "line_search", None)
     if result is None or getattr(result, "truncated", True) or getattr(result, "dead_now", False):
@@ -4310,7 +4377,13 @@ def _evaluate_plan_line(steps: list, assessment: Any, state: dict, *, keep_land_
         from arenamcp import line_search
 
         replay = _plan_eval_steps(steps, assessment, state, keep_land_turns=keep_land_turns)
-        evaluation = line_search.evaluate_plan(result, replay, state)
+        if apply_sweeps:
+            evaluation = line_search.evaluate_plan(result, replay, state)
+        else:
+            try:
+                evaluation = line_search.evaluate_plan(result, replay, state, apply_sweeps=False)
+            except TypeError:
+                evaluation = line_search.evaluate_plan(result, replay, state)
     except Exception as error:  # the line check is advisory: never break plan validation
         logger.debug("plan line evaluation failed: %s", error, exc_info=True)
         return None
@@ -5854,6 +5927,49 @@ def _decision_pending(game_state: dict[str, Any]) -> bool:
     )
 
 
+def _opening_hand_pending(state: dict[str, Any]) -> bool:
+    """A keep or bottom proposal is not evidence of the hand we will play."""
+    from arenamcp.coaching_hooks import live_request_info
+
+    request = live_request_info(state)
+    context = state.get("decision_context") or {}
+    payload = request.get("request_payload") or {}
+    kinds = [state.get("pending_decision"), request.get("request_type"), request.get("request_class")]
+    contexts = []
+    if isinstance(payload, dict):
+        contexts.extend((payload.get("context"), payload.get("group_context")))
+    if isinstance(context, dict):
+        kinds.extend((context.get("type"), context.get("request_type")))
+        contexts.extend((context.get("context"), context.get("group_context")))
+    # A Group without context can still be the hand/bottom split. Wait
+    # for its result rather than inferring a keep from the offered cards.
+    if not any(contexts) and any(
+        str(kind).lower() in ("group", "groupreq", "grouprequest") for kind in kinds
+    ):
+        return True
+    return request.get("in_intermission", False) or any(
+        "mulligan" in str(field).lower() or "bottom" in str(field).lower()
+        for field in kinds + contexts
+        if field
+    )
+
+
+def _settled_opening(state: dict[str, Any]) -> bool:
+    """Only expedite a quiet, identified first turn with an observed, complete hand."""
+    hand = state.get("hand")
+    return bool(
+        state.get("match_id")
+        and _round(state.get("local_seat_id")) in (1, 2)
+        and _round((state.get("turn") or {}).get("active_player")) in (1, 2)
+        and isinstance(hand, list)
+        and hand
+        and state.get("hand_complete") is True
+        and state.get("hand_count") == len(hand)
+        and _round(state.get("_log_summarized_at_gsid"), -1) < 0
+        and not _decision_pending(state)
+    )
+
+
 class GamePlanManager:
     """Owns the current :class:`GamePlan` and decides when to (re)form it.
 
@@ -6320,6 +6436,7 @@ class GamePlanManager:
         self._lock = threading.RLock()
         self._generation = 0
         self._match_id: str | None = None
+        self._game_number = 0
         self._observed_turn = 0
         # The match ledger (plan_ledger.py): per-turn plan step, decisions and
         # board swing, fed to every reform. Decisions come from the planner
@@ -6408,6 +6525,7 @@ class GamePlanManager:
             self._stall_count = 0
             self._stall_hint = ""
             self._match_id = None
+            self._game_number = 0
             self._observed_turn = 0
             self._ledger.reset()
             self._opponent_read = OpponentRead()
@@ -6438,14 +6556,19 @@ class GamePlanManager:
         and writes the trick telemetry (:meth:`_observe_tricks`).
         """
         match_id = game_state.get("match_id")
+        game_number = _round(game_state.get("game_number"))
         turn = _round((game_state.get("turn") or {}).get("turn_number"))
         with self._lock:
-            if (match_id and self._match_id and match_id != self._match_id) or (
-                0 < turn < self._observed_turn
+            if (
+                (match_id and self._match_id and match_id != self._match_id)
+                or (game_number and self._game_number and game_number != self._game_number)
+                or 0 < turn < self._observed_turn
             ):
                 self.reset()
             if match_id:
                 self._match_id = match_id
+            if game_number:
+                self._game_number = game_number
             if turn > self._observed_turn:
                 # Refresh the structured upkeep snapshot BEFORE the ledger
                 # captures it: a new turn's entry must describe the board as it
@@ -6794,6 +6917,8 @@ class GamePlanManager:
         plan = self._plan
         if not plan or not self._match_id or state.get("match_id") != self._match_id:
             return None
+        if self._game_number and _round(state.get("game_number")) not in (0, self._game_number):
+            return None
         phase = str((state.get("turn") or {}).get("phase")).lower().removeprefix("phase_")
         if removal_board_changed(plan, state) or (
             phase == "main2" and plan_board_changes(plan, state, threats_only=True)
@@ -6952,6 +7077,25 @@ class GamePlanManager:
                     from arenamcp.outlook import outlook
 
                     now = outlook(assessment)
+                    if now and now.get("stack_threat"):
+                        # The current card gets a new snapshot key. Do not certify
+                        # a retained plan or a combat-only win under that key while
+                        # the stack can end the game. Keep the manager intact.
+                        warning = (now.get("why") or ["Unresolved threat on the stack"])[0]
+                        facts = payload["facts"]
+                        return {
+                            "outlook": {**now, "trend": []},
+                            "facts": {
+                                **{
+                                    k: facts[k]
+                                    for k in ("oracle_stack_threat", "our_life", "opp_life")
+                                    if k in facts
+                                },
+                                "role": "Stack threat",
+                                "role_reason": warning,
+                            },
+                            "threat": warning,
+                        }
                     trend = self._ledger.outlook_trend()
                     if now:
                         payload["outlook"] = {**now, "trend": trend[-6:]}
@@ -7014,9 +7158,6 @@ class GamePlanManager:
                     self._supersede_for_threat_locked(game_state)
                 if self._inflight:
                     return False
-            suspended = getattr(self, "background_suspended_fn", None)
-            if callable(suspended) and suspended():
-                return False
             if not self._isolated_strategic_lane() and (
                 critical_decision_call_inflight() or live_decision_inflight()
             ):
@@ -7025,7 +7166,8 @@ class GamePlanManager:
                 return False
             if game_state.get("stack") or game_state.get("game_over"):
                 return False
-            if not _round((game_state.get("turn") or {}).get("turn_number")):
+            turn = _round((game_state.get("turn") or {}).get("turn_number"))
+            if turn < 1 or (turn == 1 and _opening_hand_pending(game_state)):
                 return False
             now = time.monotonic()
             cooldown = (
@@ -7110,6 +7252,19 @@ class GamePlanManager:
             if not background_llm_allowed(self._backend):
                 logger.debug("Game plan reform (%s) skipped: model server unavailable", reason)
                 return False
+            # Only ask deck work to yield once this plan is otherwise admissible.
+            # Older gates accept no arguments and retain their existing veto.
+            suspended = getattr(self, "background_suspended_fn", None)
+            if callable(suspended):
+                options = {}
+                if turn == 1 and self._plan is None and _settled_opening(game_state):
+                    try:
+                        if "settled_opening" in inspect.signature(suspended).parameters:
+                            options["settled_opening"] = True
+                    except (TypeError, ValueError):
+                        pass
+                if suspended(**options):
+                    return False
             token = STRATEGIC_LANE.try_acquire("game_plan")
             if token is None:
                 logger.debug("Game plan reform (%s) waits: %s holds the lane", reason, STRATEGIC_LANE.holder)

@@ -25,7 +25,7 @@ def _clip(value: float, low: float, high: float) -> float:
 
 
 def outlook(assessment: Any) -> dict[str, Any]:
-    """{"pct": 0-100, "label": winning/ahead/even/behind/losing, "tone": theme tone, "why": [...]}"""
+    """{"pct": 0-100 | None, "label": winning/ahead/even/behind/losing, "tone": theme tone, "why": [...]}"""
     if assessment is None:
         return {}
     why: list[str] = []
@@ -54,6 +54,29 @@ def outlook(assessment: Any) -> dict[str, Any]:
     elif theirs and not ours:
         score -= 16 / max(1, theirs)
         why.append(f"they have a clock ({theirs}), we have none")
+    stack_threat = getattr(assessment, "oracle_stack_threat", None)
+    if stack_threat is not None:
+        # Combat clocks cannot price a pending alternate win. Keep a losing
+        # board pessimistic without inventing numeric odds or conceding.
+        if not stack_threat.is_active:
+            label, tone = "uncertain", "warn"
+        elif (
+            stack_threat.status == "known_low_library"
+            or getattr(assessment, "opp_lethal_on_board", False)
+            or getattr(assessment, "dead_in", None) == 1
+            or round(score) < 30
+        ):
+            label, tone = "losing", "bad"
+        else:
+            label, tone = "behind", "warn"
+        return {
+            "pct": None,
+            "label": label,
+            "tone": tone,
+            "why": [stack_threat.summary],
+            "stack_threat": stack_threat.status,
+            "pct_withheld": True,
+        }
     # Search wins include burn and deployment and respect simulated turn order.
     # Board clocks alone omit those plays. A future winning line is not lethal now.
     best = next(iter(getattr(assessment, "lines", None) or ()), None)

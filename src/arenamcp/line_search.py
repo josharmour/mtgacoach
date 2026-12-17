@@ -73,6 +73,7 @@ from arenamcp.board_assessment import (
     _is_creature,
     _kills,
     _line_search_enabled,
+    _mana_source,
     _name,
     _reach_or_flying,
     _schedule,
@@ -89,7 +90,12 @@ from arenamcp.board_assessment import (
 )
 from arenamcp.board_model import BoardModel, build_board_model
 from arenamcp.combat_keywords import (
+    ability_keywords,
+    attached_granted_keywords,
+    attachments_by_host,
+    has_combat_keyword,
     is_creature_modified,
+    is_creature_now,
     modified_conditional_keywords,
     printed_abilities_suppressed,
     printed_combat_keywords,
@@ -97,6 +103,7 @@ from arenamcp.combat_keywords import (
 from arenamcp.combat_loss import infect_source
 from arenamcp.combat_protection import (
     damage_is_unpreventable,
+    protected_from_source,
     protection_qualities,
     source_colors,
 )
@@ -1874,8 +1881,214 @@ def _plain(text: Any) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
 
 
+_SWEEP_MODAL_RE = re.compile(r"•|\bchoose (?:one|two|three|x|up to)\b")
+_SWEEP_RETURN_RE = re.compile(r"\breturns?\b[^.\n]*\b(?:to|onto) the battlefield\b")
+_SWEEP_OWN_ETB_RE = re.compile(r"^when (?:~|this [a-z]+|cardname) enters(?: the battlefield)?,\s*")
+_SWEEP_EXILE_RE = re.compile(
+    r"^(?:then\s+)?exile\s+(?:all|each)\s+creatures?"
+    r"(?:\s+and\s+(?:all\s+|each\s+)?(?:planeswalkers?|battles?))?\.?$"
+)
+_SWEEP_DESTROY_RE = re.compile(
+    r"^(?:then\s+)?destroy\s+(?:all|each)\s+creatures?"
+    r"(?:\s+and\s+(?:all\s+|each\s+)?(?:planeswalkers?|battles?))?\.?$"
+)
+_SWEEP_BOUNCE_RE = re.compile(
+    r"^(?:then\s+)?return\s+(?:all|each)\s+creatures?\s+to\s+(?:their|its)\s+owners?['’]?s?\s+hands?\.?$"
+)
+_SWEEP_DAMAGE_RE = re.compile(
+    r"^(?:then\s+)?(?:~|this spell|cardname)\s+deals?\s+(?P<n>\d+)\s+damage\s+to\s+each\s+creature"
+    r"(?:\s+and\s+each\s+(?:planeswalker|player|opponent))?\.?$"
+)
+_SWEEP_SHRINK_RE = re.compile(
+    r"^(?:then\s+)?(?:all|each)\s+creatures?\s+gets?\s+[-−–]\d+/[-−–](?P<n>\d+)\s+until\s+end\s+of\s+turn\.?$"
+)
+
+
+def _creature_sweeper_effects(card: dict, mode: str = "") -> tuple[tuple[str, int | None], ...]:
+    """Narrowly classify unconditional whole-board creature sweeper cast effects.
+
+    Returns a tuple of ``(kind, amount)`` pairs where ``kind`` is ``'exile'``,
+    ``'destroy'``, ``'damage'``, or ``'shrink'``, or ``()`` when the spell does
+    not unconditionally sweep all creatures (abstaining on one-sided, targeted,
+    conditional, subset, blink/return, or unchosen modal spells).
+    """
+    if not isinstance(card, dict):
+        return ()
+    text = _cast_text(card)
+    if not text or _SWEEP_RETURN_RE.search(text):
+        return ()
+    if _SWEEP_MODAL_RE.search(text):
+        mode_bullets = [part.strip() for part in text.split("•")[1:] if part.strip()]
+        if not mode or not mode_bullets:
+            return ()
+        parts = [mode] + [part.strip() for part in re.split(r"[,;]", mode) if part.strip()]
+        matched = [b for b in mode_bullets if any(_same_text(part, b) for part in parts)]
+        if len(matched) != 1:
+            return ()
+        text = matched[0]
+        if _SWEEP_RETURN_RE.search(text):
+            return ()
+    effects: list[tuple[str, int | None]] = []
+    for raw_sentence in re.split(r"[.\n;]", text):
+        sentence = _SWEEP_OWN_ETB_RE.sub("", " ".join(raw_sentence.split())).strip()
+        if not sentence:
+            continue
+        if _SWEEP_EXILE_RE.match(sentence) or _SWEEP_BOUNCE_RE.match(sentence):
+            effects.append(("exile", None))
+        elif _SWEEP_DESTROY_RE.match(sentence):
+            effects.append(("destroy", None))
+        elif (match := _SWEEP_DAMAGE_RE.match(sentence)) is not None:
+            effects.append(("damage", int(match.group("n"))))
+        elif (match := _SWEEP_SHRINK_RE.match(sentence)) is not None:
+            effects.append(("shrink", int(match.group("n"))))
+    return tuple(effects)
+
+
+def _creature_swept_by(
+    card: dict,
+    spell: dict,
+    effects: tuple[tuple[str, int | None], ...],
+    *,
+    phased_out_now: bool = False,
+    attached_indestructible: bool = False,
+) -> bool:
+    """Whether ``card`` (one of our battlefield creatures) is removed by ``effects``."""
+    if not effects or phased_out_now or not is_creature_now(card):
+        return False
+    indestructible = (
+        attached_indestructible
+        or has_combat_keyword(card, "indestructible")
+        or ("indestructible" in ability_keywords(card.get("ability_grp_ids")))
+    )
+    toughness = _int(card.get("toughness"))
+    for kind, amount in effects:
+        if kind == "exile":
+            return True
+        if kind == "destroy":
+            if not indestructible:
+                return True
+        elif kind == "damage" and amount is not None:
+            if toughness is None or toughness > amount:
+                continue
+            if indestructible and not infect_source(spell):
+                continue
+            if protected_from_source(card, spell) and not damage_is_unpreventable(spell):
+                continue
+            return True
+        elif kind == "shrink" and amount is not None:
+            if toughness is not None and toughness <= amount:
+                return True
+    return False
+
+
+def _simple_creature_output(card: dict) -> frozenset[str]:
+    if not _is_creature(card):
+        return frozenset()
+    text = str(card.get("oracle_text") or "").strip().lower()
+    match = re.fullmatch(r"\{o?t\}:\s*add (one mana of any color|\{o?([wubrgc])\})\.", text)
+    if not match:
+        return frozenset()
+    return frozenset(match[2].upper() if match[2] else "WUBRG")
+
+
+def _our_creature_mana_sources(
+    our_permanents: Iterable[dict],
+    turn: int,
+    *,
+    battlefield: Iterable[dict] | None = None,
+) -> list[tuple[dict, frozenset[str], bool]]:
+    """Our battlefield creatures that contribute a mana source on ``turn + 1``.
+
+    Uses the exact ``board_assessment._mana_source(..., turn + 1, ...)`` check
+    that populates ``BoardModel.sources_all``, so subtracting swept creatures
+    removes only sources the forecast actually counted — including creatures
+    that were tapped or summoning-sick on ``turn``.
+    """
+    perms = [c for c in our_permanents if isinstance(c, dict)]
+    all_cards = [c for c in (battlefield if battlefield is not None else perms) if isinstance(c, dict)]
+    attached = attachments_by_host(all_cards)
+    found: list[tuple[dict, frozenset[str], bool]] = []
+    for card in perms:
+        if not _is_creature(card):
+            continue
+        source = _mana_source(card, turn + 1, perms)
+        if source is None:
+            continue
+        iid = _int(card.get("instance_id"))
+        card_att = attached.get(iid, []) if iid is not None else []
+        att_indestructible = any(kw.lower() == "indestructible" for kw in attached_granted_keywords(card_att))
+        found.append((card, frozenset(source.produces), att_indestructible))
+    return found
+
+
+def _swept_creature_mana_indices(
+    spell: dict,
+    mode: str,
+    creature_mana: list[tuple[dict, frozenset[str], bool]],
+    *,
+    turn_index: int,
+    our_turn: bool,
+) -> list[int]:
+    """Indices into ``creature_mana`` removed by casting ``spell`` (with ``mode``) on ``turn_index``."""
+    if not creature_mana:
+        return []
+    effects = _creature_sweeper_effects(spell, mode)
+    if not effects:
+        return []
+    check_phased = turn_index == 0 and our_turn
+    return [
+        idx
+        for idx, (card, _produces, att_indestructible) in enumerate(creature_mana)
+        if _creature_swept_by(
+            card,
+            spell,
+            effects,
+            phased_out_now=bool(check_phased and card.get("is_phased_out")),
+            attached_indestructible=att_indestructible,
+        )
+    ]
+
+
+def _subtract_source_colors(source_colors: list[str], dropped: Iterable[frozenset[str]]) -> list[str]:
+    """Remove one matching source-color entry per swept creature mana source."""
+    remaining = list(source_colors)
+    for colors in dropped:
+        for pos, entry in enumerate(remaining):
+            if frozenset(entry) == colors:
+                remaining.pop(pos)
+                break
+    return remaining
+
+
+def _subtract_mana_sources(sources: list, dropped: Iterable[frozenset[str]]) -> list:
+    """Remove one matching ``produces`` source object per swept creature mana source."""
+    remaining = list(sources)
+    for colors in dropped:
+        pos = next(
+            (
+                i
+                for i, src in enumerate(remaining)
+                if getattr(src, "land_card", None) is None
+                and frozenset(getattr(src, "produces", ())) == colors
+            ),
+            None,
+        )
+        if pos is None:
+            pos = next(
+                (i for i, src in enumerate(remaining) if frozenset(getattr(src, "produces", ())) == colors),
+                None,
+            )
+        if pos is not None:
+            remaining.pop(pos)
+    return remaining
+
+
 def evaluate_plan(
-    result: LineSearchResult | None, steps: list[dict], state: dict | None = None
+    result: LineSearchResult | None,
+    steps: list[dict],
+    state: dict | None = None,
+    *,
+    apply_sweeps: bool = True,
 ) -> PlanEvaluation:
     """A game plan's turns replayed through the search: its line, each turn's mana and the issues.
 
@@ -1898,7 +2111,7 @@ def evaluate_plan(
     if result is None or result._search is None:
         return PlanEvaluation(None, [], [])
     try:
-        return _evaluate_plan(result, steps)
+        return _evaluate_plan(result, steps, state=state, apply_sweeps=apply_sweeps)
     except Exception as error:  # never let plan checking break the plan
         from arenamcp.sacrifice_continuation import UnsupportedContinuation
 
@@ -1908,12 +2121,26 @@ def evaluate_plan(
         return PlanEvaluation(None, [], [])
 
 
-def _evaluate_plan(result: LineSearchResult, steps: list[dict]) -> PlanEvaluation:
+def _evaluate_plan(
+    result: LineSearchResult,
+    steps: list[dict],
+    *,
+    state: dict | None = None,
+    apply_sweeps: bool = True,
+) -> PlanEvaluation:
     search = _sibling(result)
     planned: dict[int, dict] = {}
     for position, raw in enumerate(steps[: len(LABELS)]):
         if isinstance(raw, dict):
             planned.setdefault(_plan_index(raw, position, search.first_turn), raw)
+    bf = state.get("battlefield") if isinstance(state, dict) else None
+    creature_mana = (
+        _our_creature_mana_sources(search.model.our_permanents, search.model.turn, battlefield=bf)
+        if apply_sweeps
+        else []
+    )
+    swept_at: dict[int, int] = {}
+    swept_cast_iids: set[int] = set()
     node = _root(search)
     budgets: list[dict] = []
     issues: list[str] = []
@@ -1931,8 +2158,25 @@ def _evaluate_plan(result: LineSearchResult, steps: list[dict]) -> PlanEvaluatio
                 issues.append(f"{label}: land {raw.get('land')} is not playable from hand")
                 land = None
         _base, sources = search.sources(node, land)
+        dropped_colors = (
+            [
+                produces
+                for cid, (_card, produces, _att_ind) in enumerate(creature_mana)
+                if swept_at.get(cid, len(LABELS)) < node.k
+            ]
+            if apply_sweeps
+            else []
+        )
+        if dropped_colors:
+            _base = _subtract_mana_sources(_base, dropped_colors)
+            sources = _subtract_mana_sources(sources, dropped_colors)
+        if swept_cast_iids:
+            sources = [s for s in sources if getattr(s, "creature_iid", None) not in swept_cast_iids]
         casts: list = []
         hand = list(node.hand)
+        unmodelled_mv = 0
+        unmodelled_pips: tuple = ()
+        turn_sweeps: list[tuple[int, dict, tuple[tuple[str, int | None], ...]]] = []
         names = raw.get("cast") or []
         noted_modes = raw.get("modes") if isinstance(raw.get("modes"), dict) else {}
         for entry in [names] if isinstance(names, str) else names:
@@ -1961,6 +2205,20 @@ def _evaluate_plan(result: LineSearchResult, steps: list[dict]) -> PlanEvaluatio
                 why = unmodelled_effect(hs.spell.card, result)
                 if why:
                     unmodelled.append(f"{label}: {hs.name} ({why})")
+                if apply_sweeps:
+                    effects = _creature_sweeper_effects(hs.spell.card, mode)
+                    if effects:
+                        trial_mv = search.set_cost(node.ours, casts) + unmodelled_mv + hs.spell.mana_value
+                        trial_pips = (
+                            tuple(p for v, _ in casts for p in v.pips) + unmodelled_pips + hs.spell.pips
+                        )
+                        if trial_mv <= len(sources) and (
+                            not trial_pips or _pip_matching(trial_pips, sources)
+                        ):
+                            hand.remove(index)
+                            unmodelled_mv += hs.spell.mana_value
+                            unmodelled_pips += hs.spell.pips
+                            turn_sweeps.append((len(casts), hs.spell.card, effects))
                 continue
             taken = {t["instance_id"] for _v, t in casts if t is not None}
             options = (
@@ -1986,9 +2244,9 @@ def _evaluate_plan(result: LineSearchResult, steps: list[dict]) -> PlanEvaluatio
             if sum(v.loss for v, _ in trial) >= node.our_life:
                 issues.append(f"{label}: {name} costs the life we have left")
                 continue
-            pips = tuple(p for v, _ in trial for p in v.pips)
+            pips = tuple(p for v, _ in trial for p in v.pips) + unmodelled_pips
             ward = sum(search.ward(t) for _, t in trial if t is not None)
-            if search.set_cost(node.ours, trial) > len(sources) or (
+            if search.set_cost(node.ours, trial) + unmodelled_mv > len(sources) or (
                 pips and not _pip_matching(pips, sources)
             ):
                 colors = "".join(sorted({c for s in sources for c in s.produces if c != "C"})) or "no colours"
@@ -2003,8 +2261,48 @@ def _evaluate_plan(result: LineSearchResult, steps: list[dict]) -> PlanEvaluatio
                 unmodelled.append(f"{label}: {hs.name} ({why})")
             elif mode_why:
                 unmodelled.append(f"{label}: {hs.name} (choose: {mode}): {mode_why}")
+            if apply_sweeps and var.body is not None and var.kind == "cast" and not var.rock:
+                # Replay vanilla tap abilities even without a compiled card record.
+                # The search ties each source to its creature's survival.
+                colors = _simple_creature_output(hs.spell.card)
+                if colors:
+                    var = dataclasses.replace(var, rock=True, rock_produces=colors)
             casts.append((var, target))
+            if apply_sweeps and var.kind == "cast":
+                effects = _creature_sweeper_effects(hs.spell.card, mode)
+                if effects:
+                    turn_sweeps.append((len(casts), hs.spell.card, effects))
         mid = search.begin(node, land, tuple(casts))
+        if dropped_colors:
+            mid.base_sources = _subtract_mana_sources(mid.base_sources, dropped_colors)
+            mid.sources = _subtract_mana_sources(mid.sources, dropped_colors)
+        if swept_cast_iids:
+            mid.sources = [s for s in mid.sources if getattr(s, "creature_iid", None) not in swept_cast_iids]
+        if turn_sweeps:
+            check_phased = node.k == 0 and search.our_turn
+            rock_iids = {iid for r in mid.rocks if (iid := getattr(r, "creature_iid", None)) is not None}
+            for resolved, spell_card, effects in turn_sweeps:
+                # begin() plays the full turn. Creatures cast after this wipe
+                # were never in its affected set.
+                later = {v.body["instance_id"] for v, _ in casts[resolved:] if v.body is not None}
+                for cid, (card, _produces, att_indestructible) in enumerate(creature_mana):
+                    if _creature_swept_by(
+                        card,
+                        spell_card,
+                        effects,
+                        phased_out_now=bool(check_phased and card.get("is_phased_out")),
+                        attached_indestructible=att_indestructible,
+                    ):
+                        swept_at.setdefault(cid, node.k)
+                if rock_iids:
+                    for body in mid.ours:
+                        iid = body.get("instance_id")
+                        if (
+                            iid in rock_iids
+                            and iid not in later
+                            and _creature_swept_by(body.get("_card") or body, spell_card, effects)
+                        ):
+                            swept_cast_iids.add(iid)
         options, possible = search.attack_choices(mid)
         ids = _plan_attackers(search, mid, str(raw.get("attack") or ""), label, issues) if possible else ()
         allowed = {i for _n, option in options for i in option}

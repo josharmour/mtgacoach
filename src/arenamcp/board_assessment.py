@@ -1375,6 +1375,325 @@ class Threat:
     why: str
 
 
+@dataclass(frozen=True)
+class OracleStackThreat:
+    """Public-information threat assessment for Thassa's Oracle / Tainted Pact on the stack.
+
+    Distinguishes pending Pact-over-Oracle combo risk, publicly known low/zero
+    library for an Oracle ETB trigger, and incomplete evidence. Never asserts
+    irreversible loss and never enables concession.
+    """
+
+    status: str  # "pending_pact_over_oracle" | "known_low_library" | "incomplete_evidence"
+    controller_seat_id: int | None
+    oracle_instance_id: int | None = None
+    pact_instance_id: int | None = None
+    oracle_is_trigger: bool = False
+    pact_above_oracle: bool = False
+    opponent_library_count: int | None = None
+    opponent_blue_devotion: int | None = None
+    missing_evidence: tuple[str, ...] = ()
+    summary: str = ""
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in ("pending_pact_over_oracle", "known_low_library")
+
+    def flag(self) -> str:
+        if self.status == "known_low_library":
+            return f"STACK ALTERNATE WIN RISK: {self.summary}"
+        if self.status == "pending_pact_over_oracle":
+            return f"STACK COMBO RISK: {self.summary}"
+        return ""
+
+    def fact(self) -> str:
+        if not self.is_active:
+            return ""
+        return self.summary
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "is_active": self.is_active,
+            "controller_seat_id": self.controller_seat_id,
+            "oracle_instance_id": self.oracle_instance_id,
+            "pact_instance_id": self.pact_instance_id,
+            "oracle_is_trigger": self.oracle_is_trigger,
+            "pact_above_oracle": self.pact_above_oracle,
+            "opponent_library_count": self.opponent_library_count,
+            "opponent_blue_devotion": self.opponent_blue_devotion,
+            "missing_evidence": list(self.missing_evidence),
+            "summary": self.summary,
+        }
+
+
+_ORACLE_ETB_WIN_RE = re.compile(
+    r"\bdevotion to blue\b.*"
+    r"\bif x is greater than or equal to the number of cards in your library,\s*you win the game\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_TAINTED_PACT_TEXT_RE = re.compile(
+    r"\bexile the top card of your library\b.*"
+    r"\bsame name as another card exiled this way\b.*"
+    r"\brepeat this process\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_STACK_SPELL_KINDS = frozenset(
+    {
+        "SPELL",
+        "CARD",
+        "SPLIT_CARD",
+        "SPLIT_LEFT",
+        "SPLIT_RIGHT",
+        "ADVENTURE",
+        "MDFC_BACK",
+        "DISTURB_BACK",
+        "PROTOTYPE_FACET",
+        "ROOM_LEFT",
+        "ROOM_RIGHT",
+        "OMEN",
+    }
+)
+_STACK_ABILITY_KINDS = frozenset({"ABILITY", "TRIGGER_HOLDER", "TRIGGERHOLDER"})
+_NON_PERMANENT_DEVOTION_KINDS = frozenset(
+    {"ABILITY", "EMBLEM", "BOON", "TRIGGER_HOLDER", "TRIGGERHOLDER", "REVEALED_CARD"}
+)
+
+
+def _norm_card_name(value: Any) -> str:
+    return " ".join(str(value or "").replace("\u2019", "'").replace("\u2018", "'").lower().split())
+
+
+def _stack_controller(obj: dict) -> int | None:
+    ctrl = _int(obj.get("controller_seat_id"))
+    if ctrl is not None and ctrl > 0:
+        return ctrl
+    owner = _int(obj.get("owner_seat_id"))
+    if owner is not None and owner > 0:
+        return owner
+    return None
+
+
+def _stack_item_kind(obj: dict) -> str:
+    """Classify a stack object as ``'ability'``, ``'spell'``, or ``'unknown'``."""
+    raw_kind = str(obj.get("object_kind") or "").strip().upper().removeprefix("GAMEOBJECTTYPE_")
+    raw_type = str(obj.get("object_type") or "").strip().lower()
+    if (
+        raw_kind in _STACK_ABILITY_KINDS
+        or "ability" in raw_kind.lower()
+        or "trigger" in raw_kind.lower()
+        or "ability" in raw_type
+        or "trigger" in raw_type
+    ):
+        return "ability"
+    if raw_kind in _STACK_SPELL_KINDS or "spell" in raw_type:
+        return "spell"
+    if raw_kind in ("", "UNKNOWN", "NONE"):
+        type_line = str(obj.get("type_line") or "").lower()
+        if "ability" in type_line or "trigger" in type_line:
+            return "ability"
+        if (_int(obj.get("parent_instance_id")) or 0) > 0:
+            return "ability"
+        return "unknown"
+    return "unknown"
+
+
+def _opponent_library_count(state: dict, opponent: int | None) -> int | None:
+    """Publicly known opponent library count, or None when absent or marked unknown."""
+    zones = state.get("zones") if isinstance(state.get("zones"), dict) else {}
+    opp_player = _player(state, opponent)
+    source = zones.get("opponent_library_count_source", state.get("opponent_library_count_source"))
+    if source is None:
+        source = opp_player.get("library_count_source")
+    if str(source or "").strip().lower() == "unknown":
+        return None
+    if "opponent_library_count" in zones:
+        raw = zones.get("opponent_library_count")
+    elif "opponent_library_count" in state:
+        raw = state.get("opponent_library_count")
+    else:
+        raw = opp_player.get("library_count")
+    count = _int(raw) if isinstance(raw, (str, int)) else None
+    if count is None or count < 0:
+        return None
+    return count
+
+
+def _stack_order_known(state: dict) -> bool:
+    zones = state.get("zones") if isinstance(state.get("zones"), dict) else {}
+    provenance = state.get("state_provenance") or {}
+    evidence = (state.get("zone_evidence") or {}).get("stack") or {}
+    marker = state.get("_log_summarized_at_gsid")
+    return not (
+        state.get("stack_order_known", True) is not True
+        or zones.get("stack_order_known") is False
+        or provenance.get("stack_order_known") is False
+        or evidence.get("complete") is False
+        or evidence.get("source") == "gre_summarized"
+        or provenance.get("summarized_active")
+        or (isinstance(marker, int) and marker >= 0)
+        or state.get("stack_invalidated_by_summary")
+        or state.get("_stack_invalidated_by_summary")
+        or state.get("stack_source") == "gre_summarized"
+        or zones.get("stack_source") == "gre_summarized"
+    )
+
+
+def _stack_parent_index(state: dict) -> dict[int, dict]:
+    parents: dict[int, dict] = {}
+    for zone in ("battlefield", "graveyard", "exile", "command", "hand"):
+        for card in state.get(zone) or []:
+            if not isinstance(card, dict):
+                continue
+            iid = _int(card.get("instance_id"))
+            if iid is not None:
+                parents[iid] = card
+    return parents
+
+
+def _is_oracle_stack_item(obj: dict, parents: dict[int, dict]) -> bool:
+    text = str(obj.get("ability_text") or obj.get("oracle_text") or "")
+    if _ORACLE_ETB_WIN_RE.search(text):
+        return True
+    name = _norm_card_name(obj.get("name"))
+    if name in ("thassa's oracle", "thassa's oracle ability", "thassa's oracle trigger"):
+        return not text.strip() or "devotion to blue" in text.lower()
+    parent_id = _int(obj.get("parent_instance_id"))
+    parent = parents.get(parent_id) if parent_id is not None else None
+    if parent is not None and (
+        _norm_card_name(parent.get("name")) == "thassa's oracle"
+        or bool(_ORACLE_ETB_WIN_RE.search(str(parent.get("oracle_text") or "")))
+    ):
+        return not text.strip() or "devotion to blue" in text.lower()
+    return False
+
+
+def _is_pact_stack_item(obj: dict) -> bool:
+    text = str(obj.get("oracle_text") or obj.get("ability_text") or "")
+    if _TAINTED_PACT_TEXT_RE.search(text):
+        return True
+    if _norm_card_name(obj.get("name")) == "tainted pact":
+        return True
+    return False
+
+
+def _opponent_blue_devotion(state: dict, opponent: int | None) -> tuple[int, bool]:
+    """Return ``(visible_blue_devotion, devotion_incomplete)`` from opponent's battlefield."""
+    from arenamcp.mana_potential import devotion_by_color
+
+    opp_bf = [
+        c for c in (state.get("battlefield") or []) if isinstance(c, dict) and _controller(c) == opponent
+    ]
+    visible = int(devotion_by_color(opp_bf).get("U", 0))
+    incomplete = False
+    for card in opp_bf:
+        if card.get("is_phased_out") or card.get("face_down") or card.get("is_face_down"):
+            continue
+        kind = str(card.get("object_kind") or "").strip().upper().removeprefix("GAMEOBJECTTYPE_")
+        if kind in _NON_PERMANENT_DEVOTION_KINDS or _is_land(card):
+            continue
+        if str(card.get("mana_cost") or "").strip():
+            continue
+        colors = {str(c).strip().lower().removeprefix("cardcolor_") for c in (card.get("colors") or ())}
+        if _norm_card_name(card.get("name")) == "thassa's oracle" or bool(colors & {"u", "blue"}):
+            incomplete = True
+            break
+    return visible, incomplete
+
+
+def oracle_stack_threat(state: dict | None) -> OracleStackThreat | None:
+    """Evaluate the opponent's public trigger, never an Oracle creature spell.
+
+    Index zero resolves first. Pact can stop early, and even an empty library
+    is not a game result until the trigger resolves.
+    """
+    if not state or not state.get("stack"):
+        return None
+    local, opponent = _seats(state)
+    if local is None or opponent is None:
+        return None
+    parents = _stack_parent_index(state)
+    stack = [obj for obj in state["stack"] if isinstance(obj, dict)]
+    oracles = [
+        (i, obj)
+        for i, obj in enumerate(stack)
+        if _is_oracle_stack_item(obj, parents)
+        and _stack_controller(obj) != local
+        and _stack_item_kind(obj) != "spell"
+    ]
+    if not oracles:
+        return None
+
+    library = _opponent_library_count(state, opponent)
+    devotion, partial = _opponent_blue_devotion(state, opponent)
+    uncertain = None
+    for index, oracle in oracles:
+        controller = _stack_controller(oracle)
+        trigger = _stack_item_kind(oracle) == "ability"
+        missing = []
+        if not _stack_order_known(state):
+            missing.append("stack_order")
+        if controller != opponent:
+            missing.append("stack_controller")
+        if not trigger:
+            missing.append("oracle_object_kind")
+        pacts = [
+            obj
+            for obj in stack[:index]
+            if _is_pact_stack_item(obj)
+            and _stack_controller(obj) != local
+            and _stack_item_kind(obj) != "ability"
+        ]
+        pact = next(
+            (p for p in pacts if _stack_controller(p) == opponent and _stack_item_kind(p) == "spell"), None
+        )
+        paired = not missing and pact is not None
+        if not missing and library is not None and library <= devotion:
+            status = "known_low_library"
+            summary = (
+                f"Their Thassa's Oracle trigger can win on resolution unless disrupted. "
+                f"Library {library}, visible blue devotion {devotion}."
+            )
+        elif paired:
+            status = "pending_pact_over_oracle"
+            summary = (
+                "Tainted Pact resolves before their Thassa's Oracle trigger. "
+                "Even if Pact stops early or hits a duplicate, check cards left against blue devotion."
+            )
+            if library is None:
+                missing.append("opponent_library_count")
+        else:
+            if library is None:
+                missing.append("opponent_library_count")
+            if partial:
+                missing.append("opponent_blue_devotion")
+            if pacts and pact is None:
+                missing.append(
+                    "stack_controller" if _stack_controller(pacts[0]) is None else "pact_object_kind"
+                )
+            if not missing:
+                continue
+            status = "incomplete_evidence"
+            summary = "Thassa's Oracle on the stack. Incomplete public evidence to assess the win condition."
+
+        result = OracleStackThreat(
+            status=status,
+            controller_seat_id=controller,
+            oracle_instance_id=_int(oracle.get("instance_id")),
+            pact_instance_id=_int(pact.get("instance_id")) if paired else None,
+            oracle_is_trigger=trigger,
+            pact_above_oracle=paired,
+            opponent_library_count=library,
+            opponent_blue_devotion=devotion,
+            missing_evidence=tuple(missing),
+            summary=summary,
+        )
+        if result.is_active:
+            return result
+        uncertain = result
+    return uncertain
+
+
 @dataclass
 class BoardAssessment:
     """Deterministic facts for the strategic layer (see module docstring)."""
@@ -1461,6 +1780,8 @@ class BoardAssessment:
     devotion: dict[str, int] = field(default_factory=dict)
     devotion_fact: str = ""
     library_threshold_fact: str = ""
+    oracle_stack_threat: OracleStackThreat | None = None
+    oracle_stack_fact: str = ""
     unknown_bodies: tuple[str, ...] = ()
 
     @property
@@ -1544,6 +1865,8 @@ class BoardAssessment:
             line += " | " + self.devotion_fact
         if self.library_threshold_fact:
             line += " | " + self.library_threshold_fact
+        if self.oracle_stack_fact:
+            line += " | " + self.oracle_stack_fact
         if self.flags:
             line += " | !! " + "; ".join(self.flags)
         return line
@@ -1677,7 +2000,7 @@ class BoardAssessment:
 
     def as_payload(self) -> dict[str, Any]:
         """JSON-safe summary for the desktop plan card."""
-        return {
+        payload: dict[str, Any] = {
             "role": self.role,
             "role_reason": self.role_reason,
             "our_clock": self.our_clock,
@@ -1697,6 +2020,9 @@ class BoardAssessment:
             "posture": self.posture,
             "search": dict(self.search_stats),
         }
+        if self.oracle_stack_threat is not None:
+            payload["oracle_stack_threat"] = self.oracle_stack_threat.as_payload()
+        return payload
 
 
 def _candidate_text(line: Any, unmodelled: Any = ()) -> str:
@@ -1770,7 +2096,9 @@ def _signature(state: dict) -> tuple:
             c.get("is_copy"),
             c.get("is_phased_out"),
             c.get("face_down"),
+            c.get("is_face_down"),
             c.get("mana_cost"),
+            tuple(c.get("colors") or ()),
             tuple(c.get("removed_abilities") or ()),
         )
         for c in state.get("battlefield") or []
@@ -1801,6 +2129,8 @@ def _signature(state: dict) -> tuple:
             p.get("has_enduring_story"),
             tuple(sorted((str(k), str(v)) for k, v in (p.get("mana_pool") or {}).items())),
             p.get("is_local"),
+            p.get("library_count"),
+            p.get("library_count_source"),
             tuple(sorted((str(k), str(v)) for k, v in (p.get("counters") or {}).items())),
         )
         for p in state.get("players") or []
@@ -1822,12 +2152,25 @@ def _signature(state: dict) -> tuple:
     # The stack's objects and their targets: the line search resolves our pending damage
     # first (ledger #122), so a spell's target being chosen changes the facts.
     # Preserve resolution order. Swapping a trigger and an instant can change the outcome.
+    parents = _stack_parent_index(state) if state.get("stack") else {}
     stack = tuple(
         (
             _int(c.get("instance_id")) or 0,
-            _controller(c) or 0,
+            c.get("controller_seat_id"),
+            c.get("owner_seat_id"),
             c.get("name"),
             c.get("object_kind"),
+            c.get("object_type"),
+            c.get("type_line"),
+            tuple(c.get("card_types") or ()),
+            c.get("parent_instance_id"),
+            (
+                (parents[pid].get("name"), parents[pid].get("oracle_text"))
+                if (pid := _int(c.get("parent_instance_id"))) is not None and pid in parents
+                else None
+            ),
+            c.get("oracle_text"),
+            c.get("ability_text"),
             tuple(c.get("targeting") or ()),
         )
         for c in state.get("stack") or []
@@ -1842,6 +2185,8 @@ def _signature(state: dict) -> tuple:
     return (
         offered,
         state.get("match_id"),
+        state.get("local_seat_id"),
+        state.get("opponent_seat_id"),
         state.get("on_play"),
         turn.get("turn_number"),
         turn.get("active_player"),
@@ -1853,7 +2198,15 @@ def _signature(state: dict) -> tuple:
         len(state.get("graveyard") or []),
         zones.get("library_count", state.get("library_count")),
         zones.get("library_count_source", state.get("library_count_source")),
-        zones.get("opponent_library_count", state.get("opponent_library_count")),
+        "opponent_library_count" in zones,
+        zones.get("opponent_library_count"),
+        "opponent_library_count" in state,
+        state.get("opponent_library_count"),
+        zones.get("opponent_library_count_source", state.get("opponent_library_count_source")),
+        _stack_order_known(state),
+        zones.get("stack_order_known"),
+        state.get("stack_invalidated_by_summary"),
+        zones.get("stack_source"),
         state.get("starting_deck_size"),
         len(state.get("deck_cards") or []) if isinstance(state.get("deck_cards"), list) else 0,
         zones.get("opponent_hand_count"),
@@ -2425,11 +2778,18 @@ def _assess(state: dict) -> BoardAssessment | None:
     from arenamcp.poison_clock import poison_threat
 
     poison = poison_threat(state)
+    oracle_threat = oracle_stack_threat(state)
+    if oracle_threat is not None and not oracle_threat.is_active and oracle_threat.summary:
+        unknowns.append(oracle_threat.summary)
     our_power = sum(b["power"] for b in ours)
     their_power = sum(b["power"] for b in theirs)
 
     # --- flags ---------------------------------------------------------------
     flags: list[str] = []
+    if oracle_threat is not None and oracle_threat.is_active:
+        oracle_flag = oracle_threat.flag()
+        if oracle_flag:
+            flags.append(oracle_flag)
     leaf = getattr(best, "_leaf", None)
     alternate_loss = bool(
         leaf is not None
@@ -2665,6 +3025,11 @@ def _assess(state: dict) -> BoardAssessment | None:
         role = ROLE_CONTROL
         reason = f"{best.outcome_text()} in the best modeled line — stop the poison/mill source or win first"
 
+    if oracle_threat is not None and oracle_threat.is_active:
+        if not lethal_now:
+            role = ROLE_CONTROL
+        reason = oracle_threat.summary
+
     commander: list[str] = []
     if model.commanders:
         try:
@@ -2729,7 +3094,7 @@ def _assess(state: dict) -> BoardAssessment | None:
         mill_rate=decking.rate if decking is not None else None,
         mill_engines=list(decking.engines) if decking is not None else [],
         milled_recent=decking.milled_recent if decking is not None else 0,
-        opponent_library_count=_int(zones.get("opponent_library_count", state.get("opponent_library_count"))),
+        opponent_library_count=_opponent_library_count(state, opponent),
         decking_fact=decking.fact() if decking is not None else "",
         poison_fact=poison.fact() if poison is not None else "",
         poison_turns=poison.turns if poison is not None else None,
@@ -2737,6 +3102,8 @@ def _assess(state: dict) -> BoardAssessment | None:
         devotion=devotion_map,
         devotion_fact=devotion_fact,
         library_threshold_fact=library_threshold_fact,
+        oracle_stack_threat=oracle_threat,
+        oracle_stack_fact=oracle_threat.fact() if oracle_threat is not None else "",
         line_search=search,
         lines=list(found.lines) if found is not None else [],
         posture=posture,
@@ -4411,6 +4778,7 @@ __all__ = [
     "BoardAssessment",
     "GuardVerdict",
     "NON_BOARD_ROLES",
+    "OracleStackThreat",
     "ROLES",
     "ROLE_AGGRESSOR",
     "ROLE_CONTROL",
@@ -4421,6 +4789,7 @@ __all__ = [
     "assess",
     "card_role",
     "option_role",
+    "oracle_stack_threat",
     "removal_reach",
     "role_guard",
     "turns_label",

@@ -1042,14 +1042,14 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
 
     _PLAN_WAITS_FOR_DECK_ANALYSIS_S = 12.0
 
-    def _deck_analysis_blocks_plan(self) -> bool:
-        """True only for the first seconds of a deck analysis; after that the plan forms without it."""
+    def _deck_analysis_blocks_plan(self, *, settled_opening: bool = False) -> bool:
+        """Give deck work a brief head start unless the opening hand is already settled."""
         if not self._deck_strategy_pending:
             return False
         since = getattr(self, "_deck_strategy_pending_since", None)
         if since is None:
             return False
-        if time.monotonic() - since < self._PLAN_WAITS_FOR_DECK_ANALYSIS_S:
+        if not settled_opening and time.monotonic() - since < self._PLAN_WAITS_FOR_DECK_ANALYSIS_S:
             return True
         # The logical gate alone did not help: the deck request still held
         # STRATEGIC_LANE for its entire discovery/compile sequence. Cancel
