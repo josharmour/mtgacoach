@@ -1373,16 +1373,32 @@ def test_open_coach_queues_turn4_trigger_when_busy_and_handles_main1_transition(
 
     turn3_entered = threading.Event()
     release_turn3 = threading.Event()
-    turn4_finished = threading.Event()
+    turn4_queued = threading.Event()
+    turn4_rendered = threading.Event()
     calls_seen: list[tuple[int, str, str | None]] = []
     advice_seen: list[str] = []
     frames_seen: list[dict] = []
 
+    def _on_overlay(frame: dict) -> None:
+        frames_seen.append(frame)
+        # request_advice emits advice before its overlay, both after get_advice returns.
+        if frame["mode"] == "match" and any("Lightning Strike" in msg for msg in advice_seen):
+            turn4_rendered.set()
+
     session = OpenCoachSession(
         on_advice=advice_seen.append,
-        on_overlay=frames_seen.append,
+        on_overlay=_on_overlay,
         backend=LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b"),
     )
+    request_advice = session.request_advice
+
+    def _observe_request(**kwargs) -> str:
+        result = request_advice(**kwargs)
+        if kwargs.get("trigger") == "new_turn":
+            turn4_queued.set()
+        return result
+
+    monkeypatch.setattr(session, "request_advice", _observe_request)
 
     def _fake_get_advice(state: dict, *, trigger: str | None = None, **_kw) -> str:
         tnum = int((state.get("turn") or {}).get("turn_number") or 0)
@@ -1392,7 +1408,6 @@ def test_open_coach_queues_turn4_trigger_when_busy_and_handles_main1_transition(
             turn3_entered.set()
             assert release_turn3.wait(timeout=5.0)
             return "Watch out for Sheoldred, the Apocalypse."
-        turn4_finished.set()
         return "Cast Lightning Strike targeting Sheoldred, the Apocalypse."
 
     monkeypatch.setattr(session.coach, "get_advice", _fake_get_advice)
@@ -1409,20 +1424,17 @@ def test_open_coach_queues_turn4_trigger_when_busy_and_handles_main1_transition(
     session._on_log_chunk(_chunk(4, active=1, priority=1, phase="Phase_Beginning", include_threat=True))
     session._on_log_chunk(_chunk(4, active=1, priority=1, phase="Phase_Main1", include_threat=True))
 
-    # Wait briefly for the Turn 4 trigger thread to queue into _pending_trigger
-    deadline = threading.Event()
-    for _ in range(50):
+    # With Turn 3 still blocked, the new_turn request returns after queuing.
+    try:
+        assert turn4_queued.wait(timeout=5.0)
         with session._lock:
-            if session._pending_trigger is not None:
-                break
-        deadline.wait(0.01)
-    with session._lock:
-        assert session._pending_trigger is not None
-        assert session._pending_trigger["trigger"] == "new_turn"
+            assert session._pending_trigger is not None
+            assert session._pending_trigger["trigger"] == "new_turn"
+    finally:
+        release_turn3.set()
 
     # Release Turn 3 -> Turn 4 MUST drain automatically on fresh Turn 4 Main 1 snapshot and emit Match overlay!
-    release_turn3.set()
-    assert turn4_finished.wait(timeout=5.0)
+    assert turn4_rendered.wait(timeout=5.0)
 
     assert len(calls_seen) == 2
     assert calls_seen[0] == (3, "Phase_Main1", "threat_detected")

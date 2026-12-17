@@ -1838,6 +1838,26 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
 
     hand = [c for c in state.get("hand") or [] if isinstance(c, dict)]
     hand_names = _card_names(hand)
+    # The hand renderer labels duplicate cards "Name #1", "Name #2", ...
+    # Resolve only exact land labels before pricing the line and publishing
+    # the drop. Otherwise a filler land can pay for casts but disappear on
+    # the displayed step. Literal card names always take precedence.
+    if any(isinstance(row, dict) and " #" in str(row.get("land", "")) for row in raw_turns):
+        copies = Counter(str(c["name"]) for c in hand if c.get("name"))
+        aliases = {}
+        for name, count in copies.items():
+            if count < 2 or not all(_is_hand_land(c) for c in hand if c.get("name") == name):
+                continue
+            for ordinal in range(1, count + 1):
+                label = f"{name} #{ordinal}"
+                if _plain(label) not in hand_names:
+                    aliases[label] = name
+        raw_turns = [
+            {**row, "land": aliases[label]}
+            if isinstance(row, dict) and (label := str(row.get("land") or "").strip()) in aliases
+            else row
+            for row in raw_turns
+        ]
     # Our commanders in the command zone are cast like hand cards, at their cost now (tax included).
     commanders = _our_commanders(state)
     command_names = _card_names([c.card for c in commanders])
@@ -6240,6 +6260,10 @@ class GamePlanManager:
                 return True
             if self._has_dedicated_strategic_hardware():
                 return False  # Dedicated strategic hardware runs alongside live decisions.
+            if isinstance(self._inflight_cancel, _EarlyOpeningRefresh):
+                # Speculative work must never displace high-effort tactics.
+                self._yield_locked("Early opening refresh yielded to a decision")
+                return True
             # 2026-10-10 Brawl game: decisions came every few seconds on our turn
             # and every reform was cancelled before finishing (no plan by turn
             # 10). The first plan of a game is never cancelled: a plan is worth
@@ -6302,6 +6326,10 @@ class GamePlanManager:
                 return True
             if self._has_dedicated_strategic_hardware():
                 return False
+            if isinstance(self._inflight_cancel, _EarlyOpeningRefresh):
+                # Speculative work must never displace high-effort tactics.
+                self._yield_locked("Early opening refresh yielded to a decision")
+                return True
             if self._hosted_shared_strategic_lane() and self._plan is None:
                 return False
             if self._hosted_shared_strategic_lane() and self._plan is not None:
@@ -6478,6 +6506,7 @@ class GamePlanManager:
         self._game_number = 0
         self._opening_timing: _OpeningTiming | None = None
         self._expired_opening: tuple[str, int, int, int] | None = None
+        self.opening_window_current: Callable[[dict[str, Any]], bool] | None = None
         self._observed_turn = 0
         # The match ledger (plan_ledger.py): per-turn plan step, decisions and
         # board swing, fed to every reform. Decisions come from the planner
@@ -6608,6 +6637,13 @@ class GamePlanManager:
                 or 0 < turn < self._observed_turn
             ):
                 self.reset()
+            pending = self._inflight_cancel
+            if isinstance(pending, _EarlyOpeningRefresh) and not self._quiet_opening_window(game_state):
+                # Quiet time is over, even if context is still being built.
+                # Discard late replies and retain the ordinary cooldown.
+                self._plan_cancels += 1
+                self._plan_outcome = "opening window closed"
+                self._abandon_inflight_locked("opening_window_closed")
             if match_id:
                 self._match_id = match_id
             if game_number:
@@ -7191,8 +7227,6 @@ class GamePlanManager:
     # ----- reform decision -------------------------------------------------
     def _early_opening_refresh(self, state: dict[str, Any]) -> bool:
         """Experiment: replace an expired first line in the opponent's immediately following turn."""
-        from arenamcp.coaching_hooks import live_request_info
-
         if (
             os.environ.get("ARENAMCP_EARLY_OPENING_REFRESH") != "1"
             or self._expired_opening is None
@@ -7202,6 +7236,19 @@ class GamePlanManager:
             or self._plan_outcome != "late objective only"
         ):
             return False
+        return self._quiet_opening_window(state) and self._confirmed_opening_window(state)
+
+    def _confirmed_opening_window(self, state: dict[str, Any]) -> bool:
+        # Missing evidence does not establish that the client can spare a call.
+        try:
+            check = self.opening_window_current
+            return callable(check) and check(state) is True
+        except Exception:
+            return False
+
+    def _quiet_opening_window(self, state: dict[str, Any]) -> bool:
+        from arenamcp.coaching_hooks import live_request_info
+
         turn = state.get("turn") or {}
         local, active = state.get("local_seat_id"), turn.get("active_player")
         number, game = turn.get("turn_number"), state.get("game_number")
@@ -7210,6 +7257,14 @@ class GamePlanManager:
             all(type(value) is int for value in (local, active, number, game))
             and (state.get("match_id"), game, local, number) == self._expired_opening
             and active == 3 - local
+            and type(turn.get("priority_player")) is int
+            and turn["priority_player"] == active
+            and (
+                turn.get("decision_player") is None
+                or (type(turn["decision_player"]) is int and turn["decision_player"] in (0, active))
+            )
+            and isinstance(state.get("controlled_turn", {}), dict)
+            and not any(state.get("controlled_turn", {}).values())
             and local == self._local_seat(state)
             and number == self._observed_turn
             and state.get("stack") == []
@@ -7549,6 +7604,13 @@ class GamePlanManager:
                 return
         added = board_changes(self._inflight_basis, self._live_basis, threats_only=True)
         if not added:
+            return
+        if isinstance(cancel, _EarlyOpeningRefresh):
+            # No immediate retry. Do not spend the next real plan's
+            # supersede allowance on this speculative refresh.
+            self._plan_cancels += 1
+            self._plan_outcome = "superseded by a board change"
+            self._abandon_inflight_locked("new_threat")
             return
         self._threat_supersedes = (turn, count + 1)
         logger.info(
@@ -8514,14 +8576,18 @@ class GamePlanManager:
         # of the background lane (#141/#223). Share one wall-clock deadline.
         deadline = time.monotonic() + budget
         early_refresh = isinstance(cancel, _EarlyOpeningRefresh)
-        if early_refresh and (
-            cancel.is_set()
-            or turn_num != self._observed_turn
-            or critical_decision_call_inflight()
-            or live_decision_inflight()
-        ):
-            self._reform_failure = "opening window closed"
-            return None
+        if early_refresh:
+            with self._lock:
+                if cancel.is_set() or cancel is not self._inflight_cancel:
+                    return None
+                if (
+                    turn_num != self._observed_turn
+                    or critical_decision_call_inflight()
+                    or live_decision_inflight()
+                    or not self._confirmed_opening_window(game_state)
+                ):
+                    self._reform_failure = "opening window closed"
+                    return None
         try:
             # 2026-10-10 Brawl: the first plan after a mid-game restart took 35 s
             # at high effort on a 21k-token prompt. With no plan at all, a quick
