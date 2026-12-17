@@ -2543,6 +2543,34 @@ def damage_removal_kills_nothing(card: dict, state: dict) -> str:
     return f"{damage} damage kills no opposing creature (toughness {toughness})"
 
 
+def _face_damage_available(card: dict, state: dict, targets: set[str]) -> bool:
+    """Only confirmed restrictions can rule out player damage in a no-value veto."""
+    from arenamcp.combat_protection import damage_to_player_prevented
+    from arenamcp.player_protection import player_protected_from_source
+
+    opponent = _opponent_seat(state)
+    if opponent is None:
+        return True
+    if "each opponent" in targets:
+        return not damage_to_player_prevented(state, opponent, card, confirmed_only=True)
+    if player_protected_from_source(state, opponent, card, confirmed_only=True):
+        return False  # Protection still prohibits targeting if damage can't be prevented.
+    if any(
+        p.get("seat_id") == opponent and _is_untargetable_by_opponent(p) for p in state.get("players") or []
+    ):
+        return False
+    # A conditional grant or a reminder about hexproof is not evidence it is active.
+    return not any(
+        (p.get("controller_seat_id") or p.get("owner_seat_id")) == opponent
+        and not p.get("is_phased_out")
+        and not _permanent_lost_all_abilities(p)
+        and re.search(
+            r"(?im)^\s*you have (?:hexproof|shroud)\.?\s*$", _clean_text_no_parens(p.get("oracle_text"))
+        )
+        for p in state.get("battlefield") or []
+    )
+
+
 def card_facts_removal_reason(card: dict, state: dict, metadata: dict) -> str:
     """A2: bounded, record-backed no-value removal; unknown effects never veto.
 
@@ -2661,16 +2689,11 @@ def card_facts_removal_reason(card: dict, state: dict, metadata: dict) -> str:
     ):
         return ""
     total = sum(e.amount for e in damages)  # optimistic combined damage: never understate a possible kill
-    face = sum(
-        e.amount
-        for e in damages
-        if e.target.lower() in ("any target", "target player", "target opponent", "each opponent")
-    )
-    if face:
-        opponents = [p for p in state.get("players", []) if p.get("seat_id") != local]
-        if not opponents or any(
-            type(p.get("life_total")) is not int or p["life_total"] <= face for p in opponents
-        ):
+    targets = {e.target.lower() for e in damages}
+    if targets & {"any target", "target player", "target opponent", "each opponent"}:
+        # Nonlethal burn still advances a race or combines with another spell.
+        # Leave timing to the planner. If face is blocked, check other targets below.
+        if _face_damage_available(card, state, targets):
             return ""
     opposing = [
         p

@@ -69,6 +69,7 @@ from arenamcp.combat_keywords import (
     has_combat_keyword,
     is_creature_modified,
     modified_conditional_keywords,
+    printed_abilities_suppressed,
     projected_blocker_power,
 )
 from arenamcp.combat_solver import _death_life, _resolve_attacker, _search_blocks, combat_resource_roles
@@ -603,6 +604,10 @@ def _body(
     power, toughness = _int(card.get("power")), _int(card.get("toughness"))
     if power is None or toughness is None:
         return None
+    if printed_abilities_suppressed(card):
+        # Solver projections also parse rules text for triggers and evasion.
+        # Keep fresh native grants, but never re-introduce the printed abilities.
+        card = {**card, "oracle_text": ""}
     text = _text(card)
     haste = rules.get("haste") or has_combat_keyword(card, "haste")
     entered = _int(card.get("turn_entered_battlefield"))
@@ -649,6 +654,7 @@ def _body(
         "toughness": max(0, toughness),
         "oracle_text": card.get("oracle_text") or "",
         "keywords": body_keywords,
+        "removed_abilities": list(card.get("removed_abilities") or ()),
         # Odin's chapter grant is active state, not just printed Saga text (#247).
         "counters": dict(card.get("counters") or {}),
         "ability_grp_ids": list(card.get("ability_grp_ids") or ()),
@@ -1815,15 +1821,17 @@ def _signature(state: dict) -> tuple:
     casts = state.get("commander_casts") if isinstance(state.get("commander_casts"), dict) else {}
     # The stack's objects and their targets: the line search resolves our pending damage
     # first (ledger #122), so a spell's target being chosen changes the facts.
+    # Preserve resolution order. Swapping a trigger and an instant can change the outcome.
     stack = tuple(
-        sorted(
-            (
-                (_int(c.get("instance_id")) or 0, _controller(c) or 0, tuple(c.get("targeting") or ()))
-                for c in state.get("stack") or []
-                if isinstance(c, dict)
-            ),
-            key=repr,
+        (
+            _int(c.get("instance_id")) or 0,
+            _controller(c) or 0,
+            c.get("name"),
+            c.get("object_kind"),
+            tuple(c.get("targeting") or ()),
         )
+        for c in state.get("stack") or []
+        if isinstance(c, dict)
     )
     from arenamcp.offered_casts import free_exile_casts
 
@@ -1843,8 +1851,9 @@ def _signature(state: dict) -> tuple:
         cards,
         hand,
         len(state.get("graveyard") or []),
-        zones.get("library_count"),
-        zones.get("library_count_source"),
+        zones.get("library_count", state.get("library_count")),
+        zones.get("library_count_source", state.get("library_count_source")),
+        zones.get("opponent_library_count", state.get("opponent_library_count")),
         state.get("starting_deck_size"),
         len(state.get("deck_cards") or []) if isinstance(state.get("deck_cards"), list) else 0,
         zones.get("opponent_hand_count"),
@@ -2665,7 +2674,7 @@ def _assess(state: dict) -> BoardAssessment | None:
 
     zones = state.get("zones") if isinstance(state.get("zones"), dict) else {}
     library = _int(zones.get("library_count", state.get("library_count")))
-    if str(zones.get("library_count_source") or "") == "unknown":
+    if zones.get("library_count_source", state.get("library_count_source")) == "unknown":
         library = None
 
     own_bf_cards = [c for c in battlefield if isinstance(c, dict) and _controller(c) == model.local]
@@ -2720,7 +2729,7 @@ def _assess(state: dict) -> BoardAssessment | None:
         mill_rate=decking.rate if decking is not None else None,
         mill_engines=list(decking.engines) if decking is not None else [],
         milled_recent=decking.milled_recent if decking is not None else 0,
-        opponent_library_count=_int((zones or {}).get("opponent_library_count")),
+        opponent_library_count=_int(zones.get("opponent_library_count", state.get("opponent_library_count"))),
         decking_fact=decking.fact() if decking is not None else "",
         poison_fact=poison.fact() if poison is not None else "",
         poison_turns=poison.turns if poison is not None else None,

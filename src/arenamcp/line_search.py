@@ -91,6 +91,7 @@ from arenamcp.board_model import BoardModel, build_board_model
 from arenamcp.combat_keywords import (
     is_creature_modified,
     modified_conditional_keywords,
+    printed_abilities_suppressed,
     printed_combat_keywords,
 )
 from arenamcp.combat_loss import infect_source
@@ -213,7 +214,8 @@ def effective_keyword_mask(body: dict, *, has_counters: bool | None = None) -> t
     oracle_val = body.get("oracle_text")
     if oracle_val is None and raw is not body:
         oracle_val = raw.get("oracle_text")
-    oracle = str(oracle_val or "")
+    suppressed = printed_abilities_suppressed(body) or (raw is not body and printed_abilities_suppressed(raw))
+    oracle = "" if suppressed else str(oracle_val or "")
     mask = 0
     for kw in printed_combat_keywords(oracle):
         bit = _COMBAT_KEYWORD_BITS.get(kw)
@@ -240,8 +242,10 @@ def effective_keyword_mask(body: dict, *, has_counters: bool | None = None) -> t
             if extra is None:
                 extra = set()
             extra.add(kw)
-    if not (mask & _COMBAT_KEYWORD_BITS["infect"]) and infect_source(
-        body if body.get("oracle_text") is not None else raw
+    if (
+        not suppressed
+        and not (mask & _COMBAT_KEYWORD_BITS["infect"])
+        and infect_source(body if body.get("oracle_text") is not None else raw)
     ):
         mask |= _COMBAT_KEYWORD_BITS["infect"]
     if body.get("_unblockable") or body.get("cant_be_blocked"):

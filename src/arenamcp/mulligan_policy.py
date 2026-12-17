@@ -108,6 +108,8 @@ class HandCard:
     # 0-mana artifact that taps for mana by imprinting a colored card from hand (e.g. Chrome Mox).
     imprint_fast_mana: bool = False
     card_colors: frozenset[str] = frozenset()
+    # Ordinary cycling draws a card. It neither fetches a land nor casts the spell.
+    cycling_cost: str = ""
 
 
 # A spell that can kill or stop a creature: damage it can aim at one (or at
@@ -561,12 +563,14 @@ def hand_card(card: dict) -> HandCard:
     card_types = {str(t).lower() for t in card.get("card_types") or []}
     supertypes = re.split(r"\s[—-]\s", type_line.lower())[0]
     text = _clean(card.get("oracle_text") or "")
-    cycling = re.search(
+    landcycling = re.search(
         r"\b(?:basic landcycling|landcycling|plainscycling|islandcycling|swampcycling|mountaincycling"
         r"|forestcycling|wastescycling)\s*(\{[^}]*\}(?:\{[^}]*\})*)",
         text,
         re.I,
     )
+    # Match an ability of this card, excluding granted abilities and typed landcycling.
+    cycling = re.search(r"(?im)^\s*cycling\s*((?:\{[^}]+\})+)(?=\s*(?:$|\())", text)
     flash = "flash" in (card.get("keywords") or ()) or re.search(r"(?mi)^\s*flash\b", text)
     front_is_land = "land" in card_types or bool(re.search(r"\bland\b", supertypes))
     types = f"{type_line} {' '.join(card_types)}".lower()
@@ -640,7 +644,8 @@ def hand_card(card: dict) -> HandCard:
         produces=produces,
         mana_value=mana_value,
         pips=pips,
-        landcycling=_mana_value(cycling.group(1)) if cycling else None,
+        landcycling=_mana_value(landcycling.group(1)) if landcycling else None,
+        cycling_cost=cycling.group(1) if cycling else "",
         instant_speed=instant_speed,
         type_line=type_line,
         mana_cost=cost,
@@ -727,6 +732,21 @@ def _cost_castable(mv: int, pips: tuple[frozenset[str], ...], lands: list[HandCa
 def castable_with(card: HandCard, lands: list[HandCard]) -> bool:
     """Castable using only these lands (land drops on curve, no draws)."""
     return any(_cost_castable(mv, pips, lands) for mv, pips in _card_cost_options(card))
+
+
+def _can_cycle_for_one(card: HandCard, lands: list[HandCard]) -> bool:
+    """A known single-mana redraw from the retained lands, independent of spell targets."""
+    if card.is_land or not card.cycling_cost:
+        return False
+    symbols = _symbols(card.cycling_cost)
+    if len(symbols) != 1 or not re.fullmatch(r"1|[WUBRG](?:/[WUBRG])?", symbols[0]):
+        return False
+    sources = [
+        land
+        for land in lands
+        if land.produces or land.produces_colorless or land.fetches_basic or land.fetch_targets
+    ]
+    return _cost_castable(1, _pips(card.cycling_cost), sources)
 
 
 def _card_value(card: HandCard, lands: list[HandCard], copies: int, *, opening_hand: bool = True) -> float:
@@ -850,7 +870,13 @@ def hand_score(
         if card.is_land:
             continue
         value = _card_value(card, lands, seen[card.name], opening_hand=opening_hand)
-        score += min(value, 1.0) if card.needs_carrier and not carrier else value
+        if card.needs_carrier and not carrier:
+            value = min(value, 1.0)
+        # Preserve a cheap redraw through London bottoming even when the spell
+        # itself is stranded. It does not add to the land or castable-play count.
+        if opening_hand and len(kept) == 5 and _can_cycle_for_one(card, lands):
+            value = max(value, 1.5)
+        score += value
         seen[card.name] += 1
     return score
 
@@ -1514,6 +1540,12 @@ def mulligan_verdict(found: MulliganSituation) -> tuple[str, str] | None:
             return None
         return "mulligan", f"{non_mdfc_lands} lands of 7: keeping 5 leaves at most one spell"
     if len(kept_lands) == 1 and not cheap:
+        redraw = next((c for c in kept if _can_cycle_for_one(c, kept_lands)), None)
+        if redraw:
+            return (
+                "keep",
+                f"keeping 5 with one land {where}: cycle {redraw.name} for a draw toward a second land",
+            )
         return "mulligan", f"1 land and no cheap plays among {_names(kept)}"
     return "keep", f"keeping 5 with {len(kept_lands)} land(s); a random 4 is worse"
 
@@ -1902,6 +1934,8 @@ def describe(
             tags.append(
                 f"landcycling {{{card.landcycling}}}: fetches a land once you have {card.landcycling} mana"
             )
+        if card.cycling_cost:
+            tags.append(f"Cycling {card.cycling_cost}: draw a card, no guaranteed land")
         if card.rarity in ("rare", "mythic"):
             tags.append(card.rarity)
         lines.append(
@@ -2014,10 +2048,18 @@ def kept_score(state: dict, instance_ids: list[int], bottomed: list[int]) -> flo
     priced = {c.instance_id: c for c in _opening_cards(state, list(by_id.values()))}
     all_cards = [priced[i] for i in instance_ids]
     kept = [priced[i] for i in instance_ids if i not in set(bottomed)]
-    return hand_score(
-        opening_fetches.after_bottom(kept, set(bottomed)),
-        _keep_land_values(len(kept), all_cards),
-    )
+    kept = opening_fetches.after_bottom(kept, set(bottomed))
+    if len(kept) == 5 and len(all_cards) == 7:
+        lands = _usable_opening_lands(kept)
+        # Do not let a near-tie bottom remove the redraw that justified keeping five.
+        if (
+            len(lands) == 1
+            and any(_can_cycle_for_one(priced[i], lands) for i in bottomed if i in priced)
+            and not any(_can_cycle_for_one(card, lands) for card in kept)
+            and not _plays(kept)[1]
+        ):
+            return None
+    return hand_score(kept, _keep_land_values(len(kept), all_cards))
 
 
 def kept_land_count(state: dict, instance_ids: list[int], bottomed: list[int]) -> int:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from arenamcp.combat_keywords import ability_keywords
 from arenamcp.gamestate_models import GameObjectKind, ZoneType
 from arenamcp.gamestate_transforms import (
     _coerce_int,
@@ -50,6 +51,80 @@ def _extract_ability_grp_ids(details: list[dict], detail_map: dict) -> list[int]
 
 class _GameStateAnnotationsMixin:
     """Processes GRE message annotations (damage, targets, zone transfers, etc.)."""
+
+    def _track_ability_losses(self, message: dict, persistent: list, objects: list[dict]) -> None:
+        """Track explicit, persistent loss of all abilities by annotation and target.
+
+        GRE keys each detail by the object's instance ID. The Wasp targeting
+        Fynn sent 'all' under '546' and omitted uniqueAbilities on later diffs.
+        Missing fields must not revive cached deathtouch. The loss applies
+        to abilities in that frame. Later native lists can show new grants.
+        """
+        losses = self._ability_loss_targets
+        if not losses and not persistent:
+            return
+        previous = {iid for ids in losses.values() for iid in ids}
+        if message.get("type") == "GameStateType_Full":
+            losses.clear()
+        for aid in _ensure_int_list(message.get("diffDeletedPersistentAnnotationIds")):
+            losses.pop(aid, None)
+        newly_masked = set()
+        for ann in _ensure_dict_list(persistent):
+            aid = _coerce_int(ann.get("id"), 0)
+            if aid <= 0 or "AnnotationType_RemoveAbility" not in _ensure_list(ann.get("type")):
+                continue
+            affected = {
+                i for i in _ensure_int_list(ann.get("affectedIds")) if i > 0 and i not in self.players
+            }
+            targets = set()
+            for detail in _ensure_dict_list(ann.get("details")):
+                if _collapse_gre_value(detail.get("valueString", detail.get("value"))) != "all":
+                    continue
+                key = detail.get("key")
+                if key in ("ability", "abilityGrpId"):
+                    targets.update(affected)
+                elif (iid := _coerce_int(key, 0)) in affected:
+                    targets.add(iid)
+            # Repeated annotation IDs replace their own target set. A second
+            # annotation can independently keep the same permanent suppressed.
+            if targets:
+                newly_masked.update(targets.difference(losses.get(aid, ())))
+                losses[aid] = sorted(targets)
+            elif "affectedIds" in ann and "details" in ann:
+                losses.pop(aid, None)
+
+        active = {iid for ids in losses.values() for iid in ids}
+        if not (previous or active):
+            return
+        refreshed = {
+            _coerce_int(data.get("instanceId"), 0)
+            for data in objects
+            if "uniqueAbilities" in data or "abilities" in data
+        }
+        for iid in previous | active:
+            obj = self.game_objects.get(iid)
+            if obj is None or iid in refreshed:
+                self._masked_ability_ids.pop(iid, None)
+            if obj is None:
+                continue
+            zone = self.zones.get(obj.zone_id)
+            if iid not in active or (zone and zone.zone_type != ZoneType.BATTLEFIELD):
+                obj.removed_abilities = [a for a in obj.removed_abilities if a != "all"]
+                saved = self._masked_ability_ids.pop(iid, None)
+                if saved is not None and zone and zone.zone_type == ZoneType.BATTLEFIELD:
+                    obj.ability_grp_ids = saved
+                    obj.keywords = ability_keywords(saved)
+                continue
+            if iid in newly_masked:
+                # A distinct loss also masks grants gained after the first loss.
+                # Do not overwrite the original baseline with an interim grant.
+                if iid not in previous:
+                    self._masked_ability_ids[iid] = list(obj.ability_grp_ids)
+                obj.ability_grp_ids = []
+                obj.keywords = []
+                obj.granted_abilities = []
+            if "all" not in obj.removed_abilities:
+                obj.removed_abilities = [*obj.removed_abilities, "all"]
 
     def _is_battlefield_zone_dest(self, zone_dest: object, obj: object) -> bool:
         """True when a ZoneTransfer destination names the battlefield zone."""

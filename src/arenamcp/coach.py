@@ -72,6 +72,7 @@ from arenamcp.combat_keywords import (
     has_combat_keyword,
     is_creature_modified,
     modified_conditional_keywords,
+    printed_abilities_suppressed,
     printed_combat_keywords,
     unmet_modified_flag,
 )
@@ -3044,7 +3045,10 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
 
         inst_id = card.get("instance_id")
         attached = attachments.get(inst_id, [])
-        raw_oracle_for_kw = card.get("oracle_text") or ""
+        suppressed = printed_abilities_suppressed(card)
+        raw_oracle_for_kw = "" if suppressed else card.get("oracle_text") or ""
+        if suppressed:
+            flags.append("PRINTED ABILITIES LOST")
         keywords = set(printed_combat_keywords(raw_oracle_for_kw))
         if is_creature and is_creature_modified(card, attached=attached):
             keywords |= set(modified_conditional_keywords(raw_oracle_for_kw))
@@ -3099,7 +3103,7 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             flags.append("PHASED OUT")
         if any("doesn't untap" in (a.get("oracle_text") or "").lower() for a in attached):
             flags.append("LOCKED")
-        if is_creature:
+        if is_creature and not suppressed:
             unmet_mod = unmet_modified_flag(card, attached=attached)
             if unmet_mod:
                 flags.append(unmet_mod)
@@ -3115,10 +3119,10 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
 
         flag_str = f" [{','.join(flags)}]" if flags else ""
         state_note = self._creature_state_note(card, is_local) if is_creature and for_planner else ""
-        buff_note = self.STATIC_BUFF_NOTE if self._static_pt_buff(card.get("oracle_text") or "") else ""
+        buff_note = self.STATIC_BUFF_NOTE if self._static_pt_buff(raw_oracle_for_kw) else ""
         lines.append(f"  {display_name}{pt}{counter_str}{flag_str}{state_note}{buff_note}")
 
-        raw_oracle = card.get("oracle_text", "")
+        raw_oracle = raw_oracle_for_kw
         is_basic_land = is_land and not self._land_has_abilities(raw_oracle, type_line)
 
         if raw_oracle and not is_basic_land and not rules_in_reference:

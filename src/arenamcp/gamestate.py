@@ -386,6 +386,10 @@ class GameState(_GameStateAnnotationsMixin):
         # has no attachedToId on objects; this is how log mode learns that our
         # Pacifism sits on their Serra Angel (bridge mode reads AttachedToId).
         "_attachments": dict,
+        # Persistent loss-of-all annotations and the native GRE abilities they
+        # masked, until a newer explicit ability list supersedes that evidence.
+        "_ability_loss_targets": dict,
+        "_masked_ability_ids": dict,
         # Persistent player-targeted AnnotationType_AddAbility records:
         # annotation id -> (sorted seat_ids, sorted ability_grp_ids). Cleared on
         # GameStateType_Full and popped on diffDeletedPersistentAnnotationIds.
@@ -1007,6 +1011,8 @@ class GameState(_GameStateAnnotationsMixin):
                     str(annotation_id): [int(source), int(target)]
                     for annotation_id, (source, target) in self._attachments.items()
                 },
+                "ability_loss_targets": {str(k): list(v) for k, v in self._ability_loss_targets.items()},
+                "masked_ability_ids": {str(k): list(v) for k, v in self._masked_ability_ids.items()},
                 "player_ability_annotations": {
                     str(annotation_id): [list(seats), list(gids)]
                     for annotation_id, (seats, gids) in self._player_ability_annotations.items()
@@ -1313,6 +1319,14 @@ class GameState(_GameStateAnnotationsMixin):
                             source, target = _coerce_int(pair[0], 0), _coerce_int(pair[1], 0)
                             if _coerce_int(annotation_id, 0) and source and target:
                                 self._attachments[_coerce_int(annotation_id, 0)] = (source, target)
+                for key in ("ability_loss_targets", "masked_ability_ids"):
+                    saved = checkpoint.get(key)
+                    values = {}
+                    if isinstance(saved, dict):
+                        for identity, ids in saved.items():
+                            if (number := _coerce_int(identity, 0)) > 0:
+                                values[number] = [i for i in _ensure_int_list(ids) if i > 0]
+                    setattr(self, "_" + key, values)
                 self._player_ability_annotations = {}
                 player_ability_annotations = checkpoint.get("player_ability_annotations") or {}
                 if isinstance(player_ability_annotations, dict):
@@ -2052,7 +2066,9 @@ class GameState(_GameStateAnnotationsMixin):
                 zones, now_mono=now, invalidated_by_summary=invalidated
             )
             ids_known = bool(zones) and all(z.object_ids_known for z in zones)
-            missing_objs = any(iid not in self.game_objects for z in zones for iid in z.object_instance_ids)
+            # get_objects_in_zone omits moved objects. An incomplete public
+            # list must not certify the next visible item as the stack top.
+            missing_objs = objects_present != sum(len(z.object_instance_ids) for z in zones)
             zone_summarized = invalidated or src == "gre_summarized"
             complete = ids_known and not missing_objs and not zone_summarized
             inferred = (not ids_known and objects_present > 0) or missing_objs or (not complete and meta_inf)
@@ -2947,11 +2963,12 @@ class GameState(_GameStateAnnotationsMixin):
 
         # Process annotations (damage, counters, zone transfers, reveals, etc.)
         player_abilities_dirty = self._prepare_player_abilities_for_message(message)
+        persistent_annotations = _ensure_list(message.get("persistentAnnotations", []))
+        self._track_ability_losses(message, persistent_annotations, game_objects)
         annotations = _ensure_list(message.get("annotations", []))
         if annotations:
             self._process_annotations(annotations)
             self._record_observer_facts(annotations)
-        persistent_annotations = _ensure_list(message.get("persistentAnnotations", []))
         self._track_attachments(message, persistent_annotations)
         if persistent_annotations:
             self._process_annotations(persistent_annotations)
@@ -3602,17 +3619,16 @@ class GameState(_GameStateAnnotationsMixin):
                 raw_id = entry.get("grpId") if isinstance(entry, dict) else entry
                 malformed |= type(raw_id) is not int or raw_id <= 0
                 ability_ids.append(_coerce_int(raw_id, 0))
-            keywords = ability_keywords(ability_ids)
             # One entry per ability instance: ward counts each (ward.py). The
-            # uniqueAbilities list is the per-instance one when both are sent.
-            instances = _ensure_list(obj_data.get("uniqueAbilities")) or _ensure_list(
-                obj_data.get("abilities")
-            )
+            # per-instance list takes precedence even when explicitly empty.
+            # A conflicting summary cannot restore a removed keyword.
+            instances = _ensure_list(obj_data.get("uniqueAbilities", obj_data.get("abilities")))
             ability_grp_ids = [
                 grp
                 for entry in instances
                 if (grp := _coerce_int(entry.get("grpId") if isinstance(entry, dict) else entry, 0))
             ]
+            keywords = ability_keywords(ability_grp_ids)
 
             # Both lists can be supplied. Keep the existing per-instance list for
             # ward multiplicity, but withhold exact private counts when it loses
@@ -3826,10 +3842,7 @@ class GameState(_GameStateAnnotationsMixin):
 
         existing_meta = self._zone_provenance_meta.get(zone_id) or {}
         explicit_membership = is_full or zone_data.get("objectInstanceIds") is not None
-        if existing_meta.get("source") == "gre_summarized" and not explicit_membership:
-            eff_source = "gre_summarized"
-        else:
-            eff_source = source or ("gre_full" if is_full else "gre_diff")
+        eff_source = source or ("gre_full" if is_full else "gre_diff")
         eff_gsid = (
             observed_state_id
             if isinstance(observed_state_id, int) and observed_state_id > 0
@@ -3840,12 +3853,15 @@ class GameState(_GameStateAnnotationsMixin):
             )
         )
         eff_mono = observed_mono if observed_mono is not None else time.monotonic()
-        self._zone_provenance_meta[zone_id] = {
-            "source": eff_source,
-            "observed_state_id": eff_gsid,
-            "observed_mono": eff_mono,
-            "inferred": not bool(object_ids_known),
-        }
+        # A metadata-only diff carries forward membership. It does not give
+        # that prior observation a fresh state ID, source or timestamp.
+        if explicit_membership or not existing_meta:
+            self._zone_provenance_meta[zone_id] = {
+                "source": eff_source,
+                "observed_state_id": eff_gsid,
+                "observed_mono": eff_mono,
+                "inferred": not bool(object_ids_known),
+            }
 
         if zone_type == ZoneType.HAND and object_ids_known and owner_seat_id == self.local_seat_id:
             self._hand_invalidated_by_summary = False

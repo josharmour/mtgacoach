@@ -240,6 +240,16 @@ def is_creature_now(card: dict) -> bool:
     return "creature" in str(card.get("type_line") or "").lower()
 
 
+def printed_abilities_suppressed(card: dict) -> bool:
+    """Only an explicit all-abilities loss suppresses the entire printed text."""
+    if card.get("lost_all_abilities") or card.get("abilities_removed"):
+        return True
+    return any(
+        str(value).strip().lower() in {"all", "all abilities", "*"}
+        for value in (card.get("removed_abilities") or ())
+    )
+
+
 def has_combat_keyword(card: dict, keyword: str) -> bool:
     """Printed keywords, plus keywords the game object currently has.
 
@@ -248,10 +258,12 @@ def has_combat_keyword(card: dict, keyword: str) -> bool:
     and sent both of our flyers into a lethal crackback.
     """
     keyword = keyword.lower()
+    if any(str(kw).lower() == keyword for kw in (card.get("keywords") or ())):
+        return True
+    if printed_abilities_suppressed(card):
+        return False
     oracle = card.get("oracle_text") or ""
-    if any(
-        str(kw).lower() == keyword for kw in (card.get("keywords") or ())
-    ) or keyword in printed_combat_keywords(oracle):
+    if keyword in printed_combat_keywords(oracle):
         return True
     if keyword in modified_conditional_keywords(oracle) and is_creature_modified(card):
         return True
