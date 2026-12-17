@@ -6119,7 +6119,7 @@ class GamePlanManager:
             logger.info("Game plan reform yields to a decision call; it will be re-requested afterwards")
             self._plan_cancels += 1
             self._plan_outcome = "yielded to a decision"
-            self._abandon_inflight_locked()
+            self._abandon_inflight_locked("live_decision")
             self._resume_after_yield = True
             # Let the re-request happen as soon as no decision is pending.
             self._last_attempt_at = None
@@ -6160,7 +6160,7 @@ class GamePlanManager:
             logger.info("Game plan reform preempted by live decision; it will resume afterwards")
             self._plan_cancels += 1
             self._plan_outcome = "yielded to a decision"
-            self._abandon_inflight_locked()
+            self._abandon_inflight_locked("live_decision")
             if self._plan is not None:
                 self._resume_after_yield = True
             # Allow immediate retry on the next quiet moment after the decision.
@@ -6391,7 +6391,7 @@ class GamePlanManager:
     def reset(self) -> None:
         """Clear all per-game state (call at the start of a new match)."""
         with self._lock:
-            self._abandon_inflight_locked()
+            self._abandon_inflight_locked("match_reset")
             self._generation += 1
             self._inflight_key = None
             self._reload_lethal_unchecked = False
@@ -7007,7 +7007,7 @@ class GamePlanManager:
             ):
                 self._plan_cancels += 1
                 self._plan_outcome = "superseded by a lethal change"
-                self._abandon_inflight_locked()
+                self._abandon_inflight_locked("lethal_change")
             if self._inflight:
                 self._supersede_stale_inflight_locked(game_state)
                 if self._inflight:
@@ -7232,7 +7232,7 @@ class GamePlanManager:
         self._plan_cancels += 1
         self._consecutive_supersedes += 1
         self._plan_outcome = "superseded by a newer turn"
-        self._abandon_inflight_locked()
+        self._abandon_inflight_locked("new_turn")
 
     def _supersede_for_threat_locked(self, game_state: dict[str, Any]) -> None:
         """On the opponent's turn, cancel an in-flight reform whose snapshot misses a threat they added since.
@@ -7272,11 +7272,11 @@ class GamePlanManager:
         self._plan_cancels += 1
         self._consecutive_supersedes += 1
         self._plan_outcome = "superseded by a board change"
-        self._abandon_inflight_locked()
+        self._abandon_inflight_locked("new_threat")
         self._threat_superseded_turn = turn
         self._last_attempt_at = None
 
-    def _abandon_inflight_locked(self) -> None:
+    def _abandon_inflight_locked(self, source: str) -> None:
         """Cancel the in-flight reform and free its slot and the strategic lane now.
 
         The cancel event makes the proxy drop the request (socket shut down);
@@ -7289,7 +7289,10 @@ class GamePlanManager:
         cancel = self._inflight_cancel
         if cancel is None:
             return
-        cancel.set()
+        if not cancel.is_set():
+            cancel._cancel_source = source
+            cancel._cancel_requested_at = time.perf_counter()
+            cancel.set()
         lane = self._inflight_lane
         self._inflight = False
         self._inflight_cancel = None
