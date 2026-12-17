@@ -173,22 +173,24 @@ def is_skipped_call_text(text: Any) -> bool:
 
 @dataclass
 class _OpeningTiming:
-    """First quiet settled poll to prompt snapshot. Never include IDs, cards or text."""
+    """Time from a quiet opening or first admission. Never include IDs, cards or text."""
 
     on_play: bool
-    settled_ns: int = field(default_factory=time.monotonic_ns)
+    origin: str = "quiet"
+    started_ns: int = field(default_factory=time.monotonic_ns)
     marks: dict[str, int] = field(default_factory=dict)
     result: str = "pending"
 
     def mark(self, stage: str) -> None:
-        self.marks.setdefault(stage, (time.monotonic_ns() - self.settled_ns) // 1_000_000)
+        self.marks.setdefault(stage, (time.monotonic_ns() - self.started_ns) // 1_000_000)
 
     def snapshot(self) -> dict:
         return {
+            "origin": self.origin,
             "on_play": self.on_play,
             **self.marks.copy(),
             "first_result": self.result,
-            "prompt_ms": (time.monotonic_ns() - self.settled_ns) // 1_000_000,
+            "prompt_ms": (time.monotonic_ns() - self.started_ns) // 1_000_000,
         }
 
 
@@ -7330,8 +7332,22 @@ class GamePlanManager:
             if token is None:
                 logger.debug("Game plan reform (%s) waits: %s holds the lane", reason, STRATEGIC_LANE.holder)
                 return False
-            if self._opening_timing is not None and not self._plan_attempts:
-                self._opening_timing.mark("admitted_ms")
+            if not self._plan_attempts:
+                if self._opening_timing is not None:
+                    self._opening_timing.mark("admitted_ms")
+                elif (
+                    turn == 1
+                    and self._plan is None
+                    and game_state.get("match_id")
+                    and game_state.get("local_seat_id") in (1, 2)
+                    and (game_state.get("turn") or {}).get("active_player") in (1, 2)
+                ):
+                    # The first action can already be pending on the first poll.
+                    # Only start this clock AFTER admission. It cannot establish
+                    # a quiet hand, preempt deck work or measure earlier delays.
+                    self._opening_timing = _OpeningTiming(
+                        our_turn, origin="admission", marks={"admitted_ms": 0}
+                    )
             snapshot = deepcopy(game_state)
             generation = self._generation
             cancel = threading.Event()
