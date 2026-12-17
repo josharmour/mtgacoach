@@ -1720,7 +1720,20 @@ def _check_library_dependencies(
 
     has_combo_velocity = _has_combo_velocity_or_wish(state)
 
+    held = Counter(
+        _plain(c["name"]) for c in state.get("hand") or [] if isinstance(c, dict) and c.get("name")
+    )
+
     def checked(text: str, where: str) -> str:
+        # Remove false draw prerequisites, not the condition itself: simply
+        # deleting "if drawn" would turn a conditional play into an order.
+        if "if drawn" in text.lower():
+            for name, count in held.items():
+                if count <= 0 or not name or _mentions(text, f"another {name}"):
+                    continue
+                if _mentions(text, f"{name} if drawn") or _plain(text) == f"if drawn {name}":
+                    issues.append(f"{where}: removed draw condition for {name} already in hand")
+                    return ""
         needed = library_dependencies(text, state, library_only)
         explicitly_unavailable = re.search(
             r"\b(?:not in hand|still in (?:the )?library|unavailable|not applicable)\b|"
@@ -1741,6 +1754,9 @@ def _check_library_dependencies(
     for attr in ("resource_priorities", "active_mechanisms"):
         setattr(plan, attr, [value for item in getattr(plan, attr) if (value := checked(item, attr))])
     for step in plan.turn_plan:
+        # A later turn may legitimately need another copy after this cast.
+        for name in [step.get("land"), *_cast_names(step.get("cast"))]:
+            held[_plain(name)] -= 1
         for key in ("attack", "hold"):
             # A generated "if drawn" hold must not shield a separate,
             # unconditional hold instruction in the same step.
@@ -2182,10 +2198,35 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
                 issues.append(
                     f"{label}: filled with the board-math deployment: {', '.join(c[0] for c in fill)}"
                 )
-        attack = str(raw.get("attack") or "").strip()[:80]
+        attack = raw.get("attack")
+        if isinstance(attack, list):
+            attack = ", ".join(name for name in attack if isinstance(name, str))
+        attack = str(attack or "").strip()[:80]
         ready = _ready_attacker_names(state, assessment, index)
         if attack and leavers:
             attack = _leaver_attacks(attack, chosen, sources, leavers, ready, creature_names, label, issues)
+        # A creature cast this turn can't attack this turn (unless it has haste), but
+        # a copy of it already on our battlefield that can attack then still may.
+        sick = [
+            str(card.get("name"))
+            for name, _mv, _pips, card in chosen
+            if not name.startswith("landcycle ")
+            and "creature" in str(card.get("type_line") or "").lower()
+            and not haste_for_all
+            and not has_combat_keyword(card, "haste")
+            and str(card.get("name")) not in ready
+        ]
+        if sick and attack:
+            attack = _without_sick_attackers(attack, sick, creature_names, label, issues)
+        if attack and chosen and (creature_mana or new_mana_creatures):
+            active = [
+                (card, colors, ind)
+                for cid, (card, colors, ind) in enumerate(creature_mana)
+                if cid not in swept_at and card.get("name") in ready and _simple_creature_output(card)
+            ]
+            attack = _reserve_mana_attackers(
+                attack, creature_names, active + new_mana_creatures, chosen, sources, label, issues
+            )
         for name, _mv, _pips, card in chosen:
             if str(card.get("name")) not in leavers:
                 used.add(id(card))
@@ -2243,19 +2284,6 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
                 issues.append(
                     f"{label}: land {requested} can't be played then (no land drop left, or played earlier)"
                 )
-        # A creature cast this turn can't attack this turn (unless it has haste), but
-        # a copy of it already on our battlefield that can attack then still may.
-        sick = [
-            str(card.get("name"))
-            for name, _mv, _pips, card in chosen
-            if not name.startswith("landcycle ")
-            and "creature" in str(card.get("type_line") or "").lower()
-            and not haste_for_all
-            and not has_combat_keyword(card, "haste")
-            and str(card.get("name")) not in ready
-        ]
-        if sick and attack:
-            attack = _without_sick_attackers(attack, sick, creature_names, label, issues)
         steps.append(
             {
                 "turn": budget.turn,
@@ -3142,6 +3170,53 @@ def _named_creatures(text: str, candidates: list[str]) -> list[str]:
         if any(_mentions(text, key) for key in keys):
             found.append(name)
     return found
+
+
+def _reserve_mana_attackers(
+    attack: str,
+    creatures: list[str],
+    producers: list[tuple[dict, frozenset[str], bool]],
+    chosen: list[tuple[str, int, tuple, dict]],
+    sources: list,
+    label: str,
+    issues: list[str],
+) -> str:
+    """Keep a named attacker only if the cast line still works without tapping it.
+
+    Resolve one source per named creature. Restrict the check to simple tap
+    abilities. A vigilant attacker can still pay after combat.
+    """
+    from arenamcp.combat_keywords import has_combat_keyword
+    from arenamcp.line_search import _subtract_mana_sources
+    from arenamcp.mulligan_policy import _pip_matching
+
+    if not producers or _NO_ATTACK.match(_plain(attack)):
+        return attack
+    # Rewrite explicit attacker lists only. A mention in prose can be a
+    # blocker, a condition, or the creature deliberately held back for mana.
+    by_name = {_plain(name): name for name in creatures}
+    parts = re.split(r"\s*(?:,|\+|\band\b)\s*", attack, flags=re.I)
+    if any(_plain(part) not in by_name for part in parts):
+        return attack
+    named = [by_name[_plain(part)] for part in parts]
+    total = sum(c[1] for c in chosen)
+    pips = tuple(p for c in chosen for p in c[2])
+    reserved = set()
+    unchecked = set(named)
+    for card, colors, _ in producers:
+        name = card.get("name")
+        if name not in unchecked or has_combat_keyword(card, "vigilance"):
+            continue
+        unchecked.remove(name)
+        remaining = _subtract_mana_sources(sources, [colors])
+        if total <= len(remaining) and _pip_matching(pips, remaining):
+            sources = remaining
+        else:
+            reserved.add(name)
+            issues.append(f"{label}: reserved {name} for mana instead of attacking")
+    if reserved:
+        return ", ".join(name for name in named if name not in reserved) or "none"
+    return attack
 
 
 def _without_sick_attackers(
@@ -8733,6 +8808,7 @@ class GamePlanManager:
                 "",
                 self._LANE_DEFERRED,
                 "call not made (model server unavailable)",
+                "invalid plan cast field",  # validation failures must not select the compact fallback
             ):
                 self._consecutive_failures = getattr(self, "_consecutive_failures", 0) + 1
             return None
@@ -8744,8 +8820,12 @@ class GamePlanManager:
             logger.debug("board basis unavailable: %s", error)
         try:
             validate_plan(plan, assessment, game_state)
-        except Exception as error:  # a validator bug must not discard the plan
-            logger.warning("game-plan validation failed (plan kept unvalidated): %s", error)
+        except Exception as error:
+            # The validator mutates the candidate. Never publish a partially
+            # checked line or let malformed casts reach step_text.
+            logger.warning("game-plan validation failed (keeping prior plan): %s", error)
+            self._reform_failure = "plan validation failed"
+            return None
         # A compact update can use the validated legal fallback immediately.
         # Keep the optional second mana-repair call for deeper strategic reviews.
         if not early_refresh and not compact and not json_retried and assessment is not None:
@@ -8892,6 +8972,16 @@ class GamePlanManager:
             self._reform_failure = "call failed"
             return None
         plan = self._parse(response, turn_num)
+        if plan is not None:
+            for step in plan.turn_plan:
+                casts = step.get("cast")
+                if casts is not None and not (
+                    isinstance(casts, str)
+                    or isinstance(casts, list)
+                    and all(isinstance(name, str) for name in casts)
+                ):
+                    self._reform_failure = "invalid plan cast field"
+                    return None
         if plan is None or plan.is_empty():
             text = response if isinstance(response, str) else repr(response)
             logger.warning(
