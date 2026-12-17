@@ -1827,6 +1827,55 @@ def postcombat_sacrifice_step(raw, attack):
     return {"postcombat_sacrifice": {"source": source.strip(), "attacker": attacker.strip(), "cost": cost}}
 
 
+def _indexed_plan_turns(steps: list) -> dict[int, dict]:
+    """Resolve each label once, in the same order for costing and publication."""
+    from arenamcp.line_search_moves import LABELS
+
+    planned: dict[int, dict] = {}
+    for k, raw in enumerate(steps[: len(LABELS)]):
+        if not isinstance(raw, dict):
+            continue
+        label = str(raw.get("label") or "").replace(" ", "").upper()
+        index = LABELS.index(label) if label in LABELS else _turn_index(raw.get("turn"), k)
+        if 0 <= index < len(LABELS):
+            planned.setdefault(index, raw)
+    return dict(sorted(planned.items()))
+
+
+def _reprice_land_schedule(assessment: Any, state: dict, drops: dict[str, str]) -> dict[str, list[str]]:
+    """Rebuild base mana when the projection spent a different land than this line.
+
+    The projection may have changed the colors of existing lands. Subtracting
+    one arbitrary source would keep those colors or charge a tapped drop twice.
+    """
+    from arenamcp.board_assessment import _enters_tapped
+    from arenamcp.board_model import build_board_model
+    from arenamcp.land_mana import mana_source, refresh_sources
+
+    model = getattr(getattr(assessment, "line_search", None), "model", None) or build_board_model(state)
+    if model is None:
+        return {label: [] for label in drops}
+    board = list(model.our_permanents)
+    left = list(model.hand_lands)
+    played = []
+    budgets = {}
+    for index, budget in enumerate(assessment.lookahead):
+        base = model.sources_now if index == 0 and model.our_turn else model.sources_all
+        name = drops.get(budget.label)
+        card = next((c for c in left if name and c.get("name") == name), None)
+        sources = [*base, *played]
+        if card is not None:
+            left.remove(card)
+            tapped = _enters_tapped(card, board)
+            board.append(card)
+            source = mana_source(card, board)
+            played.append(source)
+            if not tapped:
+                sources.append(source)
+        budgets[budget.label] = ["".join(sorted(s.produces)) for s in refresh_sources(sources, board)]
+    return budgets
+
+
 def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[str]) -> list[dict]:
     from arenamcp.board_assessment import NON_BOARD_ROLES, card_role
     from arenamcp.combat_keywords import has_combat_keyword
@@ -1883,21 +1932,25 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
     # next turn), and the lands it can't play. Without it, the board math's.
     # Leave sweeper creature-mana subtraction to the post-trim loop below so
     # dropped sweepers never remove mana and surviving ones are not subtracted twice.
-    replay = _evaluate_plan_line(raw_turns, assessment, state, keep_land_turns=True, apply_sweeps=False)
+    replay_steps = _plan_eval_steps(raw_turns, assessment, state, keep_land_turns=True, fill_omissions=True)
+    replay = _evaluate_plan_line(replay_steps, assessment, state, prepared=True, apply_sweeps=False)
     planned_sources = {b["label"]: list(b["source_colors"]) for b in (replay.budgets if replay else [])}
     unplayable_lands = {
         issue.split(":", 1)[0]
         for issue in (replay.issues if replay else [])
         if re.match(r"T(?:\+\d)?: land .* is not playable", issue)
     }
-    replay_steps = _plan_eval_steps(raw_turns, assessment, state, keep_land_turns=True) if replay else []
-    planned_lands_used: dict[str, int] = {}
-    running_lands = 0
-    for r_step in replay_steps:
-        r_label = str(r_step.get("label") or "")
-        if r_step.get("land") and r_label not in unplayable_lands:
-            running_lands += 1
-        planned_lands_used[r_label] = running_lands
+    drops = {
+        row["label"]: row["land"] if row["label"] not in unplayable_lands else "" for row in replay_steps
+    }
+    if drops.keys() - planned_sources.keys() and any(
+        drops.get(b.label, "") != getattr(b, "land", "") for b in assessment.lookahead
+    ):
+        # No search, or a search that terminated before the last scheduled turn.
+        for label, colors in _reprice_land_schedule(assessment, state, drops).items():
+            planned_sources.setdefault(label, colors)
+    land_names = [_plain(c["name"]) for c in hand if c.get("name") and _is_hand_land(c)]
+    played_hand_lands = 0
     creature_names = _our_creature_names(state)
     haste_for_all = _our_global_haste(state)
     # Back in hand after each of our turns (Fleeting Effigy): cast again on a later turn.
@@ -1945,14 +1998,20 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
     swept_at: dict[int, int] = {}
     new_mana_creatures = []
     steps: list[dict] = []
-    for k, raw in enumerate(raw_turns[:3]):
-        if not isinstance(raw, dict):
-            continue
-        index = min(_turn_index(raw.get("turn"), k), len(assessment.lookahead) - 1)
-        if index < 0 or index >= len(assessment.lookahead):
+    for index, raw in _indexed_plan_turns(raw_turns).items():
+        if index >= len(assessment.lookahead):
             continue
         budget = assessment.lookahead[index]
         label = budget.label
+        if drops.get(label):
+            if played_hand_lands + discarded_hand_lands >= len(land_names):
+                # Earlier mana production (e.g. Mox Diamond) consumed the last
+                # copy. This and later turns cannot also play that land.
+                for future in assessment.lookahead[index:]:
+                    drops[future.label] = ""
+                planned_sources = _reprice_land_schedule(assessment, state, drops)
+            else:
+                played_hand_lands += 1
         source_colors = list(planned_sources.get(label, budget.source_colors))
         dropped_creature_mana = [
             produces
@@ -1963,15 +2022,7 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
             source_colors = _subtract_source_colors(source_colors, dropped_creature_mana)
         sources = [SimpleNamespace(produces=frozenset(colors)) for colors in source_colors] + list(rocks)
         sources.extend(SimpleNamespace(produces=colors) for _, colors, _ in new_mana_creatures)
-        if label in planned_sources:
-            lands_from_hand_in_sources = planned_lands_used.get(label, 0)
-        else:
-            lands_from_hand_in_sources = sum(
-                1
-                for proj in assessment.lookahead[: index + 1]
-                if str(getattr(proj, "land", "") or "").strip()
-            )
-        reserved_hand_lands = lands_from_hand_in_sources + discarded_hand_lands
+        reserved_hand_lands = played_hand_lands + discarded_hand_lands
         casts_raw = raw.get("cast") or []
         if isinstance(casts_raw, str):
             casts_raw = [part.strip() for part in re.split(r",|\+| and ", casts_raw) if part.strip()]
@@ -2180,14 +2231,18 @@ def _validate_turns(raw_turns: list, assessment: Any, state: dict, issues: list[
                     del new_mana_creatures[cid]
             if not name.startswith("landcycle ") and (colors := _simple_creature_output(card)):
                 new_mana_creatures.append((card, colors, False))
-        land = str(raw.get("land") or "").strip()
-        if land and _plain(land) not in hand_names:
-            if index == 0:
-                issues.append(f"{label}: land {land} is not in hand")
-            land = ""
-        elif land and label in unplayable_lands:
-            issues.append(f"{label}: land {land} can't be played then (no land drop left, or played earlier)")
-            land = ""
+        requested = str(raw.get("land") or "").strip()
+        land = drops.get(label, "")
+        if requested and not land:
+            if _plain(requested) not in land_names:
+                if _plain(requested) in hand_names:
+                    issues.append(f"{label}: {requested} is not a land in hand")
+                else:
+                    issues.append(f"{label}: land {requested} is not in hand")
+            else:
+                issues.append(
+                    f"{label}: land {requested} can't be played then (no land drop left, or played earlier)"
+                )
         # A creature cast this turn can't attack this turn (unless it has haste), but
         # a copy of it already on our battlefield that can attack then still may.
         sick = [
@@ -4329,20 +4384,19 @@ def _is_hand_land(card: dict) -> bool:
 
 
 def _plan_eval_steps(
-    steps: list, assessment: Any, state: dict, *, keep_land_turns: bool = False
+    steps: list, assessment: Any, state: dict, *, keep_land_turns: bool = False, fill_omissions: bool = False
 ) -> list[dict]:
     """The plan's turns as ``line_search.evaluate_plan`` reads them.
 
     Labels T/T+1/T+2, card names as in hand with their notes kept ("Archive
     Arbiter (choose: gain 4 life)", "Shock (on Cadet)": the replay casts that
     mode and target), attackers by full name (tokens in the plan's words, the
-    replay names its tokens the same way: "Elemental token"). A turn
-    that names no land plays one from hand when one is left (an omitted land
-    drop is not a decision to skip it; at T only when the board math has a
-    drop). Turns after T with no cast are left out, so they play greedily:
-    the check judges the plan's choices, not its blanks ("if drawn: X").
-    ``keep_land_turns`` keeps such a turn when it names a land (the mana
-    budgets follow the plan's land drops).
+    replay names its tokens the same way: "Elemental token"). Fill a truly
+    omitted drop once, when pricing the raw plan. An explicitly bad request
+    never buys mana. A validated blank must stay blank on subsequent replays.
+    Keep every declared turn for budgeting so a greedy blank turn cannot
+    consume a land or cast reserved for a later turn. The advisory comparison
+    leaves only trailing future turns without casts to the search.
     """
     from arenamcp.board_assessment import _enters_tapped
     from arenamcp.line_search_moves import LABELS
@@ -4362,21 +4416,19 @@ def _plan_eval_steps(
     )
     creatures = _our_creature_names(state)
     lookahead = list(getattr(assessment, "lookahead", None) or [])
-    planned: dict[int, dict] = {}
-    for k, raw in enumerate(steps[: len(LABELS)]):
-        if not isinstance(raw, dict):
-            continue
-        label = str(raw.get("label") or "").replace(" ", "").upper()
-        index = LABELS.index(label) if label in LABELS else _turn_index(raw.get("turn"), k)
-        if 0 <= index < len(LABELS):
-            planned.setdefault(index, raw)
+    planned = _indexed_plan_turns(steps)
     out = []
-    for index in sorted(planned):
-        raw = planned[index]
+    for index, raw in planned.items():
+        # A greedy simulator would spend later cards in an unmentioned gap.
+        while len(out) < index:
+            out.append({"label": LABELS[len(out)], "land": "", "cast": [], "attack": "none"})
         land = str(raw.get("land") or "").strip()
-        taken = next((c for c in lands_left if _plain(c["name"]) == _plain(land)), None) if land else None
-        if land and not any(_plain(c["name"]) == _plain(land) for c in hand if _is_hand_land(c)):
-            land = ""  # not a land in hand at all (validation drops it): as if omitted
+        can_drop = index > 0 or bool(lookahead and getattr(lookahead[0], "land", ""))
+        taken = (
+            next((c for c in lands_left if _plain(c["name"]) == _plain(land)), None)
+            if land and can_drop
+            else None
+        )
         # A filler drop never takes a copy a later planned turn names for itself.
         reserved = Counter(_plain(planned[k].get("land")) for k in planned if k > index)
         free = []
@@ -4385,12 +4437,12 @@ def _plan_eval_steps(
                 reserved[_plain(c["name"])] -= 1
             else:
                 free.append(c)
-        if not land and free and (index > 0 or (lookahead and lookahead[0].land)):
+        if fill_omissions and not land and free and can_drop:
             preferred = _plain(lookahead[index].land) if index < len(lookahead) else ""
             taken = next((c for c in free if _plain(c["name"]) == preferred), None) or min(
                 free, key=lambda c: (_enters_tapped(c, board), lands_left.index(c))
             )
-            land = str(taken["name"])
+        land = str(taken["name"]) if taken is not None else ""
         if taken is not None:
             lands_left.remove(taken)
         casts = []
@@ -4399,8 +4451,6 @@ def _plan_eval_steps(
             card = _named_card(name, hand_names)
             name = str(card["name"]) if card else name
             casts.append(f"{name} ({note})" if note else name)
-        if index > 0 and not casts and not (keep_land_turns and str(raw.get("land") or "").strip()):
-            continue
         plain = _plain(raw.get("attack"))
         if not plain or _NO_ATTACK.match(plain):
             attack = "none"
@@ -4416,6 +4466,9 @@ def _plan_eval_steps(
         if board is not None and taken is not None:
             board.append(taken)
         out.append({"label": LABELS[index], "land": land, "cast": casts, "attack": attack})
+    if not keep_land_turns:
+        while len(out) > 1 and not out[-1]["cast"]:
+            out.pop()
     return out
 
 
@@ -4424,7 +4477,7 @@ def _evaluate_plan_line(
     assessment: Any,
     state: dict,
     *,
-    keep_land_turns: bool = False,
+    prepared: bool = False,
     apply_sweeps: bool = True,
 ) -> Any:
     """``line_search.evaluate_plan`` for these steps, or None (no usable search, or it failed)."""
@@ -4434,7 +4487,7 @@ def _evaluate_plan_line(
     try:
         from arenamcp import line_search
 
-        replay = _plan_eval_steps(steps, assessment, state, keep_land_turns=keep_land_turns)
+        replay = steps if prepared else _plan_eval_steps(steps, assessment, state)
         if apply_sweeps:
             evaluation = line_search.evaluate_plan(result, replay, state)
         else:
