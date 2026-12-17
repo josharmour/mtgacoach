@@ -6663,6 +6663,9 @@ class GamePlanManager:
         self._lock = threading.RLock()
         self._generation = 0
         self._match_id: str | None = None
+        # Keep the last confirmed exit across resets. The final board can be
+        # read again during navigation, or arrive after the next game starts.
+        self._finished_game: tuple[str, int | None] | None = None
         self._game_number = 0
         self._opening_timing: _OpeningTiming | None = None
         self._expired_opening: tuple[str, int, int, int] | None = None
@@ -6787,8 +6790,32 @@ class GamePlanManager:
             if self._opening_timing is not None:
                 self._opening_timing.close_shadow_window()
 
-    def observe(self, game_state: dict[str, Any]) -> None:
-        """Invalidate old-match plans before any tactical prompt can use them.
+    def finish_game(self, match_id: str | None, game_number: int | None, *, confirmed: bool = True) -> None:
+        """Cancel only this game's work. A completed room covers the whole match."""
+        if not match_id:
+            return
+        if game_number is not None:
+            game_number = _round(game_number) or 1
+        with self._lock:
+            if self._match_id and match_id != self._match_id:
+                return
+            if game_number and self._game_number and game_number != self._game_number:
+                return
+            if not confirmed:
+                # A single terminal poll may be transient. Retain the opening
+                # evidence and let a later live poll resume normal cadence.
+                self.close_opening_observation()
+                self._abandon_inflight_locked("match_reset")
+                return
+            if self._finished_game and self._finished_game[0] == match_id:
+                previous = self._finished_game[1]
+                if previous is None or (game_number and game_number <= previous):
+                    return
+            self._finished_game = (match_id, game_number)
+            self.reset()
+
+    def observe(self, game_state: dict[str, Any]) -> bool:
+        """Invalidate old-match plans and return False for a finished game.
 
         Also starts loading the match's opponent-trick table (non-blocking)
         and writes the trick telemetry (:meth:`_observe_tricks`).
@@ -6797,6 +6824,13 @@ class GamePlanManager:
         game_number = _round(game_state.get("game_number"))
         turn = _round((game_state.get("turn") or {}).get("turn_number"))
         with self._lock:
+            if game_state.get("game_over") or game_state.get("match_ended"):
+                self.finish_game(match_id, game_number or 1, confirmed=False)
+                return False
+            if self._finished_game and self._finished_game[0] == match_id:
+                ended = self._finished_game[1]
+                if ended is None or game_number <= ended:
+                    return False
             if (
                 (match_id and self._match_id and match_id != self._match_id)
                 or (game_number and self._game_number and game_number != self._game_number)
@@ -6860,6 +6894,7 @@ class GamePlanManager:
             except Exception as error:  # posture tracking is advisory
                 logger.debug("opponent posture observe skipped: %s", error)
             self._observe_tricks(game_state, turn)
+            return True
 
     def _plan_upkeep_locked(self, game_state: dict) -> None:
         """Fold role flips and commander events into the kept plan (E5).
@@ -7121,7 +7156,8 @@ class GamePlanManager:
             return tuple(freeze(item) for item in value) if isinstance(value, list) else value
 
         with self._lock:
-            self.observe(state)
+            if not self.observe(state):
+                return
             raw_plan = saved.get("plan")
             if isinstance(raw_plan, dict):
                 self._plan = GamePlan(
@@ -7487,7 +7523,8 @@ class GamePlanManager:
         from the current board; one threat-driven reform per turn).
         """
         with self._lock:
-            self.observe(game_state)
+            if not self.observe(game_state):
+                return False
             if (
                 self._inflight
                 and self._plan
@@ -7877,8 +7914,8 @@ class GamePlanManager:
             # request_reform already observed the snapshot before dispatch.
             # Re-observing an older snapshot after a new turn arrives would
             # mistake normal background lag for the next match starting.
-            if _expected_generation is None:
-                self.observe(game_state)
+            if _expected_generation is None and not self.observe(game_state):
+                return None
             generation = self._generation
             reason = self._should_reform(
                 sig, our_turn=self._our_turn(game_state), key=key, board=board, state=game_state
@@ -8808,6 +8845,8 @@ class GamePlanManager:
                 system_prompt, user_message, cancel=cancel, effort=effort, deadline=deadline, compact=compact
             )
         except Exception as e:
+            if cancel is not None and cancel.is_set():
+                return None
             logger.warning("game-plan LLM call failed (keeping prior plan): %s", e)
             self._reform_failure = "call failed"
             self._consecutive_failures = getattr(self, "_consecutive_failures", 0) + 1
@@ -8978,7 +9017,6 @@ class GamePlanManager:
         """The parsed plan in ``response``, or None with ``_reform_failure`` saying why (never raises)."""
         if cancel is not None and cancel.is_set():
             logger.info("Discarded a superseded game plan (turn %d); keeping the prior plan", turn_num)
-            self._reform_failure = ""
             return None
         if is_skipped_call_text(response):
             # Skipped while the model server is down, or cancelled/dropped by
@@ -9062,6 +9100,8 @@ class GamePlanManager:
                 compact=compact,
             )
         except Exception as e:
+            if cancel is not None and cancel.is_set():
+                return None
             logger.warning("game-plan retry call failed (keeping prior plan): %s", e)
             self._reform_failure = "call failed"
             return None
@@ -9127,6 +9167,9 @@ class GamePlanManager:
             response_format={"type": "json_object"} if is_compact else None,
             lane_wait_s=self._PLAN_LANE_WAIT_S,
         )
+        # The game may have ended during context construction.
+        if getattr(cancel, "_cancel_source", None) == "match_reset":
+            return ""
         remaining = self._timeout if deadline is None else min(self._timeout, deadline - time.monotonic())
         if remaining <= 0:
             raise TimeoutError("game-plan reform time budget exhausted")
