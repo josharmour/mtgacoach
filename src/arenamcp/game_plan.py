@@ -6349,21 +6349,9 @@ class GamePlanManager:
         return f"DECK PLAYBOOK / STRATEGY:\n{seed}\n", ""
 
     def _has_dedicated_strategic_hardware(self) -> bool:
-        """True only when strategic calls are explicitly pinned to isolated hardware.
+        from arenamcp.match_context import dedicated_strategy_hardware
 
-        Unified TP=2 serving shares one GPU pool across ``current``,
-        ``current-tactical``, ``current-strategic``, and ``current-mtga-strategic``,
-        so distinct model aliases no longer prove isolated compute. Set
-        ``ARENAMCP_ISOLATED_STRATEGIC_GPU=1`` (or ``separate_strategy_planning=True``)
-        when deploying strategic generation onto physically separate GPUs.
-        """
-        force_preempt = os.environ.get("ARENAMCP_PREEMPT_GAME_PLAN", "").strip().lower()
-        if force_preempt in ("1", "true", "yes", "on"):
-            return False
-        if self.separate_strategy_planning:
-            return True
-        iso_env = os.environ.get("ARENAMCP_ISOLATED_STRATEGIC_GPU", "").strip().lower()
-        return iso_env in ("1", "true", "yes", "on")
+        return dedicated_strategy_hardware(self.separate_strategy_planning)
 
     def _hosted_shared_strategic_lane(self) -> bool:
         """True when hosted routing separates strategic/tactical aliases on a shared GPU."""
@@ -8746,11 +8734,23 @@ class GamePlanManager:
                 f"executable win condition / next play this time."
             )
         user_parts.append("\nForm the GAME PLAN as JSON now.")
-        # Prefix-cache order (E2/NN1): match-immutable system prompt, then
-        # deck list and commanders, then the invariant playbook core, then the
-        # RULES section (grows only as cards are seen), then the plan's full
-        # playbook tail, candidate rules, task instructions, and volatile board.
+        # The deck list, commanders and playbook core belong to every
+        # request. Keep the plan-only deck profile out of this system block.
+        route_fn = getattr(self._backend, "_route_model_for_call_class", None)
+        routed_model = (
+            route_fn(self._CALL_CLASS) if callable(route_fn) else getattr(self._backend, "model", "")
+        )
+        model = str(routed_model or "").strip().lower()
+        hosted = model in ("current", "current-strategic")
         shared_core, plan_playbook_tail = self._shared_playbook_core(game_state, seed)
+        if (
+            (hosted or model == "current-mtga-strategic")
+            and not self._has_dedicated_strategic_hardware()
+            and not self._seed
+            and seed
+            and not plan_playbook_tail
+        ):
+            shared_core, plan_playbook_tail = "", shared_core
         stable_reference = str(
             game_state.get("deck_reference_stable") or game_state.get("deck_reference") or ""
         )
@@ -8759,13 +8759,7 @@ class GamePlanManager:
         system_prompt = shared_match_system_prompt(game_state, reference_head=head, playbook_core=shared_core)
 
         self._reform_failure = ""
-        route_fn = getattr(self._backend, "_route_model_for_call_class", None)
-        routed_model = (
-            route_fn(self._CALL_CLASS) if callable(route_fn) else getattr(self._backend, "model", "")
-        )
-        model = str(routed_model or "").lower()
         legacy_compact_host = any(name in model for name in ("deepseek", "dsv4"))
-        isolated_hosted = model in ("current", "current-strategic")
         prior_failed_no_plan = self._plan is None and getattr(self, "_consecutive_failures", 0) >= 1
         compact = (
             legacy_compact_host
@@ -8780,15 +8774,11 @@ class GamePlanManager:
                     "planned step unavailable",
                 }
             )
-        ) or (isolated_hosted and (self._consecutive_supersedes >= 2 or prior_failed_no_plan))
+        ) or (hosted and (self._consecutive_supersedes >= 2 or prior_failed_no_plan))
         plan_instructions = LIVE_PLAN_INSTRUCTIONS if compact else GAME_PLAN_INSTRUCTIONS
-        # On dedicated hosted strategic lanes (`current` / `current-strategic`),
-        # GamePlan has its own KV cache separate from tactical ActionPlanner calls.
-        # Placing match-immutable instructions and playbook tail BEFORE growing
-        # `rules` keeps ~7k+ Brawl/Standard tokens 100% prefix-cached across turns
-        # even as new cards enter play. Shared single-GPU backends keep `rules` first
-        # to share prefix with ActionPlanner.
-        if isolated_hosted:
+        # Keep the stable planning instructions before the growing card
+        # rules so successive plans can reuse them even after a new draw.
+        if hosted:
             ordered_blocks = (
                 plan_instructions,
                 plan_playbook_tail,
@@ -9146,19 +9136,14 @@ class GamePlanManager:
                     "lessons",
                 ),
             )
-            if lang_inst:
-                system_prompt = f"{system_prompt}\n\n{lang_inst}"
         else:
-            # Append to user_message (never system_prompt) so shared_match_system_prompt
-            # stays byte-identical with decision.* for KV-cache reuse (NN1/E2), and keep it
-            # ahead of _RETRY_NUDGE so retries stay a strict prefix of the first attempt.
-            en_note = "Respond in English for all JSON text fields even if deck names or user notes are in another language."
-            if en_note not in user_message:
-                if self._RETRY_NUDGE and user_message.endswith(self._RETRY_NUDGE):
-                    base = user_message[: -len(self._RETRY_NUDGE)]
-                    user_message = f"{base}\n\n{en_note}{self._RETRY_NUDGE}"
-                else:
-                    user_message = f"{user_message}\n\n{en_note}"
+            lang_inst = "Respond in English for all JSON text fields even if deck names or user notes are in another language."
+        # Locale-specific JSON fields belong to this task. Keep the system
+        # shared with decisions and the complete first attempt ahead of retries.
+        if lang_inst:
+            base = user_message.removesuffix(self._RETRY_NUDGE)
+            if not base.endswith(lang_inst):
+                user_message = f"{base}\n\n{lang_inst}" + user_message[len(base) :]
         labels = accepted_call_kwargs(
             self._backend,
             call_class=self._CALL_CLASS,

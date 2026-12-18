@@ -8,6 +8,7 @@ to prepare a request. Library composition is an estimate, never a known order.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -178,6 +179,17 @@ def dynamic_strategic_policy(subjects: Iterable[str]) -> str:
     return "".join(
         subj_text for subj, subj_text in STRATEGIC_POLICY_PARTS if subj is not None and subj in wanted
     ).strip()
+
+
+def dedicated_strategy_hardware(separate_strategy_planning: bool) -> bool:
+    """Only explicit isolation selects separate hardware, regardless of model alias."""
+    force_preempt = os.environ.get("ARENAMCP_PREEMPT_GAME_PLAN", "").strip().lower()
+    if force_preempt in ("1", "true", "yes", "on"):
+        return False
+    if separate_strategy_planning:
+        return True
+    iso_env = os.environ.get("ARENAMCP_ISOLATED_STRATEGIC_GPU", "").strip().lower()
+    return iso_env in ("1", "true", "yes", "on")
 
 
 def shared_match_system_prompt(
