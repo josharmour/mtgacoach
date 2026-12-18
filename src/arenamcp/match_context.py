@@ -34,14 +34,16 @@ _cache_lock = threading.Lock()
 # first-seen order, so the rules section only ever grows: within a turn every
 # call shares the same prefix for the server's prefix cache.
 _seen_lock = threading.Lock()
-_seen_rules: tuple[Any, list[int]] = (None, [])
+# A match owns both the first-seen order and each print's first verified
+# summary. An empty string pins the original Oracle wording instead.
+_seen_rules: tuple[Any, list[int], dict[int, str]] = (None, [], {})
 
 
 def reset_seen_rules() -> None:
     """Forget which cards' rules have been quoted (a test hook: a new match id resets it anyway)."""
     global _seen_rules
     with _seen_lock:
-        _seen_rules = (None, [])
+        _seen_rules = (None, [], {})
 
 
 # Subject-tagged like the decision rules (situational_rules): always-applicable
@@ -462,19 +464,32 @@ def _visible_grp_ids(
     return out
 
 
-def _rules_order(state: dict, catalog: dict[int, dict], visible: list[int]) -> list[int]:
+def _rules_order(
+    state: dict, catalog: dict[int, dict], visible: list[int]
+) -> tuple[list[int], dict[int, str]]:
     """Cards whose rules the reference quotes: everything seen so far this match, first-seen first."""
     match_id = state.get("match_id")
     if match_id is None:
-        return sorted(visible)
+        return sorted(visible), {}
     global _seen_rules
     with _seen_lock:
-        key, seen = _seen_rules
+        key, seen, pinned = _seen_rules
         if key != match_id:
-            seen = []
+            seen, pinned = [], {}
         seen = seen + [gid for gid in visible if gid not in seen]
-        _seen_rules = (match_id, seen)
-    return [gid for gid in seen if gid in catalog]
+        _seen_rules = (match_id, seen, pinned)
+    # Keep the matching generation even if another game starts during lookup.
+    return [gid for gid in seen if gid in catalog], pinned
+
+
+def _stable_summaries(seen: list[int], pinned: dict[int, str], verified: dict[int, str]) -> dict[int, str]:
+    """Do not promote a cold print mid-game or reuse a summary that lost validation."""
+    with _seen_lock:
+        for gid in seen:
+            current = verified.get(gid, "")
+            if pinned.setdefault(gid, current) != current:
+                pinned[gid] = ""
+        return {gid: pinned[gid] for gid in seen if pinned[gid]}
 
 
 _TUTOR_RE = re.compile(r"search your library for", re.I)
@@ -886,92 +901,88 @@ def prepare_match_context(
         visible_now = _visible_grp_ids(
             state, catalog, exclude_inert=compact_inert, uses_gy_exile=uses_gy_exile
         )
-        quoted = _rules_order(state, catalog, visible_now)
-        # grp ids a pending decision offers (tutor candidates and the like):
-        # quoted for this call only, appended after the cards already seen so
-        # the stable reference and these per-window lines can be separated
-        # without changing a single byte (E2 prefix-cache ordering).
+        quoted, pinned = _rules_order(state, catalog, visible_now)
         candidate_gids = sorted((offered | scope) - set(quoted) - set(commanders))
-        quoted += candidate_gids
     quoted = [gid for gid in quoted if gid not in commanders]
-    stable_rules_header_idx: int | None = None
-    if quoted:
+    stable_reference_lines = list(reference)
+    candidate_lines: list[str] = []
+    if quoted or candidate_gids:
         # Each card's count, cost, type and printed stats are on its deck-list
         # line above; its rules line adds only MV and rules (2026-10-18: every
         # seen card's facts were sent twice in the same reference).
-        if not full_rules:
-            stable_rules_header_idx = len(reference)
-        reference.append(
-            "RULES OF THE CARDS SEEN THIS GAME (hand, battlefield, graveyards, exile, stack"
-            + (", and the pending decision's candidates" if candidate_gids else "")
-            + (", plus potential " + "/".join(sorted(tutor_types)) + " search targets" if scope else "")
-            + "; cost, type and printed stats as listed above; the rest of the library is listed above "
-            "by name only: do not invent its rules)"
-            if not full_rules
-            else "RULES (every card in the deck: a tutor in hand or a library inspection can reach any of them; "
-            "cost, type and printed stats as listed above)"
-        )
+        if full_rules:
+            header = stable_header = (
+                "RULES (every card in the deck: a tutor in hand or a library inspection can reach any of them; "
+                "cost, type and printed stats as listed above)"
+            )
+        else:
+            title = "RULES OF THE CARDS SEEN THIS GAME (hand, battlefield, graveyards, exile, stack"
+            detail = (
+                "; cost, type and printed stats as listed above; the rest of the library is listed above "
+                "by name only: do not invent its rules)"
+            )
+            stable_header = title + detail
+            header = (
+                title
+                + (", and the pending decision's candidates" if candidate_gids else "")
+                + (", plus potential " + "/".join(sorted(tutor_types)) + " search targets" if scope else "")
+                + detail
+            )
+        reference.append(header)
+        stable_reference_lines.append(stable_header)
         compact_rules: dict[int, str] = {}
+        stable_rules: dict[int, str] = {}
         inactive: set[int] = set()
-        if compact_decision and source_ids_complete and not full_rules:
-            # An eligible past print is already named, with cost, type and
-            # stats, in the starting list. Offered options and scope candidates
-            # keep full raw rules; verified inactive and visible non-option cards
-            # use compact CardFacts summaries when shorter. Missing evidence keeps
-            # the original bytes.
+        if compact_decision and not full_rules and quoted:
             from arenamcp.card_facts.prompt_render import compact_history_rules
 
-            visible_set = set(visible_now)
-            inactive = set(quoted) - offered - scope - visible_set
-            compact_targets = set(quoted) - offered - scope
-            if compact_targets:
-                target_catalog = {gid: catalog[gid] for gid in compact_targets}
-                compact_rules = compact_history_rules(target_catalog, warm=True)
-        reference.extend(
-            _card_line(
+            # Include seen offers in validation. The split prompt keeps their
+            # usual named line and quotes exact rules separately for this call.
+            # If a source cannot be identified, preserve every exact rule.
+            # Only prior compact lines need verification in that window.
+            targets = quoted
+            if not source_ids_complete:
+                with _seen_lock:
+                    targets = [gid for gid in quoted if pinned.get(gid)]
+            if targets:
+                compact_rules = compact_history_rules({gid: catalog[gid] for gid in targets}, warm=True)
+            stable_rules = _stable_summaries(quoted, pinned, compact_rules)
+            inactive = set(quoted) - set(visible_now)
+
+        def rule_line(gid: int, summary: str = "", indexed: bool = False) -> str:
+            return _card_line(
                 catalog[gid],
                 deck[gid],
                 gid,
                 listed=True,
-                verified_keywords=compact_rules.get(gid, "") if gid in inactive else "",
-                compact_oracle="" if gid in inactive else compact_rules.get(gid, ""),
+                verified_keywords=summary if indexed else "",
+                compact_oracle="" if indexed else summary,
                 conjured_summary=_conjured_summary(gid),
             )
-            for gid in quoted
-        )
+
+        for gid in quoted:
+            # Unsplit consumers retain a single authoritative line per print.
+            exact = not source_ids_complete or gid in offered or gid in scope
+            summary = "" if exact else compact_rules.get(gid, "")
+            indexed = bool(summary and gid in inactive)
+            line = rule_line(gid, summary, indexed)
+            reference.append(line)
+            stable_summary = stable_rules.get(gid, "")
+            stable_line = (
+                line if not indexed and stable_summary == summary else rule_line(gid, stable_summary)
+            )
+            stable_reference_lines.append(stable_line)
+            if exact and line != stable_line:
+                candidate_lines.append(line)
+        for gid in candidate_gids:
+            line = rule_line(gid)
+            reference.append(line)
+            candidate_lines.append(line)
     result["deck_reference"] = "\n".join(reference)
-    # E2: the same reference, split at the per-window candidate lines. The
-    # candidates are appended last above, so the stable part is the reference
-    # minus those trailing lines, with the RULES header kept invariant when
-    # candidate_gids or tutor scope are non-empty so shared KV prefix stays intact.
-    candidate_lines = [
-        _card_line(
-            catalog[gid],
-            deck[gid],
-            gid,
-            listed=True,
-            conjured_summary=_conjured_summary(gid),
-        )
-        for gid in candidate_gids
-        if gid not in commanders
-    ]
-    stable_reference_lines = (
-        reference[: len(reference) - len(candidate_lines)] if candidate_lines else list(reference)
-    )
-    if stable_rules_header_idx is not None and (candidate_gids or scope):
-        stable_reference_lines[stable_rules_header_idx] = (
-            "RULES OF THE CARDS SEEN THIS GAME (hand, battlefield, graveyards, exile, stack"
-            "; cost, type and printed stats as listed above; the rest of the library is listed above "
-            "by name only: do not invent its rules)"
-        )
-    if candidate_lines:
-        result["decision_candidate_rules"] = "\n".join(candidate_lines)
-        result["deck_reference_stable"] = "\n".join(stable_reference_lines)
-    else:
-        result["decision_candidate_rules"] = ""
-        result["deck_reference_stable"] = "\n".join(stable_reference_lines)
+    result["decision_candidate_rules"] = "\n".join(candidate_lines)
+    result["deck_reference_stable"] = "\n".join(stable_reference_lines)
     result["deck_catalog"] = catalog
-    result["deck_rules_grp_ids"] = sorted(set(quoted) | set(commanders))
+    result["deck_rules_grp_ids"] = sorted(set(quoted) | set(candidate_gids) | set(commanders))
     result["library_listed"] = bool(
         library
         or full_rules
@@ -1070,10 +1081,9 @@ def split_deck_reference(reference: str) -> tuple[str, str]:
     """Split a deck reference into ``(head, rules section)``.
 
     The head (deck list and commanders) is byte-identical for the whole
-    match; the RULES section after it grows only as cards are seen and ends
-    with the pending decision's candidate lines. Callers that reorder these
-    blocks for the server's prefix cache use this so every byte of each
-    block stays exactly as :func:`prepare_match_context` rendered it.
+    match. When splitting ``deck_reference_stable``, append the separate
+    ``decision_candidate_rules`` after the history for the current window.
+    The unsplit ``deck_reference`` already contains all current rules.
     """
     lines = reference.split("\n")
     for index, line in enumerate(lines):
