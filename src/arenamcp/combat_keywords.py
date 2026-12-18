@@ -250,6 +250,26 @@ def printed_abilities_suppressed(card: dict) -> bool:
     )
 
 
+def ability_removed(card: dict, keyword: str) -> bool:
+    """True when ``card`` lost all abilities or explicitly lost ``keyword``."""
+    if printed_abilities_suppressed(card):
+        return True
+    target = str(keyword or "").strip().lower()
+    if not target:
+        return False
+    for value in card.get("removed_abilities") or ():
+        if isinstance(value, int) and not isinstance(value, bool):
+            if ABILITY_KEYWORDS.get(value) == target:
+                return True
+            continue
+        text = str(value).strip().lower()
+        if text == target:
+            return True
+        if text.isdigit() and ABILITY_KEYWORDS.get(int(text)) == target:
+            return True
+    return False
+
+
 def has_combat_keyword(card: dict, keyword: str) -> bool:
     """Printed keywords, plus keywords the game object currently has.
 
@@ -260,7 +280,7 @@ def has_combat_keyword(card: dict, keyword: str) -> bool:
     keyword = keyword.lower()
     if any(str(kw).lower() == keyword for kw in (card.get("keywords") or ())):
         return True
-    if printed_abilities_suppressed(card):
+    if ability_removed(card, keyword):
         return False
     oracle = card.get("oracle_text") or ""
     if keyword in printed_combat_keywords(oracle):

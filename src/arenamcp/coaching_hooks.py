@@ -85,6 +85,9 @@ _POSTMATCH_MODE_PROVIDER: Callable[[str], str] | None = None
 # Optional ability describer override: callable(ability_grp_id) -> tuple[str, str]
 _ABILITY_DESCRIBER: Callable[[int], tuple[str, str]] | None = None
 
+# Optional remaining-outs provider for low-outlook explanations: callable(game_state) -> list[str] | None
+_OUTLOOK_OUTS_PROVIDER: Callable[[dict[str, Any]], list[str] | None] | None = None
+
 # Optional bootstrap hook run lazily on first hook query so runtime extensions can self-register
 _BOOTSTRAP_HOOKS: list[Callable[[], None]] = []
 _BOOTSTRAPPED = False
@@ -353,6 +356,16 @@ def register_ability_describer(fn: Callable[[int], tuple[str, str]] | None) -> N
 def get_ability_describer() -> Callable[[int], tuple[str, str]] | None:
     _ensure_bootstrapped()
     return _ABILITY_DESCRIBER
+
+
+def register_outlook_outs_provider(fn: Callable[[dict[str, Any]], list[str] | None] | None) -> None:
+    global _OUTLOOK_OUTS_PROVIDER
+    _OUTLOOK_OUTS_PROVIDER = fn
+
+
+def get_outlook_outs_provider() -> Callable[[dict[str, Any]], list[str] | None] | None:
+    _ensure_bootstrapped()
+    return _OUTLOOK_OUTS_PROVIDER
 
 
 def live_request_info(state: Any) -> dict[str, Any]:

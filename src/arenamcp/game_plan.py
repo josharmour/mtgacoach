@@ -3435,37 +3435,74 @@ def _name_spans(text: str, keys: list[tuple[str, str]]) -> list[tuple[int, int, 
 def _keyword_truth(cards: list[dict], keyword: str, battlefield: list[dict]) -> bool | None:
     """Whether a creature with this name has ``keyword`` (None: its rules are unknown, or a
     permanent on the battlefield may grant it)."""
-    from arenamcp.combat_keywords import _KEYWORDS, has_combat_keyword
+    from arenamcp.combat_keywords import (
+        _KEYWORDS,
+        ability_removed,
+        has_combat_keyword,
+        printed_abilities_suppressed,
+    )
     from arenamcp.combat_strategy import _rules_text
 
+    kw_lower = keyword.lower()
     known = False
     for card in cards:
+        if card.get("is_phased_out"):
+            return None  # phased-out permanents are treated as absent; abstain from rewriting claims
         listed = [str(k).lower() for k in card.get("keywords") or ()]
-        known = known or bool(card.get("oracle_text") or listed)
-        if keyword in _KEYWORDS and has_combat_keyword(card, keyword):
-            return True
-        if keyword in listed or re.search(rf"(?m)^\s*{re.escape(keyword)}\b", _rules_text(card)):
-            return True
-        if keyword in str(card.get("granted_abilities") or "").lower():
+        suppressed = ability_removed(card, kw_lower)
+        granted = str(card.get("granted_abilities") or "").lower()
+        if card.get("face_down"):
+            known = True
+            if kw_lower in listed or (not suppressed and kw_lower in granted):
+                return True
+            continue
+        known = known or bool(card.get("oracle_text") or listed or suppressed)
+        if kw_lower in _KEYWORDS:
+            if has_combat_keyword(card, kw_lower):
+                return True
+        else:
+            if kw_lower in listed:
+                return True
+            if not suppressed and re.search(rf"(?m)^\s*{re.escape(kw_lower)}\b", _rules_text(card)):
+                return True
+        if not suppressed and kw_lower in granted:
             return True
     if not known:
         return None
-    grant = re.compile(rf"\b(?:have|has|gains?)\b[^.\n]*\b{re.escape(keyword)}\b")
-    if any(grant.search(_rules_text(source)) for source in battlefield):
+    grant = re.compile(rf"\b(?:have|has|gains?)\b[^.\n]*\b{re.escape(kw_lower)}\b")
+    if any(
+        not printed_abilities_suppressed(source)
+        and not source.get("face_down")
+        and not source.get("is_phased_out")
+        and grant.search(_rules_text(source))
+        for source in battlefield
+    ):
         return None  # "creatures you control have flying", an Aura: the snapshot may not show it
     return False
 
 
 def _block_restricted(blocker: dict, battlefield: list[dict]) -> bool | None:
-    """True when ``blocker`` can't block (its own text or an attached Aura), None when another
+    """True when ``blocker`` can't block (phased out, its own text or an attached Aura), None when another
     permanent may stop it ("creatures can't block this turn"), else False."""
+    from arenamcp.combat_keywords import printed_abilities_suppressed
     from arenamcp.combat_strategy import _CANT_BLOCK, _rules_text
 
-    if _CANT_BLOCK.search(_rules_text(blocker)):
+    if blocker.get("is_phased_out"):
+        return True
+    if (
+        not printed_abilities_suppressed(blocker)
+        and not blocker.get("face_down")
+        and _CANT_BLOCK.search(_rules_text(blocker))
+    ):
         return True
     identity = blocker.get("instance_id")
     for source in battlefield:
-        if source is blocker:
+        if (
+            source is blocker
+            or source.get("is_phased_out")
+            or source.get("face_down")
+            or printed_abilities_suppressed(source)
+        ):
             continue
         text = _rules_text(source)
         attached = source.get("attached_to_id") or source.get("parent_instance_id")
@@ -7378,9 +7415,20 @@ class GamePlanManager:
             if assessment is not None:
                 payload["facts"] = assessment.as_payload()
                 try:
+                    from arenamcp import coaching_hooks
                     from arenamcp.outlook import outlook
 
                     now = outlook(assessment)
+                    if now and not now.get("stack_threat") and now.get("label") in ("behind", "losing"):
+                        outs_provider = coaching_hooks.get_outlook_outs_provider()
+                        if outs_provider is not None:
+                            try:
+                                provided = outs_provider(game_state)
+                                if isinstance(provided, list):
+                                    extra_outs = [str(item).strip() for item in provided if str(item).strip()]
+                                    now = outlook(assessment, outs=extra_outs)
+                            except Exception:
+                                pass
                     if now and now.get("stack_threat"):
                         # The current card gets a new snapshot key. Do not certify
                         # a retained plan or a combat-only win under that key while
