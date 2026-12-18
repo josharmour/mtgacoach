@@ -8581,8 +8581,16 @@ class GamePlanManager:
         )
 
     # ----- LLM call --------------------------------------------------------
-    def _shared_playbook_core(self, game_state: dict[str, Any], seed: str | None) -> tuple[str, str]:
-        """Return ``(shared_core, plan_playbook_tail)`` matching ActionPlanner's leading playbook block."""
+    def _shared_playbook_blocks(self, game_state: dict[str, Any], seed: str | None) -> tuple[str, str, str]:
+        """Return ``(shared_core, plan_playbook_core, plan_playbook_variable)``.
+
+        ``shared_core`` matches the tactical decision prompt's leading playbook
+        block in ``system_prompt``. ``plan_playbook_core`` is invariant to
+        ``omit_oracle_for`` and sits ahead of growing card rules;
+        ``plan_playbook_variable`` (mechanisms whose citations shorten as cards
+        enter ``deck_rules_grp_ids``) rides after ``rules`` so drawing a cited
+        card never invalidates the prefix cache.
+        """
         source = getattr(self, "_playbook_source", None)
         if callable(source):
             try:
@@ -8598,13 +8606,18 @@ class GamePlanManager:
                         and all(type(index) is int and 0 <= index < len(fields) for index in core)
                     ):
                         shared_core = "\n".join(field for index, field in enumerate(fields) if index in core)
-                        plan_tail = "\n\n".join(filter(None, self._seed_parts(seed, game_state)))
-                        return shared_core, plan_tail
+                        plan_core, plan_variable = self._seed_parts(seed, game_state)
+                        return shared_core, plan_core, plan_variable
             except Exception as error:
                 logger.debug("shared playbook core unavailable: %s", error)
         if seed:
-            return f"DECK STRATEGY:\n{seed}", ""
-        return "", ""
+            return f"DECK STRATEGY:\n{seed}", "", ""
+        return "", "", ""
+
+    def _shared_playbook_core(self, game_state: dict[str, Any], seed: str | None) -> tuple[str, str]:
+        """Return ``(shared_core, plan_playbook_tail)`` matching ActionPlanner's leading playbook block."""
+        shared_core, plan_core, plan_variable = self._shared_playbook_blocks(game_state, seed)
+        return shared_core, "\n\n".join(filter(None, (plan_core, plan_variable)))
 
     def _build_context(self, game_state: dict[str, Any]) -> str:
         """Rich board/hand context, reusing the coach formatter when possible."""
@@ -8742,15 +8755,19 @@ class GamePlanManager:
         )
         model = str(routed_model or "").strip().lower()
         hosted = model in ("current", "current-strategic")
-        shared_core, plan_playbook_tail = self._shared_playbook_core(game_state, seed)
+        instructions_first = hosted or model == "current-mtga-strategic"
+        shared_core, plan_playbook_core, plan_playbook_variable = self._shared_playbook_blocks(
+            game_state, seed
+        )
         if (
-            (hosted or model == "current-mtga-strategic")
+            instructions_first
             and not self._has_dedicated_strategic_hardware()
             and not self._seed
             and seed
-            and not plan_playbook_tail
+            and not plan_playbook_core
+            and not plan_playbook_variable
         ):
-            shared_core, plan_playbook_tail = "", shared_core
+            shared_core, plan_playbook_core = "", shared_core
         stable_reference = str(
             game_state.get("deck_reference_stable") or game_state.get("deck_reference") or ""
         )
@@ -8776,20 +8793,23 @@ class GamePlanManager:
             )
         ) or (hosted and (self._consecutive_supersedes >= 2 or prior_failed_no_plan))
         plan_instructions = LIVE_PLAN_INSTRUCTIONS if compact else GAME_PLAN_INSTRUCTIONS
-        # Keep the stable planning instructions before the growing card
-        # rules so successive plans can reuse them even after a new draw.
-        if hosted:
+        # Keep stable planning instructions and the omit-invariant playbook
+        # core ahead of growing card rules, and place variable mechanism
+        # citations after rules so drawing a cited card never rewrites prefix.
+        if instructions_first:
             ordered_blocks = (
                 plan_instructions,
-                plan_playbook_tail,
+                plan_playbook_core,
                 rules,
+                plan_playbook_variable,
                 candidate_rules,
                 "\n".join(user_parts),
             )
         else:
             ordered_blocks = (
                 rules,
-                plan_playbook_tail,
+                plan_playbook_core,
+                plan_playbook_variable,
                 candidate_rules,
                 plan_instructions,
                 "\n".join(user_parts),

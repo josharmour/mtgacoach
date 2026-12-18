@@ -882,18 +882,21 @@ def prepare_match_context(
             _card_line(catalog[gid], count, gid, conjured_summary=_conjured_summary(gid))
             for gid, count in sorted(commanders.items())
         )
+    explicit_full_rules = bool(full_rules)
     tutor_types = _tutor_types_in_hand(state)
-    full_rules = (
-        full_rules
-        or tutor_types is None
-        or (bool(tutor_types) and not (compact_decision and source_ids_complete))
+    tutor_full_rules = not explicit_full_rules and (
+        tutor_types is None or (bool(tutor_types) and not (compact_decision and source_ids_complete))
     )
+    full_rules = explicit_full_rules or tutor_full_rules
     scope = set()
     if tutor_types and not full_rules:
         scope = {gid for gid in deck if _possible_tutor_type(catalog[gid], tutor_types)}
     candidate_gids: list[int] = []
     offered = {g for g in reveal if type(g) is int and g in deck}
-    if full_rules:
+    seen_quoted: list[int] = []
+    pinned: dict[int, str] = {}
+    visible_now: list[int] = []
+    if explicit_full_rules:
         quoted = sorted(deck)
     else:
         compact_inert = bool(compact_decision and source_ids_complete)
@@ -901,8 +904,14 @@ def prepare_match_context(
         visible_now = _visible_grp_ids(
             state, catalog, exclude_inert=compact_inert, uses_gy_exile=uses_gy_exile
         )
-        quoted, pinned = _rules_order(state, catalog, visible_now)
-        candidate_gids = sorted((offered | scope) - set(quoted) - set(commanders))
+        seen_quoted, pinned = _rules_order(state, catalog, visible_now)
+        seen_quoted = [gid for gid in seen_quoted if gid not in commanders]
+        if tutor_full_rules:
+            quoted = sorted(deck)
+            candidate_gids = sorted(set(deck) - set(seen_quoted) - set(commanders))
+        else:
+            quoted = seen_quoted
+            candidate_gids = sorted((offered | scope) - set(quoted) - set(commanders))
     quoted = [gid for gid in quoted if gid not in commanders]
     stable_reference_lines = list(reference)
     candidate_lines: list[str] = []
@@ -910,17 +919,21 @@ def prepare_match_context(
         # Each card's count, cost, type and printed stats are on its deck-list
         # line above; its rules line adds only MV and rules (2026-10-18: every
         # seen card's facts were sent twice in the same reference).
-        if full_rules:
-            header = stable_header = (
-                "RULES (every card in the deck: a tutor in hand or a library inspection can reach any of them; "
-                "cost, type and printed stats as listed above)"
-            )
+        title = "RULES OF THE CARDS SEEN THIS GAME (hand, battlefield, graveyards, exile, stack"
+        detail = (
+            "; cost, type and printed stats as listed above; the rest of the library is listed above "
+            "by name only: do not invent its rules)"
+        )
+        full_header = (
+            "RULES (every card in the deck: a tutor in hand or a library inspection can reach any of them; "
+            "cost, type and printed stats as listed above)"
+        )
+        if explicit_full_rules:
+            header = stable_header = full_header
+        elif tutor_full_rules:
+            header = full_header
+            stable_header = title + detail
         else:
-            title = "RULES OF THE CARDS SEEN THIS GAME (hand, battlefield, graveyards, exile, stack"
-            detail = (
-                "; cost, type and printed stats as listed above; the rest of the library is listed above "
-                "by name only: do not invent its rules)"
-            )
             stable_header = title + detail
             header = (
                 title
@@ -933,21 +946,23 @@ def prepare_match_context(
         compact_rules: dict[int, str] = {}
         stable_rules: dict[int, str] = {}
         inactive: set[int] = set()
-        if compact_decision and not full_rules and quoted:
+        history_gids = seen_quoted if tutor_full_rules else ([] if explicit_full_rules else quoted)
+        if compact_decision and not explicit_full_rules and history_gids:
             from arenamcp.card_facts.prompt_render import compact_history_rules
 
             # Include seen offers in validation. The split prompt keeps their
             # usual named line and quotes exact rules separately for this call.
             # If a source cannot be identified, preserve every exact rule.
             # Only prior compact lines need verification in that window.
-            targets = quoted
+            targets = history_gids
             if not source_ids_complete:
                 with _seen_lock:
-                    targets = [gid for gid in quoted if pinned.get(gid)]
+                    targets = [gid for gid in history_gids if pinned.get(gid)]
             if targets:
                 compact_rules = compact_history_rules({gid: catalog[gid] for gid in targets}, warm=True)
-            stable_rules = _stable_summaries(quoted, pinned, compact_rules)
-            inactive = set(quoted) - set(visible_now)
+            stable_rules = _stable_summaries(history_gids, pinned, compact_rules)
+            if not tutor_full_rules:
+                inactive = set(history_gids) - set(visible_now)
 
         def rule_line(gid: int, summary: str = "", indexed: bool = False) -> str:
             return _card_line(
@@ -960,24 +975,40 @@ def prepare_match_context(
                 conjured_summary=_conjured_summary(gid),
             )
 
-        for gid in quoted:
-            # Unsplit consumers retain a single authoritative line per print.
-            exact = not source_ids_complete or gid in offered or gid in scope
-            summary = "" if exact else compact_rules.get(gid, "")
-            indexed = bool(summary and gid in inactive)
-            line = rule_line(gid, summary, indexed)
-            reference.append(line)
-            stable_summary = stable_rules.get(gid, "")
-            stable_line = (
-                line if not indexed and stable_summary == summary else rule_line(gid, stable_summary)
-            )
-            stable_reference_lines.append(stable_line)
-            if exact and line != stable_line:
+        if tutor_full_rules:
+            # Unsplit deck_reference quotes every deck card in sorted order;
+            # split deck_reference_stable stays append-only on seen history so
+            # drawing/casting an untyped tutor never wipes the KV prefix cache.
+            for gid in quoted:
+                reference.append(rule_line(gid))
+            for gid in seen_quoted:
+                raw_line = rule_line(gid)
+                stable_summary = stable_rules.get(gid, "")
+                stable_line = rule_line(gid, stable_summary) if stable_summary else raw_line
+                stable_reference_lines.append(stable_line)
+                if raw_line != stable_line:
+                    candidate_lines.append(raw_line)
+            for gid in candidate_gids:
+                candidate_lines.append(rule_line(gid))
+        else:
+            for gid in quoted:
+                # Unsplit consumers retain a single authoritative line per print.
+                exact = not source_ids_complete or gid in offered or gid in scope
+                summary = "" if exact else compact_rules.get(gid, "")
+                indexed = bool(summary and gid in inactive)
+                line = rule_line(gid, summary, indexed)
+                reference.append(line)
+                stable_summary = stable_rules.get(gid, "")
+                stable_line = (
+                    line if not indexed and stable_summary == summary else rule_line(gid, stable_summary)
+                )
+                stable_reference_lines.append(stable_line)
+                if exact and line != stable_line:
+                    candidate_lines.append(line)
+            for gid in candidate_gids:
+                line = rule_line(gid)
+                reference.append(line)
                 candidate_lines.append(line)
-        for gid in candidate_gids:
-            line = rule_line(gid)
-            reference.append(line)
-            candidate_lines.append(line)
     result["deck_reference"] = "\n".join(reference)
     result["decision_candidate_rules"] = "\n".join(candidate_lines)
     result["deck_reference_stable"] = "\n".join(stable_reference_lines)
