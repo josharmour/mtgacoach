@@ -321,27 +321,11 @@ When an ability can spend an attacker, compare using it now with attacking first
 Name the attacker in attack. For a postcombat loyalty sacrifice, add postcombat_sacrifice to that turn with the exact walker and attacker names and signed loyalty cost, e.g. {"source":"walker name","attacker":"creature name","cost":-2}. Omit this field for other lines. Compare removing a visible mana engine with pumping, using the actual combat forecast.
 Use the playbook's conditional decision rules, not just its archetype or finishers. Evaluate commander deployment/recovery from its actual rules and current tax. Do not treat a desirable library card as an available plan.
 The MATCH LEDGER (when present) is the record of this match: each turn's planned step, what we actually did, and how life and board moved. Learn from it: keep the prior plan's win condition while the ledger shows progress toward it; change it when the ledger shows it failing (two of our turns without damage or board gain while pursuing it, a planned cast repeatedly not made, a large life loss). Carry forward the prior plan's lessons that still hold and add new ones from the ledger; a lesson is a short observation about this match, not a general principle.
-Keep any internal reasoning concise and concrete (verify exact hand/board cards, clocks, and win path, then emit compact single-line JSON promptly with crisp short phrases, <=240 JSON tokens total; omit filler prose and redundant empty arrays).
-
-Respond with ONLY a compact JSON object, no prose, no markdown:
-{
-  "role": "aggressor | defender | race | control/stabilize | undetermined",
-  "role_reason": "<=14 words; required only when role differs from the assessed role",
-  "turns": [
-    {"turn": "T", "land": "land from hand or ''", "cast": ["exact card names from hand"], "attack": "attackers or 'none'", "hold": "brief hold reason (<=10 words) or ''"},
-    {"turn": "T+1", "land": "", "cast": [], "attack": "", "hold": ""},
-    {"turn": "T+2", "land": "", "cast": [], "attack": "", "hold": ""}
-  ],
-  "win_conditions": ["primary win con realistic now (<=8 words)", "optional backup"],
-  "path": "concrete path to primary win con in turn shorthand (<=20 words)",
-  "threat": "opponent's biggest threat / what beats us (<=12 words)",
-  "develop_next": "single most important thing to develop next (<=10 words)",
-  "switch_if": ["specific board flip (<=12 words, up to 2)"],
-  "active_mechanisms": ["relevant playbook mechanism ID (up to 2)"],
-  "resource_priorities": ["preserve vs spend (<=10 words, up to 2)"],
-  "assumptions": ["key condition to recheck (<=10 words, up to 2)"],
-  "lessons": ["what worked/failed THIS match from ledger (<=10 words, up to 2)"]
-}"""
+Keep internal reasoning concise and concrete (verify exact hand/board cards, clocks, and win path), then emit ONE minified single-line JSON object promptly (no prose, no markdown, no pretty-print whitespace, <=160 visible JSON tokens).
+OMIT empty/default keys: omit unused land/cast/attack/hold inside turns; omit role_reason when role equals the assessed role; omit lessons unless prior lessons or MATCH LEDGER provide a concrete match insight; omit active_mechanisms, resource_priorities, and assumptions unless a specific non-obvious playbook constraint applies (max 1 item, <=8 words each).
+Required keys (minified single-line JSON):
+{"role":"aggressor|defender|race|control/stabilize|undetermined","turns":[{"turn":"T","land":"<if played>","cast":["<exact hand card>"],"attack":"<attackers or none>","hold":"<=8 words"},{"turn":"T+1"},{"turn":"T+2"}],"win_conditions":["<=7 words"],"path":"<=14 words turn shorthand","threat":"<=8 words","develop_next":"<=7 words","switch_if":["<=9 words"]}
+Optional keys only when needed: "role_reason":"<=12 words" (only when role differs from assessed role), "lessons":["<=8 words"] (from prior lessons or MATCH LEDGER), "active_mechanisms":["<playbook mechanism ID>"], "resource_priorities":["<=8 words"], "assumptions":["<=8 words"]."""
 )
 GAME_PLAN_PROMPT = STRATEGIC_POLICY_CORE + "\n" + GAME_PLAN_INSTRUCTIONS
 
@@ -356,14 +340,10 @@ available from hand, graveyard or command zone at their actual cost. Treat draws
 """
     + LOYALTY_TIMING
     + """ List each planned loyalty use in that turn's loyalty_activations, e.g. [{"source":"walker name","cost":1}], and describe it in hold.
-Return only this compact JSON, using short phrases. T is our next actionable turn and T+1
-is our following turn. For a planned postcombat loyalty sacrifice, name the attacker in attack and add postcombat_sacrifice to the turn: {"source":"walker name","attacker":"creature name","cost":-2}. Omit it for other plays.
+Return ONLY ONE minified single-line JSON object (no markdown, <=110 visible JSON tokens), using crisp short phrases. T is our next actionable turn and T+1 is our following turn. For a planned postcombat loyalty sacrifice, name the attacker in attack and add postcombat_sacrifice to the turn: {"source":"walker name","attacker":"creature name","cost":-2}. Omit it for other plays.
 Compare disrupting visible mana engines with attacking. If the combat forecast holds, explain what changes that forecast before relying on attack damage.
-Use exact card names and leave unavailable actions empty.
-{"role":"assessed role","win_conditions":["line"],"path":"how we win","develop_next":"next priority",
- "turns":[{"turn":"T","land":"","cast":[],"attack":"","hold":""},
-          {"turn":"T+1","land":"","cast":[],"attack":"","hold":""}],
- "switch_if":["specific change"]}"""
+Use exact card names and OMIT unused land/cast/attack/hold keys inside turns:
+{"role":"assessed role","win_conditions":["<=7 words"],"path":"<=12 words","develop_next":"<=7 words","turns":[{"turn":"T","land":"<if played>","cast":["<card>"],"attack":"<attackers or none>","hold":"<=8 words"},{"turn":"T+1"}],"switch_if":["<=9 words"]}"""
 )
 LIVE_PLAN_PROMPT = STRATEGIC_POLICY_CORE + "\n" + LIVE_PLAN_INSTRUCTIONS
 
@@ -9269,6 +9249,8 @@ class GamePlanManager:
 
         def items(key):
             value = data.get(key)
+            if isinstance(value, str):
+                return [value.strip()] if value.strip() else []
             return (
                 [item.strip() for item in value if isinstance(item, str) and item.strip()][:8]
                 if isinstance(value, list)
