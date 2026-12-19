@@ -115,6 +115,9 @@ class MCTSTreePayload:
     line_branches: list[MCTSBranch] = field(default_factory=list)
     # The line search result ``line_branches`` came from (None: none).
     _lines_source: Any = field(default=None, repr=False, compare=False)
+    # Real search stats & hybrid belief-sampled opponent stress report (advisory/UI).
+    search_stats: dict[str, Any] = field(default_factory=dict)
+    belief_stress: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """JSON for the sidebar's tactical line: the searched lines, when there are any.
@@ -127,7 +130,7 @@ class MCTSTreePayload:
         searched = list(self.line_branches)
         branches = searched or self.branches
         count = len(searched)
-        return {
+        out: dict[str, Any] = {
             "root_win_probability": round(self.root_win_probability, 3),
             "total_simulations": count if searched else self.total_simulations,
             "turn_number": self.turn_number,
@@ -145,6 +148,11 @@ class MCTSTreePayload:
             "branches": [b.to_dict() for b in branches],
             "blunder_traps": [b.to_dict() for b in self.blunder_traps],
         }
+        if searched and self.search_stats:
+            out["search_stats"] = dict(self.search_stats)
+        if searched and self.belief_stress:
+            out["belief_stress"] = dict(self.belief_stress)
+        return out
 
     def format_for_llm_prompt(self, *, include_suggested_line: bool = True) -> str:
         """Render the hints for the LLM as what they are: rules of thumb.
@@ -1302,16 +1310,45 @@ class MCTSEvaluator:
         search, lines = _searched(game_state)
         if search is payload._lines_source:
             return payload
+        search_stats: dict[str, Any] = {}
+        belief_stress_dict: dict[str, Any] = {}
         try:
             branches = [
                 _line_branch(line, best=index == 0, hero_life=payload.hero_life, opp_life=payload.opp_life)
                 for index, line in enumerate(lines)
             ]
+            if search is not None and branches:
+                search_stats = {
+                    "nodes": int(getattr(search, "nodes", 0) or 0),
+                    "combats": int(getattr(search, "combats", 0) or 0),
+                    "elapsed_ms": round(float(getattr(search, "elapsed_ms", 0.0) or 0.0), 1),
+                    "lines_ranked": len(branches),
+                    "posture": str(getattr(search, "posture", "") or ""),
+                    "only_survivor": bool(getattr(search, "only_survivor", False)),
+                    "bounded": bool(getattr(search, "bounded", False)),
+                    "truncated": bool(getattr(search, "truncated", False)),
+                }
+                try:
+                    from arenamcp.line_belief_stress import stress_test_lines
+
+                    report = stress_test_lines(search, game_state)
+                    belief_stress_dict = report.to_dict()
+                    if report.active:
+                        for ls in report.lines:
+                            if 0 <= ls.line_index < len(branches):
+                                branches[ls.line_index].details["belief_resilience_pct"] = ls.resilience_pct
+                                branches[ls.line_index].details["blowout_pct"] = ls.blowout_pct
+                                branches[ls.line_index].details["worst_response"] = ls.worst_response
+                                branches[ls.line_index].details["stress_note"] = ls.note
+                except Exception as stress_err:
+                    logger.debug(f"belief stress test skipped: {stress_err}")
         except Exception as error:
             logger.debug(f"line search branches unavailable: {error}")
-            branches, search = [], None
+            branches, search, search_stats, belief_stress_dict = [], None, {}, {}
         payload.line_branches = branches
         payload._lines_source = search
+        payload.search_stats = search_stats
+        payload.belief_stress = belief_stress_dict
         return payload
 
 
