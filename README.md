@@ -11,12 +11,12 @@ It passively tails Arena's local `Player.log` — never touching game memory or 
 > ### Which edition are you looking for?
 >
 > - **MTGA Coach Open (this repo)** — Free, strictly **read-only** local-LLM sandbox & vocal coach. Ideal if you want to run and compare local open models via **Ollama / oMLX** and get spoken coaching while playing manually.
-> - **MTGA Coach Pro ([mtgacoach.com/trial](https://mtgacoach.com/trial))** — Zero local model setup. Powered by our **hosted 31B Magic model**, **full Pro desktop client integration** (including Arena Co-Pilot voice-first workflows), synced cloud playbooks, web replays, and the complete Pro feature set.
+> - **MTGA Coach Pro ([mtgacoach.com/trial](https://mtgacoach.com/trial))** — Zero local model setup. Powered by our **hosted Magic AI engine**, **full Pro desktop client integration** (including Arena Co-Pilot voice-first workflows), synced cloud playbooks, web replays, and the complete Pro feature set.
 >   👉 **[Start a free 7-day Pro trial (no Patreon or card required) & download MTGA Coach Pro →](https://mtgacoach.com/trial)**
 
 | Feature | MTGA Coach Open (GitHub) | MTGA Coach Pro ([mtgacoach.com/trial](https://mtgacoach.com/trial)) |
 | --- | --- | --- |
-| **AI Model** | Bring your own local model (**Ollama / oMLX** — Qwen, Gemma, Llama, DeepSeek) | **Hosted 31B Magic model** (zero local GPU/setup required) |
+| **AI Model** | Bring your own local model (**Ollama / oMLX** — Qwen, Gemma, Llama, DeepSeek) | **Hosted Magic AI engine** (zero local GPU/setup required) |
 | **Arena Integration** | Read-only `Player.log` passive observer | **Full Pro desktop client integration** & complete Pro suite |
 | **Coaching & Drafts** | Spoken advice, combat/line math, deck playbooks, 17Lands drafts, Kokoro TTS | Everything in Open + hosted reasoning, Hype/Technical announcers & cloud sync |
 | **Web Portal** | Public [Meta Tier Lists](https://mtgacoach.com/meta) & [Leaderboard](https://mtgacoach.com/leaderboard) | Wildcard Deck Builder, AI Brew, cloud playbooks & shareable match replays |
@@ -104,14 +104,14 @@ Keep MTGA Coach Open open beside MTG Arena while you play Constructed or Limited
 
 ## Step 5 — Try MTGA Coach Pro Free for 7 Days (No Patreon Required)
 
-Local models via Ollama / oMLX work completely free on your own hardware. Whenever you want zero local setup, our **hosted 31B Magic model**, and the **full Pro desktop edition**:
+Local models via Ollama / oMLX work completely free on your own hardware. Whenever you want zero local setup, our **hosted Magic AI engine**, and the **full Pro desktop edition**:
 
 > **Start a free 7-day Pro trial at [mtgacoach.com/trial](https://mtgacoach.com/trial) — no Patreon account or payment card required — and download MTGA Coach Pro immediately.**
 
 ![Optional Hosted Magic Model & Pro upgrade](docs/images/04-patreon-upgrade.png)
 
 1. Verify your email at **[mtgacoach.com/trial](https://mtgacoach.com/trial)** to get a 7-day `sk-` trial key and direct **MTGA Coach Pro** installer (or subscribe anytime at [mtgacoach.com/subscribe](https://mtgacoach.com/subscribe)).
-2. Install **MTGA Coach Pro** for the complete Pro desktop suite — or paste your `sk-` key into **Model & Voice → Optional Upgrade** inside MTGA Coach Open to test the hosted 31B Magic model in read-only mode.
+2. Install **MTGA Coach Pro** for the complete Pro desktop suite — or paste your `sk-` key into **Model & Voice → Optional Upgrade** inside MTGA Coach Open to test the hosted Magic AI engine in read-only mode.
 
 ---
 
