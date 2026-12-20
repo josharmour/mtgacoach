@@ -462,6 +462,22 @@ def _handle_decision_message(game_state: "GameState", msg_type: str, msg: dict) 
         }
         if attack_request_needs_validation(req):
             game_state.decision_context["attack_declaration_needs_validation"] = True
+            # Arena can serialize the cost as a single empty message. Preserve
+            # its provenance separately from the conservative declaration flag.
+            request_id = [msg.get("gameStateId"), msg.get("msgId")]
+            if (
+                isinstance(req, dict)
+                and req.get("manaCost") == [{}]
+                and req.get("canSubmitAttackers") is True
+                and req.get("qualifiedAttackers")
+                and req["qualifiedAttackers"] == req.get("attackers")
+                and all(type(i) is int and i > 0 for i in request_id)
+                and not attack_request_needs_validation({**req, "manaCost": []})
+            ):
+                game_state.decision_context["empty_attack_cost_request"] = {
+                    "id": request_id,
+                    "attackers": legal_attackers,
+                }
         return False
 
     elif msg_type == "GREMessageType_DeclareBlockersReq":
