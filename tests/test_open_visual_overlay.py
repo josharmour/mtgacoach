@@ -1213,7 +1213,8 @@ def test_main_window_overlay_toggle_button_two_way_sync_and_tooltips(monkeypatch
     win_mac = MainWindow()
     assert "F8" in win_mac.overlay_btn.toolTip()
     assert "Cmd+Shift+O" in win_mac.overlay_btn.toolTip()
-    assert "5.0.0-alpha.1" in win_mac.windowTitle()
+    assert "5.0.0" in win_mac.windowTitle()
+    assert "alpha" not in win_mac.windowTitle().lower()
     win_mac.close()
 
     monkeypatch.setattr("arenamcp.desktop.main_window.sys.platform", "win32")
@@ -1360,15 +1361,18 @@ def _load_script_module(rel_path: str, module_name: str):
 def test_open_5_0_0_alpha_versioning_and_wheel_pep440_equivalence(tmp_path: Path) -> None:
     import arenamcp
 
-    assert arenamcp.__version__ == "5.0.0-alpha.1"
+    assert arenamcp.__version__ == "5.0.0"
 
     release_version = _load_script_module("scripts/release_version.py", "open_release_version")
     set_build_version = _load_script_module("scripts/set_build_version.py", "open_set_build_version")
     packager = _load_script_module("installer/velopack/package.py", "open_velopack_package")
 
-    # release_version.master_version
+    # release_version.master_version (alpha for historical runs < 36, GA 5.0.x from run 36+)
     assert release_version.master_version(1) == "5.0.0-alpha.1"
-    assert release_version.master_version(42) == "5.0.0-alpha.42"
+    assert release_version.master_version(35) == "5.0.0-alpha.35"
+    assert release_version.master_version(36) == "5.0.0"
+    assert release_version.master_version(37) == "5.0.1"
+    assert release_version.master_version(42) == "5.0.6"
     with pytest.raises(ValueError):
         release_version.master_version(0)
     with pytest.raises(ValueError):
@@ -1438,6 +1442,9 @@ def test_open_5_0_0_alpha_versioning_and_wheel_pep440_equivalence(tmp_path: Path
 
     whl_beta = _make_wheel("arenamcp-5.0.0b2-py3-none-any.whl", "5.0.0b2", "5.0.0b2")
     packager.verify_wheel_version(whl_beta, "5.0.0-beta.2")
+
+    whl_ga = _make_wheel("arenamcp-5.0.0-py3-none-any.whl", "5.0.0", "5.0.0")
+    packager.verify_wheel_version(whl_ga, "5.0.0")
 
     with pytest.raises(RuntimeError, match="differ"):
         packager.verify_wheel_version(whl_pep440, "5.0.0-alpha.2")

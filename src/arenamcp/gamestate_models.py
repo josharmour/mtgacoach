@@ -289,10 +289,12 @@ class Player:
     # Player-targeted abilities granted by GRE AnnotationType_AddAbility
     # (e.g. grpId 266 = Protection from Everything).
     ability_grp_ids: list[int] = field(default_factory=list)
+    # PlayerInfo.mulliganCount from GRE GameStateMessage / MulliganReq (None until observed).
+    mulligan_count: int | None = None
 
     def to_dict(self) -> dict:
         ability_grp_ids = sorted(self.ability_grp_ids)
-        return {
+        result = {
             "seat_id": self.seat_id,
             "life_total": self.life_total,
             "life_gained_this_turn": self.life_gained_this_turn,
@@ -309,6 +311,9 @@ class Player:
                 PROTECTION_FROM_EVERYTHING_ABILITY_GRP_IDS.intersection(ability_grp_ids)
             ),
         }
+        if self.mulligan_count is not None:
+            result["mulligan_count"] = self.mulligan_count
+        return result
 
 
 @dataclass

@@ -974,6 +974,7 @@ class OpenCoachSession:
         if triggers:
             primary = self._pick_primary_trigger(triggers)
             pending_norm = self._normalize_match_decision(pending)
+            mull_sig = self._mulligan_signature(coach_snap)
             tkey = (
                 coach_snap.get("match_id"),
                 coach_snap.get("game_number"),
@@ -983,6 +984,7 @@ class OpenCoachSession:
                 curr_step,
                 pending_norm,
                 primary,
+                mull_sig,
             )
             # In Step_DeclareBlock / Step_DeclareAttack, Arena often emits back-to-back GRE
             # chunks that switch the trigger label between combat_blockers / combat_attackers,
@@ -3302,6 +3304,25 @@ class OpenCoachSession:
         return raw
 
     @staticmethod
+    def _mulligan_signature(coach_snap: dict[str, Any]) -> tuple[Any, ...] | None:
+        pending_norm = OpenCoachSession._normalize_match_decision(coach_snap.get("pending_decision"))
+        if pending_norm not in ("Mulligan", "Mulligan Bottom"):
+            return None
+        from arenamcp.mulligan_policy import mulligans_from_state
+
+        hand_keys: list[tuple[int, int, str]] = []
+        for card in coach_snap.get("hand") or []:
+            if not isinstance(card, dict):
+                continue
+            iid = int(card.get("instance_id") or 0)
+            if iid > 0:
+                hand_keys.append((iid, 0, ""))
+            else:
+                hand_keys.append((0, int(card.get("grp_id") or 0), str(card.get("name") or "")))
+        hand_keys.sort()
+        return (mulligans_from_state(coach_snap), tuple(hand_keys))
+
+    @staticmethod
     def _decision_window(coach_snap: dict[str, Any]) -> tuple[Any, ...]:
         turn = coach_snap.get("turn") or {}
         return (
@@ -3311,6 +3332,7 @@ class OpenCoachSession:
             str(turn.get("phase") or ""),
             str(turn.get("step") or ""),
             OpenCoachSession._normalize_match_decision(coach_snap.get("pending_decision")),
+            OpenCoachSession._mulligan_signature(coach_snap),
         )
 
     @staticmethod
@@ -3329,14 +3351,18 @@ class OpenCoachSession:
         before_window: tuple[Any, ...],
         live_snap: dict[str, Any],
     ) -> bool:
-        b_match, b_game, b_turn, b_phase, b_step, b_dec = before_window
-        a_match, a_game, a_turn, a_phase, a_step, a_dec = cls._decision_window(live_snap)
+        if len(before_window) >= 7:
+            b_match, b_game, b_turn, b_phase, b_step, b_dec, b_mull = before_window[:7]
+        else:
+            b_match, b_game, b_turn, b_phase, b_step, b_dec = before_window[:6]
+            b_mull = None
+        a_match, a_game, a_turn, a_phase, a_step, a_dec, a_mull = cls._decision_window(live_snap)
         if live_snap.get("last_game_result") and not a_dec:
             return True
         if (a_match, a_game, a_turn, a_phase, a_step) != (b_match, b_game, b_turn, b_phase, b_step):
             return True
         if b_dec:
-            return a_dec != b_dec
+            return a_dec != b_dec or a_mull != b_mull
         if a_dec and not cls._is_same_combat_step_decision(a_step, a_dec):
             return True
         return False

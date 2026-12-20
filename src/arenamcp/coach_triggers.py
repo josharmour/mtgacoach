@@ -241,17 +241,28 @@ class GameStateTrigger:
             # 1. Hand wasn't populated yet (SubmitDeckReq before GameState)
             # 2. Player chose to mulligan → new hand dealt (same decision
             #    label "Mulligan" but different hand contents/count)
+            # 3. MulliganReq incremented mulligan_count after hand already arrived
             prev_hand = prev_state.get("hand", [])
             curr_hand = curr_state.get("hand", [])
-            prev_hand_ids = {c.get("instance_id") for c in prev_hand}
-            curr_hand_ids = {c.get("instance_id") for c in curr_hand}
+            prev_hand_ids = {
+                int(c["instance_id"]) if c.get("instance_id") else (c.get("grp_id"), c.get("name"))
+                for c in prev_hand
+            }
+            curr_hand_ids = {
+                int(c["instance_id"]) if c.get("instance_id") else (c.get("grp_id"), c.get("name"))
+                for c in curr_hand
+            }
             hand_changed = curr_hand_ids != prev_hand_ids
-            if curr_hand and (not prev_hand or hand_changed):
-                logger.info(
-                    f"Re-triggering Mulligan decision "
-                    f"(hand {'appeared' if not prev_hand else 'changed'}: "
-                    f"{len(curr_hand)} cards)"
+            from arenamcp.mulligan_policy import mulligans_from_state
+
+            prev_mull = mulligans_from_state(prev_state)
+            curr_mull = mulligans_from_state(curr_state)
+            mull_changed = curr_mull is not None and curr_mull != prev_mull
+            if curr_hand and (not prev_hand or hand_changed or mull_changed):
+                reason = (
+                    "appeared" if not prev_hand else ("changed" if hand_changed else f"count={curr_mull}")
                 )
+                logger.info(f"Re-triggering Mulligan decision (hand {reason}: {len(curr_hand)} cards)")
                 triggers.append("decision_required")
 
         # Combat phase detection - use pending steps to catch fast combat phases

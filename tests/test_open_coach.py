@@ -2734,3 +2734,221 @@ def test_local_client_thinking_budget_and_brawl_deck_trimming() -> None:
         release_pass2.set()
         server.shutdown()
         server.server_close()
+
+
+def test_second_and_third_mulligan_refire_cancel_stale_and_dedup() -> None:
+    """Clicking Mulligan fires advice for Mulligan #2/#3 with exact mulligan_count, cancels stale #1, and deduplicates."""
+    import time
+
+    from arenamcp.mulligan_policy import mulligans_from_state
+    from arenamcp.open_coach import OpenCoachSession, build_coach_snapshot
+
+    sess = OpenCoachSession()
+    m1_started = threading.Event()
+    m1_release = threading.Event()
+    fired: list[tuple[str | None, str | None, int | None, list[int]]] = []
+    fired_lock = threading.Lock()
+    cancel_events: list[threading.Event] = []
+
+    def _capture_req(*, force: bool = False, trigger: str | None = None, threat=None) -> str:
+        snap = build_coach_snapshot(sess.game_state)
+        entry = (
+            trigger,
+            snap.get("pending_decision"),
+            mulligans_from_state(snap),
+            [int(c.get("instance_id") or 0) for c in (snap.get("hand") or [])],
+        )
+        with fired_lock:
+            idx = len(fired)
+            fired.append(entry)
+        if idx == 0:
+            # Simulate Mulligan #1 advice still in-flight when user clicks Mulligan
+            ev = threading.Event()
+            with sess._lock:
+                sess._active_advice_window = sess._decision_window(snap)
+                sess._active_advice_cancel = ev
+            cancel_events.append(ev)
+            m1_started.set()
+            m1_release.wait(timeout=3.0)
+        return "Keep."
+
+    sess.request_advice = _capture_req  # type: ignore[method-assign]
+
+    def _emit_gre(messages: list[dict]) -> None:
+        payload = {"greToClientEvent": {"greToClientMessages": messages}}
+        sess._on_log_chunk("[UnityCrossThreadLogger]GreToClientEvent\n" + json.dumps(payload) + "\n")
+
+    def _wait_fired(expected: int) -> None:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with fired_lock:
+                if len(fired) >= expected:
+                    return
+            time.sleep(0.01)
+
+    # 1. Opening hand (Mulligan #1, mulliganCount omitted -> 0)
+    _emit_gre(
+        [
+            {
+                "type": "GREMessageType_GameStateMessage",
+                "systemSeatIds": [1],
+                "gameStateMessage": {
+                    "gameStateId": 2,
+                    "gameInfo": {"matchID": "mull-test-1", "gameNumber": 1},
+                    "players": [
+                        {"systemSeatNumber": 1, "lifeTotal": 20},
+                        {"systemSeatNumber": 2, "lifeTotal": 20},
+                    ],
+                    "zones": [
+                        {
+                            "zoneId": 31,
+                            "type": "ZoneType_Hand",
+                            "ownerSeatId": 1,
+                            "objectInstanceIds": [165, 164],
+                        }
+                    ],
+                    "gameObjects": [
+                        {"instanceId": 165, "grpId": 80001, "zoneId": 31, "ownerSeatId": 1},
+                        {"instanceId": 164, "grpId": 80002, "zoneId": 31, "ownerSeatId": 1},
+                    ],
+                },
+            },
+            {
+                "type": "GREMessageType_MulliganReq",
+                "systemSeatIds": [1],
+                "mulliganReq": {"mulliganType": "MulliganType_London"},
+            },
+        ]
+    )
+    assert m1_started.wait(timeout=2.0), "Mulligan #1 advice did not fire"
+
+    # 2. Opposite control: benign GRE update during Mulligan #1 (same hand & mull=0)
+    #    must NOT cancel in-flight Mulligan #1 or fire a duplicate trigger.
+    _emit_gre(
+        [
+            {
+                "type": "GREMessageType_GameStateMessage",
+                "systemSeatIds": [1],
+                "gameStateMessage": {
+                    "gameStateId": 3,
+                    "players": [{"systemSeatNumber": 2, "lifeTotal": 20}],
+                },
+            }
+        ]
+    )
+    time.sleep(0.05)
+    assert not cancel_events[0].is_set()
+    with fired_lock:
+        assert len(fired) == 1
+
+    # 3. Player clicks Mulligan -> Arena sends new hand [285, 284] + players[].mulliganCount=1 + PromptReq
+    #    BEFORE MulliganReq arrives. Must cancel stale Mulligan #1 AND fire Mulligan #2 with mull=1!
+    _emit_gre(
+        [
+            {
+                "type": "GREMessageType_GameStateMessage",
+                "systemSeatIds": [1],
+                "gameStateMessage": {
+                    "gameStateId": 4,
+                    "players": [{"systemSeatNumber": 1, "lifeTotal": 20, "mulliganCount": 1}],
+                    "zones": [
+                        {
+                            "zoneId": 31,
+                            "type": "ZoneType_Hand",
+                            "ownerSeatId": 1,
+                            "objectInstanceIds": [285, 284],
+                        }
+                    ],
+                    "gameObjects": [
+                        {"instanceId": 285, "grpId": 80003, "zoneId": 31, "ownerSeatId": 1},
+                        {"instanceId": 284, "grpId": 80004, "zoneId": 31, "ownerSeatId": 1},
+                    ],
+                },
+            },
+            {
+                "type": "GREMessageType_PromptReq",
+                "systemSeatIds": [1],
+                "promptReq": {"prompt": {"text": "Waiting for opponent"}},
+            },
+        ]
+    )
+    m1_release.set()
+    assert cancel_events[0].is_set(), "Mulligan #2 must cancel stale in-flight Mulligan #1 advice"
+    _wait_fired(2)
+
+    # 4. Opposite control: MulliganReq(mulliganCount=1) arriving ~300ms later for the exact same
+    #    [285, 284] hand must deduplicate cleanly (NO duplicate Mulligan #2 trigger!).
+    _emit_gre(
+        [
+            {
+                "type": "GREMessageType_MulliganReq",
+                "systemSeatIds": [1],
+                "mulliganReq": {"mulliganType": "MulliganType_London", "mulliganCount": 1},
+            }
+        ]
+    )
+    time.sleep(0.05)
+    with fired_lock:
+        assert len(fired) == 2
+
+    # 5. Player clicks Mulligan a 2nd time (mulligan to 5): new hand [385, 384] with omitted
+    #    players[].mulliganCount first, then MulliganReq(mulliganCount=2) -> must fire for new hand
+    #    and re-fire when mulliganCount increments from 1 -> 2.
+    _emit_gre(
+        [
+            {
+                "type": "GREMessageType_GameStateMessage",
+                "systemSeatIds": [1],
+                "gameStateMessage": {
+                    "gameStateId": 5,
+                    "zones": [
+                        {
+                            "zoneId": 31,
+                            "type": "ZoneType_Hand",
+                            "ownerSeatId": 1,
+                            "objectInstanceIds": [385, 384],
+                        }
+                    ],
+                    "gameObjects": [
+                        {"instanceId": 385, "grpId": 80005, "zoneId": 31, "ownerSeatId": 1},
+                        {"instanceId": 384, "grpId": 80006, "zoneId": 31, "ownerSeatId": 1},
+                    ],
+                },
+            }
+        ]
+    )
+    _wait_fired(3)
+    _emit_gre(
+        [
+            {
+                "type": "GREMessageType_MulliganReq",
+                "systemSeatIds": [1],
+                "mulliganReq": {"mulliganType": "MulliganType_London", "mulliganCount": 2},
+            }
+        ]
+    )
+    _wait_fired(4)
+
+    # 6. Player clicks Keep -> GroupReq(GroupingContext_LondonMulligan) fires Mulligan Bottom with mull=2
+    _emit_gre(
+        [
+            {
+                "type": "GREMessageType_GroupReq",
+                "systemSeatIds": [1],
+                "groupReq": {
+                    "instanceIds": [385, 384],
+                    "context": "GroupingContext_LondonMulligan",
+                },
+            }
+        ]
+    )
+    _wait_fired(5)
+
+    with fired_lock:
+        assert fired == [
+            ("decision_required", "Mulligan", 0, [165, 164]),
+            ("decision_required", "Mulligan", 1, [285, 284]),
+            ("decision_required", "Mulligan", 1, [385, 384]),
+            ("decision_required", "Mulligan", 2, [385, 384]),
+            ("decision_required", "Mulligan Bottom", 2, [385, 384]),
+        ]

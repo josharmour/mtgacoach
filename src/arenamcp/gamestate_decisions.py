@@ -283,8 +283,12 @@ def _handle_decision_message(game_state: "GameState", msg_type: str, msg: dict) 
             # without the macOS bridge's player MulliganCount, and the
             # deterministic mulligan policy needs it to know the keep size.
             mulligan_req = msg.get("mulliganReq") or {}
-            count = _coerce_int(mulligan_req.get("mulliganCount", 0), 0)
-            game_state.decision_context["mulligan_count"] = max(0, count)
+            count = max(0, _coerce_int(mulligan_req.get("mulliganCount", 0), 0))
+            game_state.decision_context["mulligan_count"] = count
+            if game_state.local_seat_id is not None:
+                local_player = game_state.players.get(game_state.local_seat_id)
+                if local_player is not None:
+                    local_player.mulligan_count = count
             free_count = _coerce_int(mulligan_req.get("freeMulliganCount", 0), 0)
             if free_count > 0:
                 game_state.decision_context["free_mulligan_count"] = free_count

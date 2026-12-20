@@ -10,10 +10,16 @@ from pathlib import Path
 PLATFORMS = ("osx-arm64", "win-x64", "linux-x64")
 
 
+# Run #36 graduates MTGA Coach Open out of alpha to official 5.0.0 (run 37 -> 5.0.1, ...).
+_GA_BASE_RUN = 36
+
+
 def master_version(run_number: int) -> str:
     if run_number < 1:
         raise ValueError("The release run number must be positive")
-    return f"5.0.0-alpha.{run_number}"
+    if run_number < _GA_BASE_RUN:
+        return f"5.0.0-alpha.{run_number}"
+    return f"5.0.{run_number - _GA_BASE_RUN}"
 
 
 def tag_version(tag: str) -> str:

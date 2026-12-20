@@ -1133,6 +1133,7 @@ class GameState(_GameStateAnnotationsMixin):
                         if isinstance(mana_pool_raw, dict)
                         else {}
                     )
+                    raw_mull = _coerce_optional_int(player_data.get("mulligan_count"))
                     self.players[seat_id] = Player(
                         seat_id=seat_id,
                         life_total=_coerce_int(player_data.get("life_total", 20), 20),
@@ -1156,6 +1157,7 @@ class GameState(_GameStateAnnotationsMixin):
                                 if _coerce_int(item, 0) > 0
                             }
                         ),
+                        mulligan_count=max(0, raw_mull) if raw_mull is not None else None,
                     )
 
                 self.game_objects = {}
@@ -4053,6 +4055,18 @@ class GameState(_GameStateAnnotationsMixin):
         else:
             controller_seat_id = None
 
+        if "mulliganCount" in player_data:
+            parsed_mull = _coerce_optional_int(player_data["mulliganCount"])
+            mulligan_count = (
+                max(0, parsed_mull)
+                if parsed_mull is not None
+                else (existing.mulligan_count if existing else None)
+            )
+        elif existing:
+            mulligan_count = existing.mulligan_count
+        else:
+            mulligan_count = None
+
         player = Player(
             seat_id=seat_id,
             life_total=life_total,
@@ -4066,6 +4080,7 @@ class GameState(_GameStateAnnotationsMixin):
             counters=dict(existing.counters) if existing else {},
             has_enduring_story=existing.has_enduring_story if existing else None,
             ability_grp_ids=list(existing.ability_grp_ids) if existing else [],
+            mulligan_count=mulligan_count,
         )
 
         self.players[seat_id] = player
