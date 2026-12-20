@@ -4,7 +4,7 @@
 
 It passively tails Arena's local `Player.log` — never touching game memory or sending inputs — and pairs deterministic combat math, line-search evaluation, Oracle-grounded deck playbooks, and 17Lands draft stats with **your choice of local open models** (**Qwen, Gemma, Llama, DeepSeek, Mistral**) through **Ollama** or **oMLX** and local **Kokoro TTS** speech. Swap models anytime to benchmark how different local LLMs reason on live Magic boards while getting spoken coaching to sharpen your play.
 
-[Start 7-Day Pro Trial (No Patreon)](https://mtgacoach.com/trial) · [Download Open Edition](https://github.com/josharmour/mtgacoach/releases/tag/coach-open-feed) · [Meta Tier Lists](https://mtgacoach.com/meta) · [Installation Guide](INSTALL.md) · [mtgacoach.com](https://mtgacoach.com)
+[Start 7-Day Pro Trial (No Patreon)](https://mtgacoach.com/trial) · [Download Open Edition](https://github.com/josharmour/mtgacoach/releases/tag/coach-open-feed) · [Join Discord](https://discord.gg/aGsm5VSYTH) · [Meta Tier Lists](https://mtgacoach.com/meta) · [Installation Guide](INSTALL.md) · [mtgacoach.com](https://mtgacoach.com)
 
 ---
 
@@ -118,6 +118,7 @@ Local models via Ollama / oMLX work completely free on your own hardware. Whenev
 ## Links & Resources
 
 - **Website:** [mtgacoach.com](https://mtgacoach.com)
+- **Community Discord (Open to Everyone):** [discord.gg/aGsm5VSYTH](https://discord.gg/aGsm5VSYTH)
 - **7-Day Free Pro Trial:** [mtgacoach.com/trial](https://mtgacoach.com/trial)
 - **Live Meta Tier Lists:** [mtgacoach.com/meta](https://mtgacoach.com/meta)
 - **Community Leaderboard:** [mtgacoach.com/leaderboard](https://mtgacoach.com/leaderboard)
