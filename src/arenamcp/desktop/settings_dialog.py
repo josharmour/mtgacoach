@@ -1,4 +1,4 @@
-"""Model, coaching, Kokoro voice, and optional Patreon Pro upgrade settings dialog."""
+"""Model, coaching, Kokoro voice, and optional MTGA Coach Pro trial / upgrade settings dialog."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from arenamcp.llm_backend import list_ollama_models
 from arenamcp.settings import get_settings
 from arenamcp.subscription import (
     SUBSCRIBE_URL,
+    TRIAL_URL,
     check_subscription,
     download_pro_installer,
     launch_installer,
@@ -62,7 +63,7 @@ class _ProDownloadWorker(QThread):
 
 
 class SettingsDialog(QDialog):
-    """Configure local Ollama/oMLX, coaching style, Kokoro voice, or Patreon custom model."""
+    """Configure local Ollama/oMLX, coaching style, Kokoro voice, or MTGA Coach Pro hosted engine."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -92,7 +93,7 @@ class SettingsDialog(QDialog):
         self.rb_ollama = QRadioButton(
             "Local Ollama / oMLX / llama.cpp (Free, Private — Runs on Your Machine)"
         )
-        self.rb_patreon = QRadioButton("MTGA Coach Custom Fine-Tuned Magic Model (Patreon)")
+        self.rb_patreon = QRadioButton("MTGA Coach Pro — Hosted Magic AI Engine (Free 7-Day Trial / Patreon)")
         prov_layout.addWidget(self.rb_ollama)
         prov_layout.addWidget(self.rb_patreon)
         root.addWidget(prov_box)
@@ -128,7 +129,7 @@ class SettingsDialog(QDialog):
         coach_form.addRow("Advice Style:", self.advice_style)
 
         self.prompt_profile = QComboBox()
-        self.prompt_profile.addItem("Auto (Compact for Ollama, Full for Patreon)", "auto")
+        self.prompt_profile.addItem("Auto (Compact for Local, Full for Hosted Pro)", "auto")
         self.prompt_profile.addItem("Compact (Faster local models)", "compact")
         self.prompt_profile.addItem("Full (Maximum context)", "full")
         coach_form.addRow("Context Profile:", self.prompt_profile)
@@ -170,12 +171,13 @@ class SettingsDialog(QDialog):
         )
         root.addWidget(self.overlay_settings)
 
-        # Optional Patreon custom model + Pro upgrade section
-        patreon_box = QGroupBox("Optional Upgrade: Custom Fine-Tuned Magic Model (Patreon)")
+        # Optional MTGA Coach Pro trial / upgrade section
+        patreon_box = QGroupBox("Optional Upgrade: MTGA Coach Pro (Free 7-Day Trial)")
         patreon_layout = QVBoxLayout(patreon_box)
         note = QLabel(
-            "Get access to a custom fine-tuned Magic model with significantly higher quality advice "
-            "than open models alone. Subscribe on Patreon, paste your sk- license key below, and click Verify Key."
+            "Skip local GPU setup with our hosted Magic AI engine, synced deck playbooks, "
+            "and hands-free Voice Copilot. Start a free 7-day email trial (no card or Patreon needed), "
+            "paste your sk- license key below, and click Verify Key."
         )
         note.setWordWrap(True)
         note.setProperty("role", "muted")
@@ -196,7 +198,11 @@ class SettingsDialog(QDialog):
         patreon_layout.addWidget(self.patreon_status)
 
         upgrade_row = QHBoxLayout()
-        sub_link = QPushButton("Subscribe on Patreon…")
+        trial_link = QPushButton("Start Free 7-Day Trial…")
+        trial_link.setProperty("variant", "primary")
+        trial_link.clicked.connect(lambda: webbrowser.open(TRIAL_URL))
+        upgrade_row.addWidget(trial_link)
+        sub_link = QPushButton("Patreon…")
         sub_link.clicked.connect(lambda: webbrowser.open(SUBSCRIBE_URL))
         upgrade_row.addWidget(sub_link)
         self.install_pro_btn = QPushButton("Download && Install Pro Edition…")
@@ -278,13 +284,13 @@ class SettingsDialog(QDialog):
     def _verify_patreon_key(self) -> None:
         key = self.license_key.text().strip()
         if not key:
-            self.patreon_status.setText("Enter your Patreon sk- license key first.")
+            self.patreon_status.setText("Enter your Pro trial or Patreon sk- license key first.")
             self.install_pro_btn.setVisible(False)
             return
         st = check_subscription(key)
         if st.pro_access:
             self.patreon_status.setText(
-                "Active Patron key verified! You can use the custom MTGA model or install MTGA Coach Pro."
+                "Active Pro key verified! You can use the hosted Magic AI engine or install MTGA Coach Pro."
             )
             self.install_pro_btn.setVisible(True)
             self.rb_patreon.setChecked(True)

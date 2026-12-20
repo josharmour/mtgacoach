@@ -10,6 +10,7 @@ Connects MTG Arena's local ``Player.log`` to the full Shared Coaching Core:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -95,7 +96,7 @@ _TRIGGER_PRIORITY: tuple[str, ...] = (
 )
 
 _MISSING_PATREON_KEY_MSG = (
-    "Enter your Patreon license key in Model & Voice Settings "
+    "Enter your Pro trial or Patreon license key in Model & Voice Settings "
     "(or switch to Local Ollama) to enable AI coaching."
 )
 
@@ -544,6 +545,10 @@ class OpenCoachSession:
             active_cancel = self._active_advice_cancel
         if active_cancel is not None:
             active_cancel.set()
+        if hasattr(self._backend, "abort_all"):
+            self._backend.abort_all()
+        elif hasattr(self._backend, "abort_tactical"):
+            self._backend.abort_tactical()
         self._clear_limited_build_state()
         self._clear_sideboard_overlay_state()
         self._clear_overlay()
@@ -795,6 +800,8 @@ class OpenCoachSession:
                 self.coach._game_plan_mgr.reset()
         if active_cancel is not None:
             active_cancel.set()
+        if hasattr(self._backend, "abort_tactical"):
+            self._backend.abort_tactical()
         self._clear_sideboard_overlay_state()
         self._clear_overlay(only_modes=("match", "deckbuild"))
 
@@ -823,6 +830,8 @@ class OpenCoachSession:
         if active_win is not None and active_cancel is not None and not active_cancel.is_set():
             if self._is_advice_window_stale(active_win, coach_snap):
                 active_cancel.set()
+                if hasattr(self._backend, "abort_tactical"):
+                    self._backend.abort_tactical()
 
         is_sideboard = self._is_sideboard_decision(coach_snap)
 
@@ -1131,6 +1140,8 @@ class OpenCoachSession:
     def _maybe_refresh_game_plan(self, coach_snap: dict[str, Any]) -> None:
         if self._missing_patreon_key_message() is not None:
             return
+        if hasattr(self._backend, "is_foreground_busy") and self._backend.is_foreground_busy():
+            return
         try:
             if not get_settings().get("auto_game_plan", True):
                 return
@@ -1256,26 +1267,35 @@ class OpenCoachSession:
                 is_first_pass = False
 
                 before_window = self._decision_window(coach_snap)
+                backend = self._backend
                 cancel_ev: threading.Event | None = None
                 if not current_forced:
                     cancel_ev = threading.Event()
                     with self._lock:
                         self._active_advice_window = before_window
                         self._active_advice_cancel = cancel_ev
-                    if hasattr(self._backend, "set_tactical_cancel_event"):
-                        self._backend.set_tactical_cancel_event(cancel_ev)
+                    if hasattr(backend, "set_tactical_cancel_event"):
+                        backend.set_tactical_cancel_event(cancel_ev)
 
                 started = time.perf_counter()
+                fg_ctx = (
+                    backend.foreground_priority()
+                    if hasattr(backend, "foreground_priority")
+                    else contextlib.nullcontext()
+                )
                 try:
                     self._apply_settings_to_coach()
+                    model_label = getattr(backend, "model", "") or "model"
+                    self._emit_status(f"Thinking ({model_label})…")
                     style = getattr(self.coach, "advice_style", "quick")
-                    advice = self.coach.get_advice(
-                        coach_snap,
-                        trigger=current_trigger,
-                        style=style,
-                        threat=current_threat,
-                        narration_mode="advisor",
-                    )
+                    with fg_ctx:
+                        advice = self.coach.get_advice(
+                            coach_snap,
+                            trigger=current_trigger,
+                            style=style,
+                            threat=current_threat,
+                            narration_mode="advisor",
+                        )
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
                     clean = str(advice or "").strip().removeprefix(LOCAL_FALLBACK_PREFIX).strip()
 
@@ -1304,6 +1324,7 @@ class OpenCoachSession:
                         if clean and not is_backend_error_text(clean):
                             self._emit_advice(clean)
                             self._emit_match_overlay(coach_snap, clean)
+                            self._emit_status(f"Ready ({elapsed_ms / 1000:.1f}s)")
                         elif clean:
                             self._emit_status(clean)
                         last_clean = clean
@@ -1329,8 +1350,8 @@ class OpenCoachSession:
                             if self._active_advice_cancel is cancel_ev:
                                 self._active_advice_cancel = None
                                 self._active_advice_window = None
-                        if hasattr(self._backend, "set_tactical_cancel_event"):
-                            self._backend.set_tactical_cancel_event(None)
+                        if hasattr(backend, "set_tactical_cancel_event"):
+                            backend.set_tactical_cancel_event(None)
 
                 with self._lock:
                     queued = self._pending_trigger
@@ -1361,15 +1382,24 @@ class OpenCoachSession:
         try:
             with self._advice_lock:
                 started = time.perf_counter()
+                backend = self._backend
+                fg_ctx = (
+                    backend.foreground_priority()
+                    if hasattr(backend, "foreground_priority")
+                    else contextlib.nullcontext()
+                )
                 try:
                     self._apply_settings_to_coach()
+                    model_label = getattr(backend, "model", "") or "model"
+                    self._emit_status(f"Thinking ({model_label})…")
                     style = getattr(self.coach, "advice_style", "quick")
-                    answer = self.coach.get_advice(
-                        coach_snap,
-                        question=q,
-                        style=style,
-                        narration_mode="advisor",
-                    )
+                    with fg_ctx:
+                        answer = self.coach.get_advice(
+                            coach_snap,
+                            question=q,
+                            style=style,
+                            narration_mode="advisor",
+                        )
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
                     clean = str(answer or "").strip()
                     self._record_llm_call(
@@ -1382,6 +1412,7 @@ class OpenCoachSession:
                     if clean and not is_backend_error_text(clean):
                         self._emit_advice(clean)
                         self._emit_match_overlay(coach_snap, clean)
+                        self._emit_status(f"Ready ({elapsed_ms / 1000:.1f}s)")
                     elif clean:
                         self._emit_status(clean)
                     return clean

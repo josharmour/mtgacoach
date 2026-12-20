@@ -1,14 +1,20 @@
-"""Local Ollama/oMLX and optional MTGA Coach Patreon custom-model backend."""
+"""Local Ollama/oMLX and optional MTGA Coach Pro hosted engine backend."""
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import json
 import logging
 import re
+import socket
+import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +47,152 @@ _CIRCUIT_OPEN_AFTER_FAILURES = 4
 _CIRCUIT_COOLDOWN_S = 30.0
 _BACKGROUND_BLOCK_AFTER_FAILURES = 2
 
+# Local single-slot (Ollama / oMLX / llama.cpp) safeguards:
+# - Keep thinking ON for strategic and tactical calls with enough max_tokens headroom
+#   so reasoning models like qwen3:8b do not truncate with empty content.
+# - Give live foreground calls priority and preempt in-flight background work via SSE abort.
+_LOCAL_TACTICAL_MIN_TOKENS = 2048
+_LOCAL_STRATEGIC_MIN_TOKENS = 4096
+_LOCAL_BG_COOLDOWN_S = 5.0
+_CANCELLED_BG_MSG = "[BACKEND ERROR] request cancelled (dropped)"
+_CANCELLED_FG_MSG = "[BACKEND ERROR] request cancelled"
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _RequestCancelledError(Exception):
+    """Internal sentinel raised when an in-flight local request is cancelled or preempted."""
+
+
+def _shutdown_socket(sock: Any) -> None:
+    """Forcefully unblock a live HTTP socket so single-slot local servers cancel generation."""
+    if sock is None:
+        return
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        if isinstance(sock, socket.socket):
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        else:
+            sock.shutdown(socket.SHUT_RDWR)
+
+
+def _parse_sse_or_json_response(
+    resp: Any,
+    *,
+    is_cancelled: Callable[[], bool],
+    deadline: float | None = None,
+    sock: Any = None,
+) -> dict[str, Any]:
+    """Read an OpenAI-compatible SSE stream (or plain JSON fallback) with per-chunk cancel & deadline checks."""
+
+    def _apply_deadline() -> None:
+        if deadline is None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("Streaming response exceeded request timeout")
+        if sock is not None:
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                sock.settimeout(max(0.1, remaining))
+
+    content_type = ""
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        with contextlib.suppress(Exception):
+            content_type = str(headers.get("Content-Type") or "").lower()
+
+    if "application/json" in content_type and "text/event-stream" not in content_type:
+        _apply_deadline()
+        raw = resp.read()
+        if is_cancelled():
+            raise _RequestCancelledError()
+        return json.loads(raw.decode("utf-8"))
+
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    finish_reason: str | None = None
+    buffered_json: list[bytes] = []
+    saw_sse = False
+    saw_done = False
+
+    while True:
+        if is_cancelled():
+            raise _RequestCancelledError()
+        _apply_deadline()
+        raw_line = resp.readline()
+        if is_cancelled():
+            raise _RequestCancelledError()
+        if not raw_line:
+            break
+
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+
+        if not saw_sse and stripped.startswith(b"{"):
+            buffered_json.append(raw_line)
+            _apply_deadline()
+            rest = resp.read()
+            if is_cancelled():
+                raise _RequestCancelledError()
+            if rest:
+                buffered_json.append(rest)
+            return json.loads(b"".join(buffered_json).decode("utf-8"))
+
+        if not stripped.startswith(b"data:"):
+            continue
+
+        saw_sse = True
+        data_bytes = stripped[5:].strip()
+        if data_bytes == b"[DONE]":
+            saw_done = True
+            break
+        try:
+            chunk = json.loads(data_bytes.decode("utf-8"))
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("error"):
+            raise RuntimeError(f"Model stream error: {chunk['error']}")
+
+        choices = chunk.get("choices") or []
+        if not choices or not isinstance(choices, list):
+            continue
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            continue
+        if choice.get("finish_reason"):
+            finish_reason = str(choice["finish_reason"])
+        delta = choice.get("delta")
+        if isinstance(delta, dict):
+            text = delta.get("content")
+            if text:
+                content_parts.append(str(text))
+            reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+            if reasoning:
+                reasoning_parts.append(str(reasoning))
+        else:
+            msg = choice.get("message")
+            if isinstance(msg, dict) and msg.get("content"):
+                content_parts.append(str(msg["content"]))
+
+    if is_cancelled():
+        raise _RequestCancelledError()
+    if saw_sse and not saw_done and not finish_reason and not content_parts:
+        raise RuntimeError("Incomplete model stream (connection closed before completion)")
+
+    message: dict[str, Any] = {"content": "".join(content_parts)}
+    if reasoning_parts:
+        message["reasoning"] = "".join(reasoning_parts)
+    return {
+        "choices": [
+            {
+                "finish_reason": finish_reason,
+                "message": message,
+            }
+        ]
+    }
+
 
 def strip_thinking_blocks(text: str) -> str:
     """Remove model thought tags (<think>...</think> and <|channel>thought...<channel|>)."""
@@ -66,7 +218,7 @@ def _is_hosted_gateway_url(base_url: str) -> bool:
 
 @dataclass
 class LLMBackend:
-    """OpenAI-compatible chat completions client for local Ollama/oMLX or Patreon hosted models."""
+    """OpenAI-compatible chat completions client for local Ollama/oMLX or MTGA Coach Pro hosted engine."""
 
     base_url: str
     model: str
@@ -75,6 +227,7 @@ class LLMBackend:
     timeout: float = 90.0
     prompt_profile: str = "local_compact"
     enable_thinking: bool = True
+    local_bg_cooldown_s: float = _LOCAL_BG_COOLDOWN_S
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _consecutive_failures: int = field(default=0, init=False, repr=False, compare=False)
     _circuit_open_until: float = field(default=0.0, init=False, repr=False, compare=False)
@@ -85,6 +238,14 @@ class LLMBackend:
     _active_tactical_cancel: threading.Event | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _slot_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _fg_inflight: int = field(default=0, init=False, repr=False, compare=False)
+    _fg_last_done: float = field(default=0.0, init=False, repr=False, compare=False)
+    _active_bg_events: set[threading.Event] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
+    _active_bg_sockets: set[Any] = field(default_factory=set, init=False, repr=False, compare=False)
+    _active_tactical_sockets: set[Any] = field(default_factory=set, init=False, repr=False, compare=False)
 
     @property
     def model_name(self) -> str:
@@ -101,6 +262,63 @@ class LLMBackend:
     @property
     def _is_online(self) -> bool:
         return _is_hosted_gateway_url(self.base_url) or self.provider_name.lower().startswith("mtga coach")
+
+    # ── Local single-slot foreground priority & cancellation helpers ──
+
+    def is_foreground_busy(self) -> bool:
+        """True when a local foreground call is running or recently finished (cooldown window)."""
+        if self._is_online:
+            return False
+        with self._slot_lock:
+            if self._fg_inflight > 0:
+                return True
+            if self._fg_last_done > 0.0 and self.local_bg_cooldown_s > 0.0:
+                return (time.monotonic() - self._fg_last_done) < self.local_bg_cooldown_s
+            return False
+
+    def _preempt_local_background(self) -> None:
+        """Abort any in-flight local background request so live tactical advice takes slot 0 immediately."""
+        if self._is_online:
+            return
+        with self._slot_lock:
+            for ev in self._active_bg_events:
+                ev.set()
+            socks = list(self._active_bg_sockets)
+        for sock in socks:
+            _shutdown_socket(sock)
+
+    def abort_tactical(self) -> None:
+        """Abort any in-flight cancellable local tactical HTTP socket when a turn/decision becomes stale."""
+        if self._is_online:
+            return
+        with self._slot_lock:
+            if self._active_tactical_cancel is not None:
+                self._active_tactical_cancel.set()
+            socks = list(self._active_tactical_sockets)
+        for sock in socks:
+            _shutdown_socket(sock)
+
+    def abort_all(self) -> None:
+        """Abort all in-flight local tactical and background sockets (used on clean shutdown)."""
+        self.abort_tactical()
+        self._preempt_local_background()
+
+    @contextlib.contextmanager
+    def foreground_priority(self) -> Iterator[None]:
+        """Reserve local single-slot priority for a live foreground coaching/Q&A call (re-entrant)."""
+        if self._is_online:
+            yield
+            return
+        with self._slot_lock:
+            self._fg_inflight += 1
+        self._preempt_local_background()
+        try:
+            yield
+        finally:
+            with self._slot_lock:
+                self._fg_inflight = max(0, self._fg_inflight - 1)
+                if self._fg_inflight == 0:
+                    self._fg_last_done = time.monotonic()
 
     # ── Circuit breaker health interface expected by Shared Core ──
 
@@ -193,12 +411,12 @@ class LLMBackend:
         if response_format is not None:
             payload["response_format"] = response_format
 
+        is_game_plan = call_class == _GAME_PLAN_CALL_CLASS
+        is_strategic = is_game_plan or (call_class in _STRATEGIC_CALL_CLASSES)
+
         if self._is_online:
             if call_class:
                 headers["X-MTGACoach-Call-Class"] = call_class
-
-            is_game_plan = call_class == _GAME_PLAN_CALL_CLASS
-            is_strategic = is_game_plan or (call_class in _STRATEGIC_CALL_CLASSES)
 
             # Strategic calls keep thinking ON and control latency with native token budgets.
             budget: int | None = None
@@ -241,8 +459,158 @@ class LLMBackend:
 
             if reasoning_effort is not None and not is_strategic:
                 payload["reasoning_effort"] = reasoning_effort
+        else:
+            # Local Ollama / oMLX / llama.cpp:
+            # - Keep thinking ON for all strategic and tactical calls with enough max_tokens headroom
+            #   so reasoning models (e.g. qwen3:8b) never truncate mid-thought with empty content.
+            # - Honor explicit enable_thinking=False only on non-strategic calls.
+            if enable_thinking is False and not is_strategic:
+                payload["reasoning_effort"] = "none"
+            elif is_strategic:
+                payload["max_tokens"] = max(effective_max, _LOCAL_STRATEGIC_MIN_TOKENS)
+            elif call_class:
+                payload["max_tokens"] = max(effective_max, _LOCAL_TACTICAL_MIN_TOKENS)
 
         return payload, headers
+
+    def _send_streaming_http(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        timeout_s: float,
+        is_background: bool,
+        cancel_events: tuple[threading.Event, ...],
+    ) -> dict[str, Any]:
+        """Execute a cancellable streaming HTTP request to a local OpenAI-compatible server."""
+
+        def _is_cancelled() -> bool:
+            return any(ev.is_set() for ev in cancel_events)
+
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+        stream_payload = dict(payload)
+        stream_payload["stream"] = True
+        stream_headers = dict(headers)
+        stream_headers["Connection"] = "close"
+        track_tactical_socket = (not is_background) and bool(cancel_events)
+
+        def _attempt(
+            scheme: str,
+            host: str,
+            port: int,
+            path: str,
+            body_dict: dict[str, Any],
+        ) -> tuple[int, str, dict[str, Any] | None]:
+            if _is_cancelled():
+                raise _RequestCancelledError()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(f"Request timed out after {timeout_s:.1f}s")
+
+            conn: http.client.HTTPConnection
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    host,
+                    port,
+                    timeout=max(0.1, remaining),
+                    context=ssl.create_default_context(),
+                )
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=max(0.1, remaining))
+
+            sock_set = (
+                self._active_bg_sockets
+                if is_background
+                else (self._active_tactical_sockets if track_tactical_socket else None)
+            )
+            registered_sock: Any = None
+            try:
+                conn.connect()
+                registered_sock = conn.sock
+                if registered_sock is not None:
+                    with self._slot_lock:
+                        if _is_cancelled() or (is_background and self._fg_inflight > 0):
+                            _shutdown_socket(registered_sock)
+                            registered_sock = None
+                            raise _RequestCancelledError()
+                        if sock_set is not None:
+                            sock_set.add(registered_sock)
+
+                body_bytes = json.dumps(body_dict).encode("utf-8")
+                conn.request("POST", path, body=body_bytes, headers=stream_headers)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError(f"Request timed out after {timeout_s:.1f}s")
+                if registered_sock is not None:
+                    with contextlib.suppress(OSError, ValueError, AttributeError):
+                        registered_sock.settimeout(max(0.1, remaining))
+
+                resp = conn.getresponse()
+                if _is_cancelled():
+                    raise _RequestCancelledError()
+                if resp.status < 200 or resp.status >= 300:
+                    err_body = resp.read(240).decode("utf-8", errors="ignore")
+                    return resp.status, err_body or resp.reason, None
+                data = _parse_sse_or_json_response(
+                    resp,
+                    is_cancelled=_is_cancelled,
+                    deadline=deadline,
+                    sock=registered_sock,
+                )
+                return resp.status, "", data
+            except _RequestCancelledError:
+                raise
+            except Exception as exc:
+                if _is_cancelled():
+                    raise _RequestCancelledError() from exc
+                raise
+            finally:
+                if registered_sock is not None and sock_set is not None:
+                    with self._slot_lock:
+                        sock_set.discard(registered_sock)
+                with contextlib.suppress(Exception):
+                    conn.close()
+
+        recorded_failure = False
+        try:
+            parsed = urllib.parse.urlparse(url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname or "localhost"
+            port = parsed.port or (443 if scheme == "https" else 80)
+            path = parsed.path or "/"
+            if parsed.query:
+                path = f"{path}?{parsed.query}"
+
+            status, err_body, data = _attempt(scheme, host, port, path, stream_payload)
+            if status == 400 and (
+                "response_format" in stream_payload or "reasoning_effort" in stream_payload
+            ):
+                retry_payload = {
+                    k: v
+                    for k, v in stream_payload.items()
+                    if k not in ("response_format", "reasoning_effort")
+                }
+                r_status, r_err, r_data = _attempt(scheme, host, port, path, retry_payload)
+                if 200 <= r_status < 300 and r_data is not None:
+                    return r_data
+                status, err_body = r_status, r_err
+            if status < 200 or status >= 300 or data is None:
+                err_msg = f"Model request failed ({status}): {err_body}"
+                self._record_failure(err_msg)
+                recorded_failure = True
+                raise RuntimeError(err_msg)
+            return data
+        except _RequestCancelledError:
+            raise
+        except RuntimeError as exc:
+            if not recorded_failure:
+                self._record_failure(str(exc))
+            raise
+        except Exception as exc:
+            err_msg = f"Could not reach {self.provider_name} at {self.base_url}: {exc}"
+            self._record_failure(err_msg)
+            raise RuntimeError(err_msg) from exc
 
     def _send_request(
         self,
@@ -250,8 +618,26 @@ class LLMBackend:
         headers: dict[str, str],
         *,
         timeout_s: float,
+        is_background: bool = False,
+        cancel_events: tuple[threading.Event, ...] = (),
+        use_streaming: bool = False,
     ) -> dict[str, Any]:
         url = f"{self.base_url.rstrip('/')}/chat/completions"
+        if (
+            use_streaming
+            and not self._is_online
+            and urllib.request.urlopen is _ORIG_URLOPEN
+            and url.lower().startswith(("http://", "https://"))
+        ):
+            return self._send_streaming_http(
+                url,
+                payload,
+                headers,
+                timeout_s=timeout_s,
+                is_background=is_background,
+                cancel_events=cancel_events,
+            )
+
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -263,9 +649,15 @@ class LLMBackend:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="ignore")[:240]
-            # Local OpenAI-compatible backends (older Ollama models) sometimes reject json_schema/json_object.
-            if exc.code == 400 and not self._is_online and "response_format" in payload:
-                retry_payload = {k: v for k, v in payload.items() if k != "response_format"}
+            # Local OpenAI-compatible backends (older Ollama models) sometimes reject optional keys.
+            if (
+                exc.code == 400
+                and not self._is_online
+                and ("response_format" in payload or "reasoning_effort" in payload)
+            ):
+                retry_payload = {
+                    k: v for k, v in payload.items() if k not in ("response_format", "reasoning_effort")
+                }
                 retry_req = urllib.request.Request(
                     url,
                     data=json.dumps(retry_payload).encode("utf-8"),
@@ -317,8 +709,9 @@ class LLMBackend:
         return self._extract_content(data, max_tokens=int(payload["max_tokens"]))
 
     def set_tactical_cancel_event(self, cancel_event: threading.Event | None) -> None:
-        """Attach or clear a cancellation event for an in-flight tactical ``coach.advice`` call."""
-        self._active_tactical_cancel = cancel_event
+        """Attach or clear a cancellation event for an in-flight tactical advice/mulligan call."""
+        with self._slot_lock:
+            self._active_tactical_cancel = cancel_event
 
     def complete(
         self,
@@ -340,14 +733,17 @@ class LLMBackend:
         **kwargs: Any,
     ) -> str:
         """Shared Core completion interface with call-class routing and thinking-budget support."""
-        del first_token_timeout_s, kwargs
+        del first_token_timeout_s
         effective_cancel = cancel_event
-        if effective_cancel is None and call_class == "coach.advice":
-            effective_cancel = self._active_tactical_cancel
+        if effective_cancel is None and call_class in ("coach.advice", "decision.mulligan"):
+            with self._slot_lock:
+                effective_cancel = self._active_tactical_cancel
         if effective_cancel is not None and effective_cancel.is_set():
-            return "[BACKEND ERROR] request cancelled"
+            return _CANCELLED_FG_MSG
 
-        is_background = bool(call_class and call_class.startswith("background."))
+        is_background = bool(call_class and call_class.startswith("background.")) or bool(
+            kwargs.get("background")
+        )
         if is_background and self.background_blocked():
             return "[BACKEND ERROR] model server unavailable (backend down; background call skipped)"
         if not self.available():
@@ -366,6 +762,9 @@ class LLMBackend:
                     raise
                 return f"[BACKEND ERROR] {exc}"
 
+        if is_background and not self._is_online and self.is_foreground_busy():
+            return _CANCELLED_BG_MSG
+
         effective_timeout = float(request_timeout_s) if request_timeout_s else self.timeout
         payload, headers = self._build_payload(
             system_prompt,
@@ -380,14 +779,30 @@ class LLMBackend:
             response_format=response_format,
         )
 
-        def _execute() -> str:
+        def _execute(preempt_ev: threading.Event | None = None) -> str:
             if effective_cancel is not None and effective_cancel.is_set():
-                return "[BACKEND ERROR] request cancelled"
+                return _CANCELLED_FG_MSG
+            if preempt_ev is not None and preempt_ev.is_set():
+                return _CANCELLED_BG_MSG
+            cancel_tuple = tuple(ev for ev in (effective_cancel, preempt_ev) if ev is not None)
             try:
-                data = self._send_request(payload, headers, timeout_s=effective_timeout)
+                data = self._send_request(
+                    payload,
+                    headers,
+                    timeout_s=effective_timeout,
+                    is_background=is_background,
+                    cancel_events=cancel_tuple,
+                    use_streaming=not self._is_online,
+                )
+                if preempt_ev is not None and preempt_ev.is_set():
+                    return _CANCELLED_BG_MSG
                 if effective_cancel is not None and effective_cancel.is_set():
-                    return "[BACKEND ERROR] request cancelled"
+                    return _CANCELLED_FG_MSG
                 return self._extract_content(data, max_tokens=int(payload["max_tokens"]))
+            except _RequestCancelledError:
+                if preempt_ev is not None and preempt_ev.is_set():
+                    return _CANCELLED_BG_MSG
+                return _CANCELLED_FG_MSG
             except Exception as exc:
                 if raise_on_error:
                     raise
@@ -395,6 +810,25 @@ class LLMBackend:
 
         if is_background:
             with self._background_lock:
+                if not self._is_online:
+                    preempt_ev = threading.Event()
+                    with self._slot_lock:
+                        if self._fg_inflight > 0 or (
+                            self._fg_last_done > 0.0
+                            and self.local_bg_cooldown_s > 0.0
+                            and (time.monotonic() - self._fg_last_done) < self.local_bg_cooldown_s
+                        ):
+                            return _CANCELLED_BG_MSG
+                        self._active_bg_events.add(preempt_ev)
+                    try:
+                        return _execute(preempt_ev)
+                    finally:
+                        with self._slot_lock:
+                            self._active_bg_events.discard(preempt_ev)
+                return _execute()
+
+        if not self._is_online:
+            with self.foreground_priority():
                 return _execute()
         return _execute()
 
@@ -440,7 +874,7 @@ def list_ollama_models(
 
 
 def create_backend(settings_override: dict[str, Any] | None = None) -> LLMBackend:
-    """Create the configured LLMBackend from settings (local Ollama/oMLX/llama.cpp or Patreon custom model)."""
+    """Create the configured LLMBackend from settings (local Ollama/oMLX/llama.cpp or MTGA Coach Pro)."""
     s = get_settings()
     cfg = {**s.as_dict(), **(settings_override or {})}
     provider = str(cfg.get("provider") or "ollama").strip().lower()
@@ -449,12 +883,12 @@ def create_backend(settings_override: dict[str, Any] | None = None) -> LLMBacken
     if provider == "mtgacoach":
         key = str(cfg.get("license_key") or "").strip()
         if not key:
-            raise ValueError("Enter a Patreon license key to use the MTGA Coach custom model.")
+            raise ValueError("Enter a Pro trial or Patreon license key to use the MTGA Coach hosted engine.")
         return LLMBackend(
             base_url=MTGACOACH_ONLINE_URL,
             model=MTGACOACH_ONLINE_MODEL,
             api_key=key,
-            provider_name="MTGA Coach Custom Model",
+            provider_name="MTGA Coach Pro (Hosted)",
             prompt_profile=profile,
         )
 

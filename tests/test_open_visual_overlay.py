@@ -1850,25 +1850,26 @@ def test_open_main_window_dynamic_footer_and_newest_first_advice_log(monkeypatch
         # 1. Dynamic footer on startup (Local Ollama)
         local_footer = win.footer_label.text()
         assert "Free read-only log companion (Local · qwen3:14b)." in local_footer
-        assert "https://mtgacoach.com/subscribe" in local_footer
-        assert "Optional: Custom fine-tuned Magic model on Patreon" in local_footer
+        assert "https://mtgacoach.com/trial" in local_footer
+        assert "Try MTGA Coach Pro free for 7 days (no card)" in local_footer
+        assert "fine-tuned" not in local_footer.lower()
 
-        # Switching to Patreon with a license key removes the upsell link
+        # Switching to Hosted Pro with a license key removes the trial upsell link
         sm.set("provider", "mtgacoach", save=False)
         sm.set("license_key", "pat-live-key", save=False)
         win._refresh_provider_chip()
         patreon_footer = win.footer_label.text()
-        assert patreon_footer == "Read-only log companion · Custom fine-tuned Magic model (Patreon)"
-        assert "https://mtgacoach.com/subscribe" not in patreon_footer
-        assert "Optional:" not in patreon_footer
+        assert patreon_footer == "Read-only log companion · Hosted Magic AI Engine (Pro)"
+        assert "https://mtgacoach.com/trial" not in patreon_footer
+        assert "Try MTGA Coach Pro" not in patreon_footer
 
-        # Switching back to local restores the model + Patreon link
+        # Switching back to local restores the model + trial link
         sm.set("provider", "ollama", save=False)
         sm.set("ollama_model", "llama3.2:latest", save=False)
         win._refresh_provider_chip()
         restored_footer = win.footer_label.text()
         assert "Free read-only log companion (Local · llama3.2:latest)." in restored_footer
-        assert "https://mtgacoach.com/subscribe" in restored_footer
+        assert "https://mtgacoach.com/trial" in restored_footer
 
         # 2. Newest-first advice feed ordering + scrollbar behavior
         win.resize(520, 420)

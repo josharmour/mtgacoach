@@ -1,4 +1,4 @@
-"""Optional Patreon subscription check & Pro upgrade handoff for MTGA Coach Open."""
+"""Optional Pro trial / Patreon subscription check & upgrade handoff for MTGA Coach Open."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 WEBSITE_BASE = "https://mtgacoach.com"
+TRIAL_URL = "https://mtgacoach.com/trial"
 SUBSCRIBE_URL = "https://mtgacoach.com/subscribe"
 
 
@@ -113,10 +114,10 @@ def download_pro_installer(
     progress_cb: Callable[[int, int | None], None] | None = None,
     opener=None,
 ) -> Path:
-    """Download the authenticated Pro installer for an active Patron to ``dest_dir``."""
+    """Download the authenticated Pro installer for an active Pro trial or Patron to ``dest_dir``."""
     key = (license_key or "").strip()
     if not key:
-        raise ValueError("A Patreon license key is required to download MTGA Coach Pro.")
+        raise ValueError("A Pro trial or Patreon license key is required to download MTGA Coach Pro.")
     target_rid = rid or platform_rid()
     ext = {"win-x64": "Setup.exe", "osx-arm64": "Setup.pkg", "linux-x64": ".AppImage"}[target_rid]
     sep = "-" if target_rid != "linux-x64" else ""

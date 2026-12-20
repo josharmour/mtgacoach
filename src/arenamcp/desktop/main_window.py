@@ -37,7 +37,7 @@ from arenamcp.desktop.visual_overlay import VisualOverlaySettingsDialog, VisualO
 from arenamcp.llm_backend import create_backend
 from arenamcp.open_coach import OpenCoachSession
 from arenamcp.settings import get_settings
-from arenamcp.subscription import SUBSCRIBE_URL
+from arenamcp.subscription import TRIAL_URL
 
 
 def _check_detailed_logs(log_path: str | Path) -> tuple[bool, str]:
@@ -157,8 +157,8 @@ class MainWindow(QMainWindow):
         cfg_act.triggered.connect(self._open_settings)
         tools.addAction(cfg_act)
 
-        upgrade_act = QAction("Upgrade to Custom Model (Patreon)…", self)
-        upgrade_act.triggered.connect(lambda: webbrowser.open(SUBSCRIBE_URL))
+        upgrade_act = QAction("Start Free 7-Day Pro Trial…", self)
+        upgrade_act.triggered.connect(lambda: webbrowser.open(TRIAL_URL))
         tools.addAction(upgrade_act)
 
     def _build_ui(self) -> None:
@@ -263,17 +263,17 @@ class MainWindow(QMainWindow):
         license_key = str(self._settings.get("license_key", "") or "").strip()
         model = str(self._settings.get("ollama_model", "qwen3:8b") or "qwen3:8b").strip()
         if prov == "mtgacoach":
-            self.provider_chip.setText("Patreon Custom Model")
+            self.provider_chip.setText("MTGA Coach Pro (Hosted)")
         else:
             self.provider_chip.setText(f"Ollama: {model}")
         if prov == "mtgacoach" and license_key:
-            self.footer_label.setText("Read-only log companion · Custom fine-tuned Magic model (Patreon)")
+            self.footer_label.setText("Read-only log companion · Hosted Magic AI Engine (Pro)")
         else:
             safe_model = html.escape(model)
             self.footer_label.setText(
                 f"Free read-only log companion (Local · {safe_model}). "
-                '<a href="https://mtgacoach.com/subscribe">'
-                "Optional: Custom fine-tuned Magic model on Patreon</a>"
+                f'<a href="{TRIAL_URL}">'
+                "Try MTGA Coach Pro free for 7 days (no card)</a>"
             )
 
     def _prepend_advice_entry(self, entry: str) -> None:
@@ -298,6 +298,7 @@ class MainWindow(QMainWindow):
             sb.setValue(min(sb.maximum(), old_val + delta))
 
     def _request_advice(self) -> None:
+        self.statusBar().showMessage("Getting advice…", 15000)
         threading.Thread(
             target=self._engine.request_advice,
             kwargs={"force": True},

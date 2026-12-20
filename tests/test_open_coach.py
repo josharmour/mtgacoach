@@ -1258,7 +1258,8 @@ def test_online_tactical_default_bounded_thinking_budget_and_controls() -> None:
     assert "thinking_token_budget" not in off_payload
     assert off_payload["max_tokens"] == 128
 
-    # Control: local Ollama backend never injects hosted thinking_token_budget.
+    # Control: local Ollama backend never injects hosted thinking_token_budget,
+    # and ensures safe max_tokens headroom for local reasoning models.
     local = LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b")
     local_payload, _ = local._build_payload(
         "sys",
@@ -1274,7 +1275,7 @@ def test_online_tactical_default_bounded_thinking_budget_and_controls() -> None:
     )
     assert "thinking_token_budget" not in local_payload
     assert "chat_template_kwargs" not in local_payload
-    assert local_payload["max_tokens"] == 128
+    assert local_payload["max_tokens"] >= 2048
 
 
 def test_open_coach_queues_turn4_trigger_when_busy_and_handles_main1_transition(monkeypatch) -> None:
@@ -1463,14 +1464,14 @@ def test_open_coach_blank_patreon_key_surfaces_clear_message(monkeypatch, tmp_pa
     )
 
     msg_manual = session.request_advice(force=True)
-    assert "Enter your Patreon license key" in msg_manual
+    assert "Enter your Pro trial or Patreon license key" in msg_manual
     assert "Model & Voice Settings" in msg_manual
     assert "cannot reach" not in msg_manual.lower()
 
     msg_q = session.ask_question("What should I play?")
-    assert "Enter your Patreon license key" in msg_q
+    assert "Enter your Pro trial or Patreon license key" in msg_q
     assert backend_called == []
-    assert any("Enter your Patreon license key" in s for s in statuses)
+    assert any("Enter your Pro trial or Patreon license key" in s for s in statuses)
 
     # Control: once a key is saved and backend updated, advice calls reach the coach normally.
     sm.set("license_key", "sk-patron-valid", save=True)
@@ -1923,3 +1924,467 @@ def test_open_coach_drops_stale_blocker_advice_and_dedups_combat_step(monkeypatc
     with session3._advice_lock:
         pass
     assert len(atk_calls) == 1
+
+
+def test_local_ollama_thinking_headroom_and_priority_preemption(monkeypatch) -> None:
+    """Local backends keep thinking ON with safe max_tokens headroom and preempt background work."""
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from arenamcp.game_plan import is_skipped_call_text
+
+    # 1. Payload headroom & thinking-ON safeguard for local models
+    local = LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b")
+
+    tac_payload, tac_hdrs = local._build_payload(
+        "sys",
+        "usr",
+        max_tokens=512,
+        temperature=0.25,
+        call_class="coach.advice",
+        priority=None,
+        enable_thinking=None,
+        reasoning_effort=None,
+        thinking_token_budget=None,
+        response_format=None,
+    )
+    assert tac_payload["max_tokens"] >= 2048
+    assert "reasoning_effort" not in tac_payload
+    assert "thinking_token_budget" not in tac_payload
+    assert "X-MTGACoach-Call-Class" not in tac_hdrs
+
+    # Strategic calls NEVER disable thinking even if enable_thinking=False is passed
+    for strat_cls in (
+        "background.game_plan",
+        "background.deck_playbook",
+        "background.deck_study",
+        "draft.build",
+    ):
+        strat_payload, _ = local._build_payload(
+            "sys",
+            "plan",
+            max_tokens=1000,
+            temperature=0.0,
+            call_class=strat_cls,
+            priority=10,
+            enable_thinking=False,
+            reasoning_effort=None,
+            thinking_token_budget=None,
+            response_format=None,
+        )
+        assert strat_payload["max_tokens"] >= 4096
+        assert "reasoning_effort" not in strat_payload
+
+    # Pivotal tactical / draft / sideboard calls keep thinking ON by default with >= 2048 headroom
+    for tac_cls in ("decision.mulligan", "draft.pick", "coach.sideboard", "coach.question"):
+        piv_payload, _ = local._build_payload(
+            "sys",
+            "usr",
+            max_tokens=512,
+            temperature=0.25,
+            call_class=tac_cls,
+            priority=None,
+            enable_thinking=None,
+            reasoning_effort=None,
+            thinking_token_budget=None,
+            response_format=None,
+        )
+        assert piv_payload["max_tokens"] >= 2048
+        assert "reasoning_effort" not in piv_payload
+
+    # Explicit enable_thinking=False on non-strategic call uses reasoning_effort="none"
+    fast_payload, _ = local._build_payload(
+        "sys",
+        "quick",
+        max_tokens=256,
+        temperature=0.2,
+        call_class="coach.advice",
+        priority=None,
+        enable_thinking=False,
+        reasoning_effort=None,
+        thinking_token_budget=None,
+        response_format=None,
+    )
+    assert fast_payload["reasoning_effort"] == "none"
+
+    # 2. Foreground priority defers new local background calls during active + cooldown window
+    local_gate = LLMBackend(base_url="http://localhost:11434/v1", model="qwen3:8b", local_bg_cooldown_s=2.0)
+    with local_gate.foreground_priority():
+        assert local_gate.is_foreground_busy() is True
+        skipped = local_gate.complete("sys", "bg", call_class="background.game_plan")
+        assert is_skipped_call_text(skipped)
+        assert "request cancelled (dropped)" in skipped
+    # Still within cooldown immediately after foreground completes
+    assert local_gate.is_foreground_busy() is True
+    skipped_cd = local_gate.complete("sys", "bg", call_class="background.deck_playbook")
+    assert "request cancelled (dropped)" in skipped_cd
+    # Zero circuit-breaker failures recorded for skipped background work
+    assert local_gate.circuit_snapshot()["consecutive_failures"] == 0
+
+    # Control: hosted online backend never defers background calls via local cooldown
+    hosted = LLMBackend(
+        base_url=MTGACOACH_ONLINE_URL,
+        model=MTGACOACH_ONLINE_MODEL,
+        api_key="sk-test",
+        provider_name="MTGA Coach Pro (Hosted)",
+    )
+    with hosted.foreground_priority():
+        assert hosted.is_foreground_busy() is False
+
+    # 3. Live local SSE streaming + real socket preemption when foreground arrives mid-background
+    bg_started = threading.Event()
+    bg_aborted = threading.Event()
+
+    class _SSEHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            is_bg_req = body["messages"][-1]["content"] == "SLOW_BG"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if is_bg_req:
+                bg_started.set()
+                try:
+                    for idx in range(100):
+                        chunk = json.dumps(
+                            {"choices": [{"delta": {"reasoning": f"step {idx} "}, "finish_reason": None}]}
+                        )
+                        self.wfile.write(f"data: {chunk}\n\n".encode())
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    bg_aborted.set()
+                return
+
+            # Fast foreground SSE response (with reasoning + content chunks)
+            for delta, fin in [
+                ({"reasoning": "check lethal"}, None),
+                ({"content": "Cast Swords "}, None),
+                ({"content": "to Plowshares."}, None),
+                ({}, "stop"),
+            ]:
+                chunk = json.dumps({"choices": [{"delta": delta, "finish_reason": fin}]})
+                self.wfile.write(f"data: {chunk}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SSEHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        live_local = LLMBackend(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="qwen3:8b",
+            local_bg_cooldown_s=1.0,
+        )
+        bg_result: list[str] = []
+
+        def _run_bg():
+            bg_result.append(live_local.complete("sys", "SLOW_BG", call_class="background.game_plan"))
+
+        bg_thread = threading.Thread(target=_run_bg, daemon=True)
+        bg_thread.start()
+        assert bg_started.wait(timeout=3.0)
+
+        t0 = time.monotonic()
+        fg_out = live_local.complete("sys", "FAST_FG", call_class="coach.advice")
+        elapsed = time.monotonic() - t0
+        bg_thread.join(timeout=3.0)
+
+        assert fg_out == "Cast Swords to Plowshares."
+        assert elapsed < 2.0
+        assert bg_aborted.wait(timeout=3.0)
+        assert len(bg_result) == 1
+        assert "request cancelled (dropped)" in bg_result[0]
+        assert live_local.circuit_snapshot()["consecutive_failures"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_local_streaming_edge_cases_mulligan_abort_and_session_hooks() -> None:
+    """Verify chunked SSE, JSON fallback, 400 retry, deadline, mulligan abort_tactical, and session gating."""
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    mulligan_in_prefill = threading.Event()
+    mulligan_release = threading.Event()
+    advice_streaming = threading.Event()
+    question_started = threading.Event()
+    question_release = threading.Event()
+    retry_bodies: list[dict] = []
+
+    class _EdgeHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            return
+
+        def _send_chunk(self, payload_bytes: bytes) -> None:
+            header = f"{len(payload_bytes):x}\r\n".encode("ascii")
+            self.wfile.write(header + payload_bytes + b"\r\n")
+            self.wfile.flush()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            tag = body["messages"][-1]["content"]
+
+            if tag == "CHUNKED_SSE":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for line in (
+                    b'data: {"choices":[{"delta":{"reasoning":"math"}}]}\n\n',
+                    b'data: {"choices":[{"message":{"content":"Attack all."},"finish_reason":"stop"}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ):
+                    self._send_chunk(line)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+
+            if tag == "PLAIN_JSON":
+                raw = json.dumps(
+                    {"choices": [{"finish_reason": "stop", "message": {"content": "Keep hand."}}]}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if tag == "RETRY_400":
+                retry_bodies.append(body)
+                if "response_format" in body or "reasoning_effort" in body:
+                    err = b"unsupported field"
+                    self.send_response(400)
+                    self.send_header("Content-Length", str(len(err)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                raw = json.dumps(
+                    {"choices": [{"finish_reason": "stop", "message": {"content": "Retry ok."}}]}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if tag == "INCOMPLETE_SSE":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"reasoning":"cut off"}}]}\n\n')
+                self.wfile.flush()
+                return
+
+            if tag == "SLOW_STREAM_DEADLINE":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    for _ in range(40):
+                        self.wfile.write(b'data: {"choices":[{"delta":{"reasoning":"tick"}}]}\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+                return
+
+            if tag == "MULLIGAN_PREFILL":
+                # Simulate prompt-eval pause before headers arrive
+                mulligan_in_prefill.set()
+                mulligan_release.wait(timeout=5.0)
+                return
+
+            if tag == "ADVICE_STREAM":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                advice_streaming.set()
+                try:
+                    for _ in range(60):
+                        self.wfile.write(b'data: {"choices":[{"delta":{"reasoning":"wait"}}]}\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+                return
+
+            if tag == "QUESTION_SAFE":
+                question_started.set()
+                question_release.wait(timeout=3.0)
+                raw = json.dumps(
+                    {"choices": [{"finish_reason": "stop", "message": {"content": "Two outs left."}}]}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EdgeHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        be = LLMBackend(base_url=f"http://127.0.0.1:{port}/v1", model="qwen3:8b", local_bg_cooldown_s=1.0)
+
+        # (a) Chunked HTTP/1.1 SSE + choice.message fallback
+        assert be.complete("sys", "CHUNKED_SSE", call_class="coach.advice") == "Attack all."
+
+        # (b) Plain application/json fallback
+        assert be.complete("sys", "PLAIN_JSON", call_class="coach.advice") == "Keep hand."
+
+        # (c) HTTP 400 strips response_format + reasoning_effort and succeeds on retry
+        assert (
+            be.complete(
+                "sys",
+                "RETRY_400",
+                call_class="coach.advice",
+                enable_thinking=False,
+                response_format={"type": "json_object"},
+            )
+            == "Retry ok."
+        )
+        assert len(retry_bodies) == 2
+        assert "response_format" in retry_bodies[0] and "reasoning_effort" in retry_bodies[0]
+        assert "response_format" not in retry_bodies[1] and "reasoning_effort" not in retry_bodies[1]
+
+        # (d) Mid-stream incomplete SSE records a failure rather than silently succeeding
+        inc = be.complete("sys", "INCOMPLETE_SSE", call_class="coach.advice")
+        assert inc.startswith("[BACKEND ERROR]")
+        assert be.circuit_snapshot()["consecutive_failures"] == 1
+        assert be.complete("sys", "PLAIN_JSON", call_class="coach.advice") == "Keep hand."
+        assert be.circuit_snapshot()["consecutive_failures"] == 0
+
+        # (e) Total wall-clock deadline fires even when server dribbles tokens every 50ms
+        t0 = time.monotonic()
+        timed_out = be.complete(
+            "sys", "SLOW_STREAM_DEADLINE", call_class="coach.advice", request_timeout_s=0.25
+        )
+        assert timed_out.startswith("[BACKEND ERROR]")
+        assert (time.monotonic() - t0) < 1.5
+        assert be.complete("sys", "PLAIN_JSON", call_class="coach.advice") == "Keep hand."
+
+        # (f) abort_tactical() cancels decision.mulligan mid-prefill with zero failures
+        mull_ev = threading.Event()
+        be.set_tactical_cancel_event(mull_ev)
+        mull_out: list[str] = []
+        t_mull = threading.Thread(
+            target=lambda: mull_out.append(
+                be.complete("sys", "MULLIGAN_PREFILL", call_class="decision.mulligan")
+            ),
+            daemon=True,
+        )
+        t_mull.start()
+        assert mulligan_in_prefill.wait(timeout=3.0)
+        t0 = time.monotonic()
+        be.abort_tactical()
+        t_mull.join(timeout=3.0)
+        mulligan_release.set()
+        be.set_tactical_cancel_event(None)
+        assert (time.monotonic() - t0) < 1.5
+        assert mull_out == ["[BACKEND ERROR] request cancelled"]
+        assert be.circuit_snapshot()["consecutive_failures"] == 0
+
+        # (g) abort_tactical() cancels streaming coach.advice WITHOUT killing concurrent coach.question
+        adv_ev = threading.Event()
+        be.set_tactical_cancel_event(adv_ev)
+        adv_out: list[str] = []
+        q_out: list[str] = []
+        t_adv = threading.Thread(
+            target=lambda: adv_out.append(be.complete("sys", "ADVICE_STREAM", call_class="coach.advice")),
+            daemon=True,
+        )
+        t_q = threading.Thread(
+            target=lambda: q_out.append(be.complete("sys", "QUESTION_SAFE", call_class="coach.question")),
+            daemon=True,
+        )
+        t_adv.start()
+        t_q.start()
+        assert advice_streaming.wait(timeout=3.0)
+        assert question_started.wait(timeout=3.0)
+        be.abort_tactical()
+        t_adv.join(timeout=3.0)
+        question_release.set()
+        t_q.join(timeout=3.0)
+        be.set_tactical_cancel_event(None)
+        assert adv_out == ["[BACKEND ERROR] request cancelled"]
+        assert q_out == ["Two outs left."]
+        assert be.circuit_snapshot()["consecutive_failures"] == 0
+
+        # (h) OpenCoachSession skips _maybe_refresh_game_plan when foreground is busy
+        #     and calls abort_tactical() when _on_log_chunk sees the decision window advance
+        session = OpenCoachSession(backend=be)
+        reforms: list[bool] = []
+        aborted_calls: list[bool] = []
+
+        class _FakeMgr:
+            def request_reform(self, *_a, **_kw):
+                reforms.append(True)
+
+        session.coach._game_plan_mgr = _FakeMgr()  # type: ignore[assignment]
+        snap = {"turn": {"turn_number": 3, "phase": "Phase_Main1"}}
+        with be.foreground_priority():
+            session._maybe_refresh_game_plan(snap)
+        assert reforms == []
+
+        stale_ev = threading.Event()
+        session._active_advice_window = (None, None, 1, "Phase_Main1", "", "")
+        session._active_advice_cancel = stale_ev
+        orig_abort = be.abort_tactical
+        be.abort_tactical = lambda: (aborted_calls.append(True), orig_abort())[1]  # type: ignore[method-assign]
+        chunk = (
+            "[UnityCrossThreadLogger]12/19/2026 7:00:00 PM: Match to Player: GreToClientEvent\n"
+            + json.dumps(
+                {
+                    "greToClientEvent": {
+                        "greToClientMessages": [
+                            {
+                                "type": "GREMessageType_GameStateMessage",
+                                "systemSeatIds": [1],
+                                "gameStateMessage": {
+                                    "gameStateId": 99,
+                                    "turnInfo": {
+                                        "turnNumber": 2,
+                                        "activePlayer": 1,
+                                        "priorityPlayer": 1,
+                                        "phase": "Phase_Main1",
+                                    },
+                                    "players": [
+                                        {"systemSeatNumber": 1, "lifeTotal": 20},
+                                        {"systemSeatNumber": 2, "lifeTotal": 20},
+                                    ],
+                                },
+                            }
+                        ]
+                    }
+                }
+            )
+            + "\n"
+        )
+        session._on_log_chunk(chunk)
+        assert stale_ev.is_set()
+        assert aborted_calls == [True]
+    finally:
+        server.shutdown()
+        server.server_close()
