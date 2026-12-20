@@ -153,21 +153,17 @@ _HOSTED_DISCOVERY_BRIEF = (
 
 
 def _playbook_discovery_prompt(backend, outside_match=False):
-    from arenamcp.deck_strategy import DECK_DISCOVERY_PROMPT
-    from arenamcp.language import get_coach_language, is_non_english, language_prompt_instruction
+    from arenamcp.deck_strategy import deck_discovery_prompt
 
+    # Keep the internal analytical discovery pass in English even for non-English UI
+    # settings so downstream tactical rules stay consistent with Oracle text; only
+    # player-facing compile fields (archetype/plans/spoken_summary) are localized.
+    base = deck_discovery_prompt()
     if _playbook_call_options(backend, True, outside_match)["reasoning_effort"] == "none":
         # Keep all rules/tradeoff checks; bound the visible handoff rather than
         # requesting a 4000-token essay before the independently audited pass.
-        prompt = DECK_DISCOVERY_PROMPT.split("Write concise analytical notes", 1)[0] + _HOSTED_DISCOVERY_BRIEF
-    else:
-        prompt = DECK_DISCOVERY_PROMPT
-    lang = get_coach_language()
-    if is_non_english(lang):
-        lang_inst = language_prompt_instruction(lang)
-        if lang_inst:
-            prompt = f"{prompt}\n\n{lang_inst}"
-    return prompt
+        return base.split("Write concise analytical notes", 1)[0] + _HOSTED_DISCOVERY_BRIEF
+    return base
 
 
 def _playbook_call_options(backend, discovery, outside_match=False):
@@ -228,7 +224,9 @@ def _playbook_prompt_fingerprint(mode: str = "match") -> str:
 
     lang = get_coach_language()
     if is_non_english(lang):
-        text += f"\0lang={lang}"
+        from arenamcp.deck_strategy import _PLAYBOOK_JSON_PROSE_FIELDS
+
+        text += f"\0lang={lang}\0fields={','.join(_PLAYBOOK_JSON_PROSE_FIELDS)}"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 

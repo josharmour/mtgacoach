@@ -814,3 +814,309 @@ def graveyard_flashback_note(state: dict, card: dict | None, meta: dict | None =
         f"not enough to cast {targets_desc} this turn — the flashback expires at end of turn and does NOT "
         "carry over to future turns]"
     )
+
+
+_IMPENDING_LABEL_RE = re.compile(r"\[[^\]]*\bimpending\b[^\]]*\]", re.IGNORECASE)
+_IMPENDING_COUNT_RE = re.compile(r"\bimpending\s+(\d+)\b", re.IGNORECASE)
+
+
+def impending_cast_note(option: Any, card: dict | None = None) -> str:
+    """Warn when a cast option uses the Impending alternative cost (enters as a non-creature enchantment)."""
+    if option is None:
+        return ""
+    if getattr(option, "payable", None) is False:
+        return ""
+    label = str(getattr(option, "label", "") or "")
+    meta = getattr(option, "meta", None) or {}
+    if not isinstance(meta, dict):
+        meta = {}
+    alt_texts = (
+        str(meta.get("alternativeCost") or ""),
+        str(meta.get("alternative") or ""),
+        str(meta.get("alternativeCostText") or ""),
+    )
+    has_impending_alt = bool(_IMPENDING_LABEL_RE.search(label)) or any(
+        "impending" in text.lower() for text in alt_texts
+    )
+    if not has_impending_alt:
+        return ""
+    oracle = _strip_tags((card or {}).get("oracle_text")) if isinstance(card, dict) else ""
+    count_match = (
+        _IMPENDING_COUNT_RE.search(label)
+        or next((m for t in alt_texts if (m := _IMPENDING_COUNT_RE.search(t))), None)
+        or _IMPENDING_COUNT_RE.search(oracle)
+    )
+    counters_desc = f"{count_match.group(1)} time counters" if count_match else "time counters"
+    return (
+        f"  [IMPENDING ALTERNATIVE COST: enters as a NON-CREATURE enchantment with {counters_desc} — "
+        "it CANNOT block or attack until the last time counter is removed "
+        "(use the normal mana-cost cast if you need a creature/blocker now)]"
+    )
+
+
+_GY_TO_HAND_RE = re.compile(
+    r"\b(?:return|put)\b[^.\n]{0,140}\bfrom (?:your|a|any) graveyard\b[^.\n]{0,80}\bto (?:your|its owner'?s) hand\b",
+    re.IGNORECASE,
+)
+_PROMPT_GY_TO_HAND_RE = re.compile(
+    r"\breturn\b[^.\n]{0,90}\bto your hand\b",
+    re.IGNORECASE,
+)
+_REANIMATE_OR_GY_COPY_RE = re.compile(
+    r"\b(?:return|put)\b[^.\n]{0,60}\b(?:(?:target|a|an|up to [a-z0-9]+|all|each|any)\s+){0,3}"
+    r"(?:(?:non\w+|legendary|artifact|enchantment|historic)\s+)*creature\s+cards?\b"
+    r"[^.\n]{0,60}\bfrom (?:a|your|any|all|each) graveyards?\b[^.\n]{0,60}\b(?:onto|to) the battlefield\b"
+    r"|\benter(?:s)?\b[^.\n]{0,70}\bas a copy of\b[^.\n]{0,90}\bcreature card in (?:a|your|any) graveyard\b"
+    r"|\bexile\b[^.\n]{0,90}\bcreature card from (?:a|your|any) graveyard\b[^.\n]{0,90}"
+    r"\b(?:enter(?:s)? as a copy|token that'?s a copy|create a token)\b",
+    re.IGNORECASE,
+)
+_BATTLEFIELD_DEST_RE = re.compile(
+    r"\b(?:onto|to) the battlefield\b|\bas a copy of\b[^.\n]{0,90}\bgraveyard\b|\bwithout paying its mana cost\b",
+    re.IGNORECASE,
+)
+_CHEAP_HAND_PLAY_RE = re.compile(
+    r"\b(?:impending|channel|cycling|prototype|convoke|delve|affinity|evoke|dash|blitz|ninjutsu|foretell|plot|warp|emerge)\b"
+    r"|\bcosts?\s+\{[^}]+\}\s+less\s+to\s+cast\b",
+    re.IGNORECASE,
+)
+_BASIC_SUBTYPE_COLOR: tuple[tuple[str, str], ...] = (
+    ("plains", "W"),
+    ("island", "U"),
+    ("swamp", "B"),
+    ("mountain", "R"),
+    ("forest", "G"),
+)
+_MANA_ADD_CLAUSE_RE = re.compile(r"\badd\b([^.\n]+)", re.IGNORECASE)
+_ANY_COLOR_COUNT_RE = re.compile(
+    r"\badd\s+(a|an|one|two|three|four|five|\d+)\s+mana\s+of\s+any(?:\s+one)?\s+color\b",
+    re.IGNORECASE,
+)
+_MANA_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+_RESTRICTED_TRIBAL_MANA_RE = re.compile(
+    r"\bof the chosen type\b|\bspend this mana only to cast an? (?:instant|sorcery|artifact|enchantment|planeswalker|legendary)\b",
+    re.IGNORECASE,
+)
+
+
+def _card_produced_colors(card: dict) -> dict[str, int]:
+    """Max mana pips per color a permanent/land can generally produce (excluding tribal/type-restricted 'any color')."""
+    from arenamcp.rules_engine import _normalize_mana_symbols
+
+    pips: dict[str, int] = {}
+    tblob = _card_type_blob(card)
+    for subtype, color in _BASIC_SUBTYPE_COLOR:
+        if re.search(rf"\b{subtype}\b", tblob):
+            pips[color] = max(pips.get(color, 0), 1)
+    oracle = _normalize_mana_symbols(_strip_tags(card.get("oracle_text")))
+    for clause in re.split(r"\n|(?=\{T\})", oracle):
+        if _RESTRICTED_TRIBAL_MANA_RE.search(clause):
+            continue
+        any_match = _ANY_COLOR_COUNT_RE.search(clause)
+        if any_match:
+            tok = any_match.group(1).lower()
+            amount = _MANA_WORDS.get(tok) or (int(tok) if tok.isdigit() else 1)
+            for color in ("W", "U", "B", "R", "G"):
+                pips[color] = max(pips.get(color, 0), amount)
+            continue
+        if re.search(r"\badd\b[^.\n]*\bany(?:\s+one)?\s+color\b", clause, re.IGNORECASE):
+            for color in ("W", "U", "B", "R", "G"):
+                pips[color] = max(pips.get(color, 0), 1)
+            continue
+        for match in _MANA_ADD_CLAUSE_RE.finditer(clause):
+            for branch in re.split(r"\bor\b", match.group(1), flags=re.IGNORECASE):
+                branch_counts: dict[str, int] = {}
+                for sym in re.findall(r"\{([WUBRG])\}", branch.upper()):
+                    branch_counts[sym] = branch_counts.get(sym, 0) + 1
+                for color, count in branch_counts.items():
+                    pips[color] = max(pips.get(color, 0), count)
+    return pips
+
+
+def _available_mana_color_capacity(state: dict, local: int | None) -> tuple[dict[str, int], int, bool]:
+    """Return (color_pip_capacity, own_bf_mana_capacity, has_mana_source_info)."""
+    capacity = {"W": 0, "U": 0, "B": 0, "R": 0, "G": 0}
+    own_bf_mana = 0
+    has_source_info = False
+
+    def _accumulate(card: dict, *, is_battlefield: bool) -> None:
+        nonlocal own_bf_mana, has_source_info
+        tblob = _card_type_blob(card)
+        is_land = "land" in tblob
+        if not is_land and not is_battlefield:
+            return
+        produced = _card_produced_colors(card)
+        if is_battlefield and (is_land or produced):
+            own_bf_mana += max(produced.values(), default=1)
+        if produced:
+            has_source_info = True
+            for color, count in produced.items():
+                capacity[color] += count
+
+    for perm in state.get("battlefield") or ():
+        if not isinstance(perm, dict) or perm.get("is_phased_out") or not _is_ours(perm, local):
+            continue
+        _accumulate(perm, is_battlefield=True)
+    for item in state.get("hand") or ():
+        if isinstance(item, dict):
+            _accumulate(item, is_battlefield=False)
+    return capacity, own_bf_mana, has_source_info
+
+
+def _has_reanimation_engine(state: dict, local: int | None) -> bool:
+    """True when the player's visible zones or deck catalog contain a graveyard-reanimation or copy spell."""
+    zones = state.get("zones") if isinstance(state.get("zones"), dict) else {}
+
+    def _matches(card: Any) -> bool:
+        if not isinstance(card, dict):
+            return False
+        oracle = _strip_tags(card.get("oracle_text"))
+        return bool(oracle and _REANIMATE_OR_GY_COPY_RE.search(oracle))
+
+    for zone_cards in (
+        state.get("hand"),
+        state.get("library"),
+        zones.get("hand"),
+        zones.get("library"),
+    ):
+        for card in zone_cards or ():
+            if _matches(card):
+                return True
+    for zone_cards in (
+        state.get("battlefield"),
+        state.get("graveyard"),
+        state.get("exile"),
+        zones.get("battlefield"),
+        zones.get("graveyard"),
+    ):
+        for card in zone_cards or ():
+            if isinstance(card, dict) and _is_ours(card, local) and _matches(card):
+                return True
+    catalog = state.get("deck_catalog")
+    if isinstance(catalog, dict):
+        for card in catalog.values():
+            if _matches(card):
+                return True
+    for key in ("deck_cards", "decklist", "deck_list"):
+        deck_items = state.get(key)
+        if isinstance(deck_items, list):
+            for card in deck_items:
+                if _matches(card):
+                    return True
+    return False
+
+
+def _is_in_own_graveyard(state: dict, card: dict, local: int | None) -> bool:
+    zones = state.get("zones") if isinstance(state.get("zones"), dict) else {}
+    gy_cards = [
+        c
+        for seq in (state.get("graveyard"), zones.get("graveyard"))
+        for c in (seq or ())
+        if isinstance(c, dict) and _is_ours(c, local)
+    ]
+    if not gy_cards:
+        return False
+    cid = card.get("instance_id") if card.get("instance_id") is not None else card.get("instanceId")
+    if cid is not None:
+        # Never match a permanent/object that actually lives in a non-graveyard zone.
+        for zone_name in ("battlefield", "hand", "stack", "exile", "command", "library"):
+            for seq in (state.get(zone_name), zones.get(zone_name)):
+                for obj in seq or ():
+                    if not isinstance(obj, dict):
+                        continue
+                    oid = (
+                        obj.get("instance_id")
+                        if obj.get("instance_id") is not None
+                        else obj.get("instanceId")
+                    )
+                    if oid is not None and oid == cid:
+                        return False
+        gy_ids = [
+            g.get("instance_id") if g.get("instance_id") is not None else g.get("instanceId")
+            for g in gy_cards
+        ]
+        if any(gid is not None for gid in gy_ids):
+            return any(gid is not None and gid == cid for gid in gy_ids)
+    cname = str(card.get("name") or "").strip().casefold()
+    if cname:
+        return any(str(g.get("name") or "").strip().casefold() == cname for g in gy_cards)
+    return False
+
+
+def graveyard_reanimation_target_note(
+    state: dict,
+    decision: Any,
+    option: Any,
+    card: dict | None = None,
+    *,
+    source_oracle: str = "",
+) -> str:
+    """Warn against returning an uncastable reanimation payoff from graveyard to hand in a reanimator deck.
+
+    Fires ONLY when the resolving effect returns a card from graveyard to hand (never when the resolving
+    effect reanimates or copies onto the battlefield), the player's deck/zones have a graveyard-copy or
+    reanimation spell, and the offered graveyard creature cannot currently be cast cleanly.
+    """
+    if not isinstance(state, dict) or option is None or not isinstance(card, dict) or not card:
+        return ""
+    meta = getattr(option, "meta", None) or {}
+    if isinstance(meta, dict) and meta.get("choice") == "decline":
+        return ""
+    if "creature" not in _card_type_blob(card):
+        return ""
+    local = _local_seat(state)
+    if not _is_in_own_graveyard(state, card, local):
+        return ""
+
+    from arenamcp.rules_engine import _normalize_mana_symbols
+
+    # Never warn against returning a card that IS itself a reanimator / graveyard-copy spell.
+    card_oracle = _normalize_mana_symbols(_strip_tags(card.get("oracle_text")))
+    if card_oracle and _REANIMATE_OR_GY_COPY_RE.search(card_oracle):
+        return ""
+
+    stack = state.get("stack") or []
+    top_stack = stack[0] if stack and isinstance(stack[0], dict) else {}
+    src_text = _strip_tags(source_oracle or top_stack.get("oracle_text") or "")
+    prompt_text = _strip_tags(getattr(decision, "prompt_text", "") if decision is not None else "")
+
+    # Never warn when the resolving effect puts/copies the graveyard creature onto the battlefield.
+    if _BATTLEFIELD_DEST_RE.search(src_text) or _BATTLEFIELD_DEST_RE.search(prompt_text):
+        return ""
+    if not (_GY_TO_HAND_RE.search(src_text) or _PROMPT_GY_TO_HAND_RE.search(prompt_text)):
+        return ""
+    if not _has_reanimation_engine(state, local):
+        return ""
+
+    mana_cost = _normalize_mana_symbols(str(card.get("mana_cost") or "").strip())
+    if not mana_cost:
+        return ""
+    from arenamcp.mana import mana_cost_to_cmc
+
+    cmc = mana_cost_to_cmc(mana_cost)
+    req_counts: dict[str, int] = {}
+    for sym in re.findall(r"\{([WUBRG])\}", mana_cost.upper()):
+        req_counts[sym] = req_counts.get(sym, 0) + 1
+
+    capacity, own_bf_mana, has_source_info = _available_mana_color_capacity(state, local)
+    missing_colors: list[str] = []
+    if has_source_info and req_counts:
+        for color, needed in sorted(req_counts.items()):
+            if capacity.get(color, 0) < needed:
+                missing_colors.append(color)
+    has_cheap_hand_play = bool(card_oracle and _CHEAP_HAND_PLAY_RE.search(card_oracle))
+    too_expensive = not has_cheap_hand_play and cmc >= 7 and own_bf_mana > 0 and cmc > own_bf_mana + 1
+    if not missing_colors and not too_expensive:
+        return ""
+
+    name = str(card.get("name") or "this creature")
+    if missing_colors:
+        pips = "".join(f"{{{c}}}" for c in missing_colors)
+        reason = f"requires {pips} mana your lands cannot produce"
+    else:
+        reason = f"costs {mana_cost} (MV {cmc}) vs {own_bf_mana} mana"
+    return (
+        f"  [REANIMATION PAYOFF — KEEP IN GRAVEYARD: returning {name} to hand strands it ({reason}) "
+        "and removes it as a graveyard reanimation/copy target; prefer returning a reanimator, enabler, "
+        "or castable creature — or decline if no castable target exists]"
+    )

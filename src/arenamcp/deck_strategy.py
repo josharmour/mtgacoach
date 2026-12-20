@@ -72,6 +72,8 @@ FORMAT-CONDITIONAL BONUS RULE: When a card grants a bonus "if you control a comm
 
 MDFC, WISHBOARD & STORM ENGINE RULE: Account for both faces of modal double-faced cards (e.g., Birgi // Harnfel, Horn of Bounty), Wish / outside-the-game sideboard toolboxes (such as Galvanic Relay or alternate storm finishers), and graveyard recursion engines (such as Past in Flames, Storm of Memories, or Hex Magic) when present in the list.
 
+GRAVEYARD REANIMATION & ALTERNATIVE-CAST RULE: Check actual land color counts before assuming a high-mana or off-color creature is meant to be hardcast. When a deck includes creatures whose colored mana costs have few or zero matching land sources alongside self-mill, discard, reanimation, or spells that enter as a copy of a creature card in a graveyard ("if you cast it" ETB payoffs), treat those creatures as graveyard reanimation targets rather than hardcast targets. Never advise mulliganing for a rare tribal/rainbow land to hardcast an off-color reanimation payoff, and never advise returning an uncastable reanimation payoff from the graveyard to hand when a graveyard-reanimation or graveyard-copy spell needs it in the graveyard (recur the reanimator or enabler instead). Distinguish alternative-cost casts that enter as non-creature permanents (such as impending casts that enter with time counters and are not creatures) from full-cost creature casts when evaluating blockers and attackers.
+
 COMMANDER ACCESS RULE: A designated commander that dies can be moved from the graveyard to the command zone at the next state-based-action check, then cast again for its printed cost plus {2} per previous command-zone cast (subject to legal timing and other costs/restrictions). Choosing that recovery does NOT permanently lose access to the original or its future entry triggers. Tokens that leave the battlefield cease to exist and cannot be recast. Recovery costs mana/tempo and loses counters and attachments, so it is not automatically profitable.
 
 RESOURCE CONSERVATION EXAMPLE (apply this bookkeeping, not a fixed strategy): Starting creatures [commander A, body B, body C]. If B alone dies, survivors are [A,C]: 2 bodies. If A alone dies, survivors are [B,C]: 2 bodies. Recovering/casting A then gives [new A,B,C]: 3 bodies BEFORE any new cast/entry effects. Add or subtract ONLY what the supplied Oracle effects actually do. Neither B nor C disappeared in the A-dies branch. Still price the mana, lost counters/ongoing effects, timing, and alternative plays before preferring either line.
@@ -106,34 +108,19 @@ DECK_DISCOVERY_PROMPT = DECK_ANALYSIS_PROMPT.split("Return ONLY JSON", 1)[0] + (
     "that keeps the plan alive. Keep under 4000 tokens."
 )
 
+# Only translate player-facing display & speech fields; keep internal engine/rule
+# prose (mechanisms, decision_rules, card_roles, phases, commanders) in English so
+# live tactical and strategic prompts stay single-language and consistent with Oracle text.
 _PLAYBOOK_JSON_PROSE_FIELDS: tuple[str, ...] = (
     "archetype",
     "primary_plan",
     "backup_plan",
-    "card_roles.*",
-    "phases.*",
     "spoken_summary",
-    "deployment",
-    "ongoing_value",
-    "replay_value",
-    "starting_resources",
-    "preserve_original",
-    "spend_and_recover",
-    "decision_test",
-    "preserve_or_reuse",
-    "constraints",
-    "effect",
-    "requires",
-    "avoid",
-    "baseline",
-    "when",
-    "prefer",
-    "unless",
 )
 
 
 def deck_analysis_prompt(lang: str | None = None) -> str:
-    """Return DECK_ANALYSIS_PROMPT with language instructions when non-English."""
+    """Return DECK_ANALYSIS_PROMPT with language instructions for player-facing fields."""
     from arenamcp.language import is_non_english, language_prompt_instruction
 
     if not is_non_english(lang):
@@ -143,13 +130,9 @@ def deck_analysis_prompt(lang: str | None = None) -> str:
 
 
 def deck_discovery_prompt(lang: str | None = None) -> str:
-    """Return DECK_DISCOVERY_PROMPT with language instructions when non-English."""
-    from arenamcp.language import is_non_english, language_prompt_instruction
-
-    if not is_non_english(lang):
-        return DECK_DISCOVERY_PROMPT
-    inst = language_prompt_instruction(lang)
-    return f"{DECK_DISCOVERY_PROMPT}\n\n{inst}" if inst else DECK_DISCOVERY_PROMPT
+    """Return internal DECK_DISCOVERY_PROMPT (always English for rules accuracy)."""
+    _ = lang
+    return DECK_DISCOVERY_PROMPT
 
 
 def commander_ids(state: dict) -> list[int]:
