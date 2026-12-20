@@ -50,10 +50,15 @@ _BACKGROUND_BLOCK_AFTER_FAILURES = 2
 # Local single-slot (Ollama / oMLX / llama.cpp) safeguards:
 # - Keep thinking ON for strategic and tactical calls with enough max_tokens headroom
 #   so reasoning models like qwen3:8b do not truncate with empty content.
+# - Bound local tactical thinking on the client side (matching Pro's 192/256 budgets)
+#   because Ollama lacks a native thinking_token_budget parameter and otherwise rambles
+#   for 500-1200+ thinking tokens (10-25s) per turn.
 # - Give live foreground calls priority and preempt in-flight background work via SSE abort.
 _LOCAL_TACTICAL_MIN_TOKENS = 2048
 _LOCAL_STRATEGIC_MIN_TOKENS = 4096
-_LOCAL_BG_COOLDOWN_S = 5.0
+_LOCAL_TACTICAL_THINKING_BUDGET = 144
+_LOCAL_DRAFT_THINKING_BUDGET = 224
+_LOCAL_BG_COOLDOWN_S = 25.0
 _CANCELLED_BG_MSG = "[BACKEND ERROR] request cancelled (dropped)"
 _CANCELLED_FG_MSG = "[BACKEND ERROR] request cancelled"
 
@@ -62,6 +67,14 @@ _ORIG_URLOPEN = urllib.request.urlopen
 
 class _RequestCancelledError(Exception):
     """Internal sentinel raised when an in-flight local request is cancelled or preempted."""
+
+
+class _ReasoningBudgetCapped(Exception):
+    """Internal sentinel raised when local tactical SSE reasoning hits its client-side chunk cap."""
+
+    def __init__(self, thought: str) -> None:
+        super().__init__("reasoning budget reached")
+        self.thought = thought
 
 
 def _shutdown_socket(sock: Any) -> None:
@@ -81,8 +94,9 @@ def _parse_sse_or_json_response(
     is_cancelled: Callable[[], bool],
     deadline: float | None = None,
     sock: Any = None,
+    max_reasoning_chunks: int | None = None,
 ) -> dict[str, Any]:
-    """Read an OpenAI-compatible SSE stream (or plain JSON fallback) with per-chunk cancel & deadline checks."""
+    """Read an OpenAI-compatible SSE stream (or plain JSON fallback) with per-chunk cancel, deadline & budget checks."""
 
     def _apply_deadline() -> None:
         if deadline is None:
@@ -109,6 +123,7 @@ def _parse_sse_or_json_response(
 
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
+    reasoning_chunks = 0
     finish_reason: str | None = None
     buffered_json: list[bytes] = []
     saw_sse = False
@@ -171,6 +186,15 @@ def _parse_sse_or_json_response(
             reasoning = delta.get("reasoning") or delta.get("reasoning_content")
             if reasoning:
                 reasoning_parts.append(str(reasoning))
+                reasoning_chunks += 1
+                if (
+                    max_reasoning_chunks is not None
+                    and max_reasoning_chunks > 0
+                    and not content_parts
+                    and reasoning_chunks >= max_reasoning_chunks
+                ):
+                    _shutdown_socket(sock)
+                    raise _ReasoningBudgetCapped("".join(reasoning_parts).strip())
         else:
             msg = choice.get("message")
             if isinstance(msg, dict) and msg.get("content"):
@@ -228,6 +252,7 @@ class LLMBackend:
     prompt_profile: str = "local_compact"
     enable_thinking: bool = True
     local_bg_cooldown_s: float = _LOCAL_BG_COOLDOWN_S
+    local_tactical_thinking_budget: int = _LOCAL_TACTICAL_THINKING_BUDGET
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _consecutive_failures: int = field(default=0, init=False, repr=False, compare=False)
     _circuit_open_until: float = field(default=0.0, init=False, repr=False, compare=False)
@@ -311,7 +336,11 @@ class LLMBackend:
             return
         with self._slot_lock:
             self._fg_inflight += 1
-        self._preempt_local_background()
+            for ev in self._active_bg_events:
+                ev.set()
+            socks = list(self._active_bg_sockets)
+        for sock in socks:
+            _shutdown_socket(sock)
         try:
             yield
         finally:
@@ -482,6 +511,7 @@ class LLMBackend:
         timeout_s: float,
         is_background: bool,
         cancel_events: tuple[threading.Event, ...],
+        max_reasoning_chunks: int | None = None,
     ) -> dict[str, Any]:
         """Execute a cancellable streaming HTTP request to a local OpenAI-compatible server."""
 
@@ -501,6 +531,8 @@ class LLMBackend:
             port: int,
             path: str,
             body_dict: dict[str, Any],
+            *,
+            reasoning_cap: int | None = None,
         ) -> tuple[int, str, dict[str, Any] | None]:
             if _is_cancelled():
                 raise _RequestCancelledError()
@@ -557,9 +589,10 @@ class LLMBackend:
                     is_cancelled=_is_cancelled,
                     deadline=deadline,
                     sock=registered_sock,
+                    max_reasoning_chunks=reasoning_cap,
                 )
                 return resp.status, "", data
-            except _RequestCancelledError:
+            except (_RequestCancelledError, _ReasoningBudgetCapped):
                 raise
             except Exception as exc:
                 if _is_cancelled():
@@ -582,19 +615,92 @@ class LLMBackend:
             if parsed.query:
                 path = f"{path}?{parsed.query}"
 
-            status, err_body, data = _attempt(scheme, host, port, path, stream_payload)
-            if status == 400 and (
-                "response_format" in stream_payload or "reasoning_effort" in stream_payload
-            ):
-                retry_payload = {
-                    k: v
-                    for k, v in stream_payload.items()
-                    if k not in ("response_format", "reasoning_effort")
-                }
-                r_status, r_err, r_data = _attempt(scheme, host, port, path, retry_payload)
-                if 200 <= r_status < 300 and r_data is not None:
-                    return r_data
-                status, err_body = r_status, r_err
+            active_payload = stream_payload
+            try:
+                status, err_body, data = _attempt(
+                    scheme,
+                    host,
+                    port,
+                    path,
+                    active_payload,
+                    reasoning_cap=max_reasoning_chunks,
+                )
+                if status == 400 and (
+                    "response_format" in active_payload or "reasoning_effort" in active_payload
+                ):
+                    active_payload = {
+                        k: v
+                        for k, v in active_payload.items()
+                        if k not in ("response_format", "reasoning_effort")
+                    }
+                    r_status, r_err, r_data = _attempt(
+                        scheme,
+                        host,
+                        port,
+                        path,
+                        active_payload,
+                        reasoning_cap=max_reasoning_chunks,
+                    )
+                    if 200 <= r_status < 300 and r_data is not None:
+                        return r_data
+                    status, err_body, data = r_status, r_err, r_data
+            except _ReasoningBudgetCapped as capped:
+                # Pass 2: Close the bounded thought cleanly using the exact KV-cached prompt prefix.
+                if _is_cancelled():
+                    raise _RequestCancelledError() from capped
+                final_payload = dict(active_payload)
+                msgs = [dict(m) for m in (final_payload.get("messages") or [])]
+                if msgs:
+                    last_content = str(msgs[-1].get("content") or "")
+                    thought_text = capped.thought.strip()
+                    if thought_text:
+                        msgs[-1]["content"] = (
+                            f"{last_content}\n\n[Reasoning notes completed:\n{thought_text}\n]\n"
+                            "Output ONLY the final answer now."
+                        )
+                    else:
+                        msgs[-1]["content"] = f"{last_content}\n\nOutput ONLY the final answer now."
+                final_payload["messages"] = msgs
+                final_payload["reasoning_effort"] = "none"
+                base_max_tokens = int(active_payload.get("max_tokens") or _LOCAL_TACTICAL_MIN_TOKENS)
+                final_payload["max_tokens"] = min(base_max_tokens, 1024)
+                status, err_body, data = _attempt(
+                    scheme,
+                    host,
+                    port,
+                    path,
+                    final_payload,
+                    reasoning_cap=None,
+                )
+                if status == 400 and (
+                    "response_format" in final_payload or "reasoning_effort" in final_payload
+                ):
+                    retry_final = {
+                        k: v
+                        for k, v in final_payload.items()
+                        if k not in ("response_format", "reasoning_effort")
+                    }
+                    # Restore headroom when reasoning_effort="none" is rejected so servers that
+                    # keep thinking enabled do not truncate with empty content.
+                    retry_final["max_tokens"] = max(base_max_tokens, _LOCAL_TACTICAL_MIN_TOKENS)
+                    r_status, r_err, r_data = _attempt(
+                        scheme,
+                        host,
+                        port,
+                        path,
+                        retry_final,
+                        reasoning_cap=None,
+                    )
+                    if 200 <= r_status < 300 and r_data is not None:
+                        return r_data
+                    status, err_body, data = r_status, r_err, r_data
+                if status < 200 or status >= 300 or data is None:
+                    err_msg = f"Model request failed ({status}): {err_body}"
+                    self._record_failure(err_msg)
+                    recorded_failure = True
+                    raise RuntimeError(err_msg) from capped
+                return data
+
             if status < 200 or status >= 300 or data is None:
                 err_msg = f"Model request failed ({status}): {err_body}"
                 self._record_failure(err_msg)
@@ -621,6 +727,7 @@ class LLMBackend:
         is_background: bool = False,
         cancel_events: tuple[threading.Event, ...] = (),
         use_streaming: bool = False,
+        max_reasoning_chunks: int | None = None,
     ) -> dict[str, Any]:
         url = f"{self.base_url.rstrip('/')}/chat/completions"
         if (
@@ -636,6 +743,7 @@ class LLMBackend:
                 timeout_s=timeout_s,
                 is_background=is_background,
                 cancel_events=cancel_events,
+                max_reasoning_chunks=max_reasoning_chunks,
             )
 
         req = urllib.request.Request(
@@ -779,6 +887,26 @@ class LLMBackend:
             response_format=response_format,
         )
 
+        is_strategic = (call_class == _GAME_PLAN_CALL_CLASS) or (call_class in _STRATEGIC_CALL_CLASSES)
+        local_reasoning_cap: int | None = None
+        if (
+            not self._is_online
+            and not is_background
+            and not is_strategic
+            and enable_thinking is not False
+            and self.local_tactical_thinking_budget > 0
+        ):
+            if (
+                thinking_token_budget is not None
+                and not isinstance(thinking_token_budget, bool)
+                and int(thinking_token_budget) > 0
+            ):
+                local_reasoning_cap = max(64, min(512, int(thinking_token_budget)))
+            elif call_class in ("coach.sideboard", "draft.pick"):
+                local_reasoning_cap = max(self.local_tactical_thinking_budget, _LOCAL_DRAFT_THINKING_BUDGET)
+            else:
+                local_reasoning_cap = self.local_tactical_thinking_budget
+
         def _execute(preempt_ev: threading.Event | None = None) -> str:
             if effective_cancel is not None and effective_cancel.is_set():
                 return _CANCELLED_FG_MSG
@@ -793,6 +921,7 @@ class LLMBackend:
                     is_background=is_background,
                     cancel_events=cancel_tuple,
                     use_streaming=not self._is_online,
+                    max_reasoning_chunks=local_reasoning_cap,
                 )
                 if preempt_ev is not None and preempt_ev.is_set():
                     return _CANCELLED_BG_MSG

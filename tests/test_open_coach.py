@@ -2388,3 +2388,349 @@ def test_local_streaming_edge_cases_mulligan_abort_and_session_hooks() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_local_client_thinking_budget_and_brawl_deck_trimming() -> None:
+    """Verify local tactical client-side thinking cap + Pass 2 finalizer, strategic exemption, and Brawl trimming."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen_reqs: list[dict] = []
+    pass2_started = threading.Event()
+    release_pass2 = threading.Event()
+
+    class _BudgetHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_reqs.append(body)
+            user_text = body["messages"][-1]["content"]
+
+            # Pass 1 HTTP 400 when response_format is sent (triggers Pass 1 retry still capped!)
+            if "RETRY_PASS1_400" in user_text and "response_format" in body:
+                err = b"unsupported response_format"
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(err)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err)
+                return
+
+            # Pass 2 finalizer (has reasoning_effort="none")
+            if body.get("reasoning_effort") == "none":
+                if "RETRY_PASS2_400" in user_text:
+                    err = b"unsupported reasoning_effort"
+                    self.send_response(400)
+                    self.send_header("Content-Length", str(len(err)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if "ABORT_IN_PASS2" in user_text:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b'data: {"choices":[{"delta":{"content":"Hold "}}]}\n\n')
+                        self.wfile.flush()
+                        pass2_started.set()
+                        release_pass2.wait(timeout=5.0)
+                    except OSError:
+                        pass
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"Cast Beast Within on Teval."},"finish_reason":"stop"}]}\n\n'
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            # Retry after Pass 2 HTTP 400 (reasoning_effort stripped)
+            if "Output ONLY the final answer now." in user_text:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"Fallback answer ok."},"finish_reason":"stop"}]}\n\n'
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            if user_text == "SHORT_THINK":
+                # Finishes thinking within 2 chunks (< cap) -> single pass!
+                self.wfile.write(b'data: {"choices":[{"delta":{"reasoning":"quick check "}}]}\n\n')
+                self.wfile.write(b'data: {"choices":[{"delta":{"reasoning":"lethal!"}}]}\n\n')
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"Attack for lethal."},"finish_reason":"stop"}]}\n\n'
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if user_text == "WHITESPACE_ONLY_THINK":
+                # Whitespace-only reasoning chunks hit cap -> Pass 2 must not emit empty notes block
+                try:
+                    for _ in range(10):
+                        self.wfile.write(b'data: {"choices":[{"delta":{"reasoning":"   "}}]}\n\n')
+                        self.wfile.flush()
+                except OSError:
+                    pass
+                return
+
+            if user_text == "DRAFT_MEDIUM_THINK":
+                # 12 reasoning chunks: > tactical cap (4), < draft cap (224) -> completes in 1 pass
+                for idx in range(12):
+                    line = json.dumps({"choices": [{"delta": {"reasoning": f"pick {idx} "}}]})
+                    self.wfile.write(f"data: {line}\n\n".encode())
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"Pick Removal."},"finish_reason":"stop"}]}\n\n'
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if user_text == "STRATEGIC_LONG":
+                # Strategic calls emit 230 reasoning chunks (> both tactical 4 and draft 224) -> uncapped!
+                for idx in range(230):
+                    line = json.dumps({"choices": [{"delta": {"reasoning": f"p{idx} "}}]})
+                    self.wfile.write(f"data: {line}\n\n".encode())
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"{\\"plan\\": \\"ramp\\"}"},"finish_reason":"stop"}]}\n\n'
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            # Tactical rambling stream (100 reasoning chunks -> triggers Pass 1 cap -> Pass 2)
+            try:
+                for idx in range(100):
+                    line = json.dumps({"choices": [{"delta": {"reasoning": f"step{idx} "}}]})
+                    self.wfile.write(f"data: {line}\n\n".encode())
+                    self.wfile.flush()
+            except OSError:
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _BudgetHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        be = LLMBackend(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="qwen3:8b",
+            local_tactical_thinking_budget=4,
+            local_bg_cooldown_s=0.0,
+        )
+
+        # 1. Tactical rambling hits client-side cap (4 chunks) and completes cleanly via Pass 2
+        seen_reqs.clear()
+        out = be.complete("sys", "RAMBLE_TACTICAL", call_class="coach.advice")
+        assert out == "Cast Beast Within on Teval."
+        assert len(seen_reqs) == 2
+        assert "reasoning_effort" not in seen_reqs[0]
+        assert seen_reqs[1]["reasoning_effort"] == "none"
+        assert seen_reqs[1]["max_tokens"] == 1024
+        assert "RAMBLE_TACTICAL" in seen_reqs[1]["messages"][-1]["content"]
+        assert "step0 step1 step2 step3" in seen_reqs[1]["messages"][-1]["content"]
+        assert be.circuit_snapshot()["consecutive_failures"] == 0
+
+        # 2. Control: short thinking completes in 1 pass without invoking Pass 2
+        seen_reqs.clear()
+        short_out = be.complete("sys", "SHORT_THINK", call_class="coach.advice")
+        assert short_out == "Attack for lethal."
+        assert len(seen_reqs) == 1
+
+        # 3. Control: strategic calls are NEVER capped (even > 224 chunks), while draft.pick and
+        #    coach.sideboard use the higher 224-chunk budget rather than the 4-chunk tactical cap.
+        for strat_cls in ("background.game_plan", "background.deck_playbook", "draft.build"):
+            seen_reqs.clear()
+            strat_out = be.complete("sys", "STRATEGIC_LONG", call_class=strat_cls)
+            assert strat_out == '{"plan": "ramp"}'
+            assert len(seen_reqs) == 1
+        for draft_cls in ("draft.pick", "coach.sideboard"):
+            seen_reqs.clear()
+            draft_out = be.complete("sys", "DRAFT_MEDIUM_THINK", call_class=draft_cls)
+            assert draft_out == "Pick Removal."
+            assert len(seen_reqs) == 1
+
+        # 4. Pass 2 HTTP 400 retry strips reasoning_effort, restores >=2048 max_tokens, and succeeds
+        seen_reqs.clear()
+        retry_out = be.complete("sys", "RETRY_PASS2_400", call_class="coach.advice")
+        assert retry_out == "Fallback answer ok."
+        assert len(seen_reqs) == 3
+        assert seen_reqs[1].get("reasoning_effort") == "none"
+        assert seen_reqs[1]["max_tokens"] == 1024
+        assert "reasoning_effort" not in seen_reqs[2]
+        assert seen_reqs[2]["max_tokens"] >= 2048
+        assert be.circuit_snapshot()["consecutive_failures"] == 0
+
+        # 5. Pass 1 HTTP 400 retry strips response_format, then hits cap and completes cleanly via Pass 2
+        #    without re-sending response_format.
+        seen_reqs.clear()
+        p1_retry_out = be.complete(
+            "sys",
+            "RETRY_PASS1_400",
+            call_class="coach.advice",
+            response_format={"type": "json_object"},
+        )
+        assert p1_retry_out == "Cast Beast Within on Teval."
+        assert len(seen_reqs) == 3
+        assert "response_format" in seen_reqs[0]
+        assert "response_format" not in seen_reqs[1]
+        assert "response_format" not in seen_reqs[2]
+        assert seen_reqs[2].get("reasoning_effort") == "none"
+        assert be.circuit_snapshot()["consecutive_failures"] == 0
+
+        # 6. Whitespace-only reasoning deltas do not emit an empty [Reasoning notes completed:] block
+        seen_reqs.clear()
+        ws_out = be.complete("sys", "WHITESPACE_ONLY_THINK", call_class="coach.advice")
+        assert ws_out == "Cast Beast Within on Teval."
+        assert "[Reasoning notes completed:" not in seen_reqs[1]["messages"][-1]["content"]
+        assert "Output ONLY the final answer now." in seen_reqs[1]["messages"][-1]["content"]
+
+        # 7. abort_tactical() firing during Pass 2 cancels cleanly with zero circuit-breaker failures
+        seen_reqs.clear()
+        pass2_started.clear()
+        release_pass2.clear()
+        cancel_ev = threading.Event()
+        be.set_tactical_cancel_event(cancel_ev)
+        abort_result: list[str] = []
+
+        def _run_abort_target() -> None:
+            abort_result.append(be.complete("sys", "ABORT_IN_PASS2", call_class="coach.advice"))
+
+        t = threading.Thread(target=_run_abort_target)
+        t.start()
+        assert pass2_started.wait(timeout=3.0), "Pass 2 never started"
+        be.abort_tactical()
+        t.join(timeout=3.0)
+        release_pass2.set()
+        be.set_tactical_cancel_event(None)
+        assert abort_result == ["[BACKEND ERROR] request cancelled"]
+        assert be.circuit_snapshot()["consecutive_failures"] == 0
+
+        # 8. OpenCoachSession trims 99-card Brawl deck_cards on local_compact routine & non-library
+        #    turns, while preserving deck_cards for real GRE SelectN search/scry/surveil decisions,
+        #    groupContext searches, ask_question, and hosted_full.
+        seen_deck_lens: list[tuple[str, int]] = []
+        sess = OpenCoachSession(backend=be)
+        sess.game_state.deck_cards = list(range(80001, 80100))
+        sess.apply_gre_event(
+            {
+                "greToClientEvent": {
+                    "greToClientMessages": [
+                        {
+                            "type": "GREMessageType_GameStateMessage",
+                            "systemSeatIds": [1],
+                            "gameStateMessage": {
+                                "gameStateId": 10,
+                                "turnInfo": {
+                                    "turnNumber": 5,
+                                    "activePlayer": 1,
+                                    "priorityPlayer": 1,
+                                    "phase": "Phase_Main1",
+                                },
+                                "players": [
+                                    {"systemSeatNumber": 1, "lifeTotal": 25},
+                                    {"systemSeatNumber": 2, "lifeTotal": 25},
+                                ],
+                            },
+                        }
+                    ]
+                }
+            }
+        )
+
+        def _capture_advice(state, *, question=None, **_kw):
+            seen_deck_lens.append(("q" if question else "turn", len(state.get("deck_cards") or [])))
+            return "Play Forest."
+
+        sess.coach.get_advice = _capture_advice  # type: ignore[method-assign]
+
+        # Routine local_compact turn -> deck_cards omitted
+        sess.request_advice(force=True, trigger="new_turn")
+        # Real GRE SelectNReq Scry -> deck_cards preserved
+        sess.apply_gre_event(
+            {
+                "greToClientEvent": {
+                    "greToClientMessages": [
+                        {
+                            "type": "GREMessageType_SelectNReq",
+                            "systemSeatIds": [1],
+                            "selectNReq": {
+                                "minSel": 0,
+                                "maxSel": 2,
+                                "context": {"context": "SelectionContext_Scry"},
+                                "ids": [101, 102],
+                            },
+                        }
+                    ]
+                }
+            }
+        )
+        sess.request_advice(force=True, trigger="decision_required")
+        # SelectNReq with groupContext search inside context_raw -> deck_cards preserved
+        sess.game_state.pending_decision = "Select Cards"
+        sess.game_state.decision_context = {
+            "type": "select_n",
+            "context_raw": {"groupContext": "GroupingContext_SearchLibrary"},
+        }
+        sess.game_state.publish_snapshot()
+        sess.request_advice(force=True, trigger="decision_required")
+        # Non-library SelectNReq (Discard) -> deck_cards still omitted on local_compact
+        sess.apply_gre_event(
+            {
+                "greToClientEvent": {
+                    "greToClientMessages": [
+                        {
+                            "type": "GREMessageType_SelectNReq",
+                            "systemSeatIds": [1],
+                            "selectNReq": {
+                                "minSel": 1,
+                                "maxSel": 1,
+                                "context": {"context": "SelectionContext_Discard"},
+                                "ids": [103],
+                            },
+                        }
+                    ]
+                }
+            }
+        )
+        sess.request_advice(force=True, trigger="decision_required")
+        sess.game_state.pending_decision = None
+        sess.game_state.decision_context = None
+        sess.game_state.publish_snapshot()
+        # Ask question ("What are my outs?") -> deck_cards preserved
+        sess.ask_question("What are my outs?")
+        # Hosted full profile -> deck_cards preserved on routine turn
+        be.prompt_profile = "hosted_full"
+        sess.request_advice(force=True, trigger="new_turn")
+
+        assert seen_deck_lens == [
+            ("turn", 0),
+            ("turn", 99),
+            ("turn", 99),
+            ("turn", 0),
+            ("q", 99),
+            ("turn", 99),
+        ]
+    finally:
+        release_pass2.set()
+        server.shutdown()
+        server.server_close()

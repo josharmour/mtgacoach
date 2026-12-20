@@ -1288,9 +1288,37 @@ class OpenCoachSession:
                     model_label = getattr(backend, "model", "") or "model"
                     self._emit_status(f"Thinking ({model_label})…")
                     style = getattr(self.coach, "advice_style", "quick")
+                    # On local single-slot models, omitting full unseen library deck_cards on routine
+                    # turn advice avoids dumping 100-card Brawl lists + draw odds (4K+ uncached tokens
+                    # per turn) into Ollama; keep deck_cards for library-search/scry/surveil decisions,
+                    # Q&A, and hosted Pro.
+                    advice_snap = coach_snap
+                    if getattr(backend, "prompt_profile", "") == "local_compact" and coach_snap.get(
+                        "deck_cards"
+                    ):
+                        dec_ctx = coach_snap.get("decision_context")
+                        if not isinstance(dec_ctx, dict):
+                            dec_ctx = {}
+                        raw_ctx = dec_ctx.get("context_raw")
+                        alt_raw = dec_ctx.get("raw")
+                        dec_header = " ".join(
+                            str(v or "")
+                            for v in (
+                                dec_ctx.get("type"),
+                                dec_ctx.get("context"),
+                                raw_ctx.get("groupContext") if isinstance(raw_ctx, dict) else raw_ctx,
+                                alt_raw.get("groupContext") if isinstance(alt_raw, dict) else "",
+                                coach_snap.get("pending_decision"),
+                            )
+                        ).lower()
+                        is_library_decision = any(
+                            tok in dec_header for tok in ("search", "library", "tutor", "scry", "surveil")
+                        )
+                        if not is_library_decision:
+                            advice_snap = {**coach_snap, "deck_cards": []}
                     with fg_ctx:
                         advice = self.coach.get_advice(
-                            coach_snap,
+                            advice_snap,
                             trigger=current_trigger,
                             style=style,
                             threat=current_threat,
