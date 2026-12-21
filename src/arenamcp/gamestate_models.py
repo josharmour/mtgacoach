@@ -65,6 +65,9 @@ class GameObject:
     owner_seat_id: int
     controller_seat_id: int | None = None
     visibility: str | None = None
+    # GRE GameObjectInfo.viewers: seats explicitly authorized to inspect a
+    # Visibility_Private object (e.g. Heist, Thoughtseize, face-down exile).
+    viewers: list[int] = field(default_factory=list)
     card_types: list[str] = field(default_factory=list)
     subtypes: list[str] = field(default_factory=list)
     power: int | None = None
@@ -173,6 +176,8 @@ class GameObject:
         }
         if self.super_types is not None:
             result["super_types"] = list(self.super_types)
+        if self.viewers:
+            result["viewers"] = list(self.viewers)
         if self.counters:
             result["counters"] = self.counters
         if self.is_attacking and self.attack_target_id is not None:
@@ -242,6 +247,46 @@ class GameObject:
             if value:
                 result[key] = value
         return result
+
+
+def is_object_visible_to_seat(obj: Any, seat_id: int | None) -> bool:
+    """Return True when ``obj`` is legally visible to ``seat_id``.
+
+    Fails closed on face-down objects, sentinel prints (``grp_id <= 4``), and
+    ``Visibility_Hidden``. Public objects are visible; private objects with an
+    explicit GRE ``viewers`` list are visible only to seats listed there (for
+    both opponent cards revealed via Heist/hand inspection and owned private
+    cards); private/unspecified owned objects without an explicit ``viewers``
+    list remain visible to their owner.
+    """
+    if obj is None:
+        return False
+    if getattr(obj, "face_down", False):
+        return False
+    if getattr(obj, "face_down_reason", None) not in (None, 0, ""):
+        return False
+    raw_grp_id = getattr(obj, "grp_id", 0)
+    if isinstance(raw_grp_id, bool):
+        return False
+    try:
+        grp_id = int(raw_grp_id or 0)
+    except (TypeError, ValueError):
+        return False
+    if grp_id <= 4:
+        return False
+    visibility = getattr(obj, "visibility", None)
+    if visibility == "Visibility_Hidden":
+        return False
+    if visibility == "Visibility_Public":
+        return True
+    if type(seat_id) is not int or seat_id <= 0:
+        return False
+    raw_viewers = getattr(obj, "viewers", None)
+    if visibility == "Visibility_Private":
+        if raw_viewers:
+            return any(type(viewer) is int and viewer == seat_id for viewer in raw_viewers)
+        return getattr(obj, "owner_seat_id", None) == seat_id
+    return getattr(obj, "owner_seat_id", None) == seat_id and not raw_viewers
 
 
 @dataclass
