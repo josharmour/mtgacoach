@@ -398,6 +398,9 @@ def playbook_response_format(catalog: dict[int, dict], commanders: list[int]) ->
     return {"type": "json_schema", "json_schema": {"name": "deck_playbook", "strict": True, "schema": schema}}
 
 
+MAX_PROMPT_DIRECTIVES = 12
+
+
 @dataclass
 class DeckPlaybook:
     data: dict
@@ -677,9 +680,21 @@ class DeckPlaybook:
         option_gids: Collection[int] | None = None,
     ) -> tuple[list[dict], list[dict]]:
         """Return ``(stable_directives, triggered_directives)`` for this state and window."""
+        return self.select_user_directives(
+            (self.data or {}).get("user_directives"), state, kinds=kinds, option_gids=option_gids
+        )
+
+    @staticmethod
+    def select_user_directives(
+        raw: Any,
+        state: dict | None,
+        *,
+        kinds: set[str] | None = None,
+        option_gids: Collection[int] | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        """Select a bounded set for prompts, decision guards and player-authored combos."""
         from arenamcp.deck_strategy_editor import is_stable_directive
 
-        raw = (self.data or {}).get("user_directives")
         if not isinstance(raw, list) or not raw:
             return [], []
 
@@ -723,38 +738,18 @@ class DeckPlaybook:
                         if isinstance(gid, int) and not isinstance(gid, bool) and gid > 4:
                             visible_gids.add(gid)
 
-        opp_active_classes: set[str] = set()
-        opp_has_public = False
-        if isinstance(state, dict):
+        # Open mana suggests possible responses, not a confirmed matchup.
+        # Use observed threats or explicit public classifications, never hidden cards.
+        active: set[str] = set()
+        if isinstance(state, dict) and any(
+            isinstance(d, dict) and (d.get("opponent_classes") or d.get("opponent_style")) for d in raw
+        ):
             from arenamcp.opponent_read import OpponentRead
 
-            opp_active_classes.update(str(c).lower() for c in (state.get("active_threat_classes") or ()))
-            opp_active_classes.update(OpponentRead().active_matchup_classes(state))
-            local_seat = state.get("local_seat_id")
-            if type(local_seat) is int and local_seat in (1, 2):
-                from arenamcp.commentary.observations import card_identity_visible
-                from arenamcp.opponent_tricks import (
-                    _card_hidden,
-                    _controller,
-                    _int,
-                    _is_ability,
-                    _owner,
-                    _public_zone_cards,
-                )
+            active.update(OpponentRead().threat_classes(state, include_archetype=True))
+            active.update(str(c).strip().lower() for c in (state.get("active_threat_classes") or ()))
 
-                opp_seat = 3 - local_seat
-                for z in ("command", "battlefield", "stack", "graveyard", "exile"):
-                    for c in _public_zone_cards(state, z):
-                        if _is_ability(c) or _card_hidden(c) or not card_identity_visible(c, z):
-                            continue
-                        if _int(_controller(c) if z == "battlefield" else _owner(c)) == opp_seat:
-                            opp_has_public = True
-                            break
-                    if opp_has_public:
-                        break
-
-        stable: list[dict] = []
-        triggered: list[dict] = []
+        ranked: list[tuple[int, bool, dict]] = []
         for item in raw:
             if not isinstance(item, dict) or item.get("enabled", True) is False:
                 continue
@@ -766,41 +761,33 @@ class DeckPlaybook:
                 # Mulligan rules still belong in mulligan windows, and general rules belong everywhere.
                 if str(item.get("kind") or "").lower() != "general":
                     continue
-            opp_classes = [
-                str(c).strip().lower() for c in (item.get("opponent_classes") or ()) if str(c).strip()
-            ]
-            opp_style = str(item.get("opponent_style") or "").strip()
-            is_matchup = str(item.get("kind") or "").lower() == "matchup" or bool(opp_classes or opp_style)
-            if is_matchup:
-                if (
-                    state is not None
-                    and opp_classes
-                    and opp_has_public
-                    and not (kinds and "mulligan" in kinds)
-                ):
-                    from arenamcp.opponent_read import match_deck_switches
+            tags = {str(c).strip().lower() for c in (item.get("opponent_classes") or ()) if c}
+            style = str(item.get("opponent_style") or "").strip()
+            scoped = bool(tags or style or item.get("kind") == "matchup")
+            if scoped:
+                if not tags and style:
+                    # Older custom labels require an exact classification.
+                    tags.add(style.lower().replace(" ", "_"))
+                if not tags.intersection(active):
+                    continue
 
-                    matched_opp = match_deck_switches(
-                        {c: {"rule": rule_text} for c in opp_classes},
-                        state,
-                        opp_active_classes,
-                    )
-                    if not matched_opp:
-                        continue
-                if state is None or is_stable_directive(item):
-                    stable.append(item)
-                else:
-                    cards = {int(g) for g in (item.get("cards") or ()) if isinstance(g, int) and g > 4}
-                    if not has_zone_info or not cards or bool(visible_gids & cards):
-                        triggered.append(item)
+            stable = is_stable_directive(item)
+            cards = {g for g in (item.get("cards") or ()) if type(g) is int and g > 4}
+            visible = bool(visible_gids & cards)
+            if not stable and has_zone_info and cards and not visible:
                 continue
-            if is_stable_directive(item):
-                stable.append(item)
-                continue
-            cards = {int(g) for g in (item.get("cards") or ()) if isinstance(g, int) and g > 4}
-            if not has_zone_info or not cards or bool(visible_gids & cards):
-                triggered.append(item)
-        return stable, triggered
+            window = bool(kinds and "all" not in dec_kinds and kinds.intersection(dec_kinds))
+            priority = 4 * scoped + 2 * window + visible
+            ranked.append((priority, stable and not scoped, item))
+
+        # Preserve saved order for ties. Keep the original prompt budget even on a full deck.
+        if len(ranked) > MAX_PROMPT_DIRECTIVES:
+            ranked.sort(key=lambda entry: -entry[0])
+        stable_dirs: list[dict] = []
+        triggered: list[dict] = []
+        for _, cacheable, item in ranked[:MAX_PROMPT_DIRECTIVES]:
+            (stable_dirs if cacheable else triggered).append(item)
+        return stable_dirs, triggered
 
     @staticmethod
     def _directive_lines(directives: list[dict], *, heading: str) -> list[str]:
@@ -993,7 +980,9 @@ class DeckPlaybook:
                 f"{self._concise_study_plan(policy['preserve_or_reuse'])}"
             )
 
-        entries = entries_from_playbook(self, deck_cards=state.get("deck_cards") or ())
+        entries = entries_from_playbook(
+            self, deck_cards=state.get("deck_cards") or (), directives=stable_dirs + triggered_dirs
+        )
         snap = evaluate_synergies(entries, state, catalog=self.catalog)
         if snap.live:
             live_parts = [
@@ -1214,7 +1203,7 @@ class DeckPlaybook:
             return f"{header} [{' | '.join(card_bits)}]"
         return header
 
-    def render(self, *, omit_oracle_for: Collection[int] = ()) -> str:
+    def render(self, *, state: dict | None = None, omit_oracle_for: Collection[int] = ()) -> str:
         """The full playbook text.
 
         ``omit_oracle_for``: cards whose rules the prompt already quotes (the
@@ -1222,19 +1211,23 @@ class DeckPlaybook:
         pointer so the rules are not sent twice. A card cited by several
         mechanisms is quoted under the first one and pointed to after that.
         """
-        lines, _ = self._render_lines(omit_oracle_for=omit_oracle_for)
+        lines, _ = self._render_lines(state=state, omit_oracle_for=omit_oracle_for)
         return "\n".join(lines)
 
-    def render_parts(self, *, omit_oracle_for: Collection[int] = ()) -> tuple[str, str, str]:
+    def render_parts(
+        self, *, state: dict | None = None, omit_oracle_for: Collection[int] = ()
+    ) -> tuple[str, str, str]:
         """Return full rendering, invariant core fields, and variable mechanism fields."""
-        lines, core = self._render_lines(omit_oracle_for=omit_oracle_for)
+        lines, core = self._render_lines(state=state, omit_oracle_for=omit_oracle_for)
         return (
             "\n".join(lines),
             "\n".join(value for index, value in enumerate(lines) if index in core),
             "\n".join(value for index, value in enumerate(lines) if index not in core),
         )
 
-    def _render_lines(self, *, omit_oracle_for: Collection[int] = ()) -> tuple[list[str], set[int]]:
+    def _render_lines(
+        self, *, state: dict | None = None, omit_oracle_for: Collection[int] = ()
+    ) -> tuple[list[str], set[int]]:
         """Render full playbook lines alongside indices independent of ``omit_oracle_for``."""
         from arenamcp.match_context import plain_rule, unique_abilities
 
@@ -1282,13 +1275,15 @@ class DeckPlaybook:
             f"Primary plan: {data['primary_plan']}",
             f"Backup plan: {data['backup_plan']}",
         ]
-        stable_dirs, triggered_dirs = self.active_user_directives()
+        stable_dirs, triggered_dirs = self.active_user_directives(state)
+        note_start = len(lines)
         lines.extend(
             self._directive_lines(
                 stable_dirs + triggered_dirs,
                 heading="PLAYER PILOT NOTES (highest priority deck strategy rules):",
             )
         )
+        note_end = len(lines)
         for policy in data["commanders"]:
             lines += [
                 f"COMMANDER {name(policy['card'])}",
@@ -1338,6 +1333,8 @@ class DeckPlaybook:
             for gid in sorted(int(gid) for gid in data["card_roles"])
         )
         core_indices = set(range(mech_start)) | set(range(mech_end, len(lines)))
+        if triggered_dirs:
+            core_indices.difference_update(range(note_start, note_end))
         return lines, core_indices
 
     def export(self, *, include_study: bool = True) -> dict:

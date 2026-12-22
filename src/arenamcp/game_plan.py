@@ -6317,6 +6317,10 @@ class GamePlanManager:
                 playbook = source()
                 if playbook is not None and hasattr(playbook, "render"):
                     quoted = game_state.get("deck_rules_grp_ids") or ()
+                    from arenamcp.deck_strategy import DeckPlaybook
+
+                    if type(playbook) is DeckPlaybook:
+                        return playbook.render(state=game_state, omit_oracle_for=quoted).strip() or None
                     return str(playbook.render(omit_oracle_for=quoted)).strip() or None
             except Exception as error:  # the seed string stands in
                 logger.debug("playbook source failed: %s", error)
@@ -6345,7 +6349,7 @@ class GamePlanManager:
                 book = source()
                 if type(book) is DeckPlaybook:
                     quoted = game_state.get("deck_rules_grp_ids") or ()
-                    fields, core = DeckPlaybook._render_lines(book, omit_oracle_for=quoted)
+                    fields, core = DeckPlaybook._render_lines(book, state=game_state, omit_oracle_for=quoted)
                     if (
                         type(fields) is list
                         and all(type(field) is str for field in fields)
@@ -6968,18 +6972,22 @@ class GamePlanManager:
         try:
             from arenamcp.synergy_tracker import entries_from_playbook, evaluate_synergies
 
+            selected = None
             active_fn = getattr(book, "active_user_directives", None)
             if callable(active_fn):
                 stable_dirs, triggered_dirs = active_fn(game_state)
+                selected = stable_dirs + triggered_dirs
                 plan.applied_directives = [
                     {"id": str(d.get("id") or ""), "title": str(d.get("title") or "")}
-                    for d in (stable_dirs + triggered_dirs)
+                    for d in selected
                     if isinstance(d, dict) and d.get("title")
                 ]
             else:
                 plan.applied_directives = []
 
-            entries = entries_from_playbook(book, deck_cards=game_state.get("deck_cards") or ())
+            entries = entries_from_playbook(
+                book, deck_cards=game_state.get("deck_cards") or (), state=game_state, directives=selected
+            )
             if entries:
                 snap = evaluate_synergies(entries, game_state, catalog=getattr(book, "catalog", None))
                 plan.live_synergies = [dict(x) for x in snap.live]

@@ -212,6 +212,8 @@ def _can_pay(
 def entries_from_playbook(
     playbook: Any,
     *,
+    state: dict | None = None,
+    directives: list[dict] | None = None,
     deck_cards: Iterable[int] = (),
     card_facts_map: dict[str, dict[str, Any]] | None = None,
 ) -> list[SynergyEntry]:
@@ -233,9 +235,13 @@ def entries_from_playbook(
 
     # 1. User-authored combo/sequence directives take highest priority and override
     # matching signatures from AI studies or mechanisms.
-    raw_directives = data.get("user_directives") if isinstance(data, dict) else None
-    if isinstance(raw_directives, list):
-        for d in raw_directives:
+    if directives is None and data.get("user_directives"):
+        from arenamcp.deck_strategy import DeckPlaybook
+
+        stable, triggered = DeckPlaybook.select_user_directives(data["user_directives"], state)
+        directives = stable + triggered
+    if directives:
+        for d in directives:
             if not isinstance(d, dict) or d.get("enabled", True) is False:
                 continue
             syn = d.get("synergy")
@@ -750,7 +756,7 @@ def player_synergy_facts(coach: Any, state: dict[str, Any]) -> dict[str, Any] | 
             return None
         raw_cat = getattr(playbook, "catalog", None)
         cat = raw_cat if isinstance(raw_cat, dict) else None
-        entries = entries_from_playbook(playbook, deck_cards=state.get("deck_cards") or ())
+        entries = entries_from_playbook(playbook, deck_cards=state.get("deck_cards") or (), state=state)
         if not entries:
             return None
         snap = evaluate_synergies(entries, state, catalog=cat)

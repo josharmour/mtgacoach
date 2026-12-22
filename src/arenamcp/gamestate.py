@@ -47,6 +47,7 @@ from arenamcp.gamestate_models import (
     ZoneType,
     _parse_object_kind,
     _parse_zone_type,
+    is_object_visible_to_seat,
 )
 from arenamcp.gamestate_persistence import (
     MATCH_STATE_MAX_AGE,
@@ -1178,6 +1179,7 @@ class GameState(_GameStateAnnotationsMixin):
                             if obj_data.get("visibility") in (None, "")
                             else str(obj_data.get("visibility"))
                         ),
+                        viewers=[v for v in _ensure_int_list(obj_data.get("viewers", [])) if v > 0],
                         card_types=[str(item) for item in obj_data.get("card_types", []) if item is not None],
                         super_types=_coerce_str_list(obj_data["super_types"])
                         if "super_types" in obj_data
@@ -2274,7 +2276,8 @@ class GameState(_GameStateAnnotationsMixin):
             "decision_seat_id": self.decision_seat_id,
             # Offered triggers can still be in Arena's pending-ability zone,
             # before they belong to the stack (#313). Expose only the current
-            # request's known ability objects, never the whole object cache.
+            # request's known offered objects (never the whole object cache),
+            # including cards privately revealed to our seat via GRE viewers.
             "pending_selection_objects": [
                 {
                     **obj.to_dict(),
@@ -2293,8 +2296,10 @@ class GameState(_GameStateAnnotationsMixin):
                         and obj.object_kind == GameObjectKind.ABILITY
                     )
                     or (
-                        (self.decision_context or {}).get("id_type") == "IdType_InstanceId"
-                        and obj.visibility == "Visibility_Public"
+                        (self.decision_context or {}).get("context_raw")
+                        != "SelectionContext_TriggeredAbility"
+                        and (self.decision_context or {}).get("id_type") == "IdType_InstanceId"
+                        and is_object_visible_to_seat(obj, self.local_seat_id)
                     )
                 )
             ],
@@ -3409,6 +3414,7 @@ class GameState(_GameStateAnnotationsMixin):
             owner_seat_id = existing_obj.owner_seat_id
             controller_seat_id = existing_obj.controller_seat_id
             visibility = existing_obj.visibility
+            viewers = list(existing_obj.viewers)
             power = existing_obj.power
             toughness = existing_obj.toughness
             is_tapped = existing_obj.is_tapped
@@ -3439,6 +3445,7 @@ class GameState(_GameStateAnnotationsMixin):
             owner_seat_id = 0
             controller_seat_id = None
             visibility = None
+            viewers = []
             power = None
             toughness = None
             is_tapped = False
@@ -3488,6 +3495,12 @@ class GameState(_GameStateAnnotationsMixin):
             controller_seat_id = obj_data["controllerSeatId"]
         if "visibility" in obj_data:
             visibility = obj_data["visibility"]
+        if visibility == "Visibility_Hidden":
+            viewers = []
+        elif "viewers" in obj_data:
+            viewers = [v for v in _ensure_int_list(obj_data["viewers"]) if v > 0]
+        elif "type" in obj_data or (existing_obj is not None and existing_obj.zone_id != zone_id):
+            viewers = []  # protobuf omits empty repeated fields; zone transfer clears prior viewers
 
         if "power" in obj_data:
             p = obj_data["power"]
@@ -3653,6 +3666,7 @@ class GameState(_GameStateAnnotationsMixin):
             owner_seat_id=owner_seat_id,
             controller_seat_id=controller_seat_id,
             visibility=visibility,
+            viewers=viewers,
             card_types=card_types,
             super_types=super_types,
             subtypes=subtypes,

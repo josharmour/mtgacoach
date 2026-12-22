@@ -462,6 +462,22 @@ def _handle_decision_message(game_state: "GameState", msg_type: str, msg: dict) 
         }
         if attack_request_needs_validation(req):
             game_state.decision_context["attack_declaration_needs_validation"] = True
+            # Arena can serialize the cost as a single empty message. Preserve
+            # its provenance separately from the conservative declaration flag.
+            request_id = [msg.get("gameStateId"), msg.get("msgId")]
+            if (
+                isinstance(req, dict)
+                and req.get("manaCost") == [{}]
+                and req.get("canSubmitAttackers") is True
+                and req.get("qualifiedAttackers")
+                and req["qualifiedAttackers"] == req.get("attackers")
+                and all(type(i) is int and i > 0 for i in request_id)
+                and not attack_request_needs_validation({**req, "manaCost": []})
+            ):
+                game_state.decision_context["empty_attack_cost_request"] = {
+                    "id": request_id,
+                    "attackers": legal_attackers,
+                }
         return False
 
     elif msg_type == "GREMessageType_DeclareBlockersReq":
@@ -1055,7 +1071,7 @@ def _handle_select_n_req(game_state: "GameState", msg: dict) -> bool:
     if subtype_ids:
         names = subtype_names()
         option_cards += [names.get(subtype) or f"Creature type #{subtype}" for subtype in subtype_ids]
-    is_grp_id_selection = "grpid" in str(id_type).lower().replace("_", "")
+    is_instance_id = str(id_type).lower().replace("_", "") in {"instanceid", "idtypeinstanceid"}
     for oid in (
         option_ids[:20]
         if color_ids is None
@@ -1069,7 +1085,7 @@ def _handle_select_n_req(game_state: "GameState", msg: dict) -> bool:
         obj = game_state.game_objects.get(oid)
         if obj and obj.grp_id:
             grp_id = obj.grp_id
-        elif obj is None and not is_grp_id_selection:
+        elif obj is None and is_instance_id:
             player_label = _format_player_option_label(game_state, oid)
             if player_label:
                 option_cards.append(player_label)

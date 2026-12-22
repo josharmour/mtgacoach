@@ -379,7 +379,7 @@ class OpponentRead:
                     }
         return inferences
 
-    def threat_classes(self, state: dict | None) -> list[str]:
+    def threat_classes(self, state: dict | None, *, include_archetype: bool = False) -> list[str]:
         """Return active public opponent threat categories for G4 strategy switches.
 
         Derived purely from public opposing zone objects and card text/facts —
@@ -403,6 +403,7 @@ class OpponentRead:
         )
 
         classes: set[str] = set()
+        public_names: set[str] = set()
         spot_removal_count = 0
         ramp_count = 0
         lifegain_count = 0
@@ -435,6 +436,14 @@ class OpponentRead:
                 seat = _int(_controller(card) if zone == "battlefield" else _owner(card))
                 if seat != opponent:
                     continue
+                if (
+                    include_archetype
+                    and _int(_owner(card)) == opponent
+                    and not generated_or_changed_print(card)
+                    and card.get("object_kind", "CARD") == "CARD"
+                    and not _is_land(card)
+                ):
+                    public_names.add(str(card.get("name") or "").strip().lower())
                 if zone == "command":
                     classes.add("commander_centric")
                 type_line = str(card.get("type_line") or "").lower()
@@ -612,7 +621,11 @@ class OpponentRead:
             classes.add("lifegain_drain")
         if midrange_value_count >= 2 and "aggro_burn" not in classes and "fast_combo" not in classes:
             classes.add("midrange_value")
+        if include_archetype and len(public_names) >= 2:
+            from arenamcp.opponent_model import OpponentModel
 
+            if tag := OpponentModel.pilot_matchup(public_names):
+                classes.add(tag)
         return sorted(classes)
 
     def active_matchup_classes(self, state: dict | None, *, posture: Any = None) -> list[str]:
