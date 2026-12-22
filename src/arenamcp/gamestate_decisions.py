@@ -886,6 +886,28 @@ def _handle_decision_message(game_state: "GameState", msg_type: str, msg: dict) 
     return False  # Unhandled message type
 
 
+def _format_player_option_label(game_state: "GameState", seat_id: int) -> str:
+    """Format a live player seat as a readable SelectN option label, or '' if unknown."""
+    player = (game_state.players or {}).get(seat_id)
+    if player is None:
+        return ""
+    details: list[str] = []
+    life = getattr(player, "life_total", None)
+    if isinstance(life, int):
+        details.append(f"{life} life")
+    counters = getattr(player, "counters", None) or {}
+    for counter_type, count in sorted(counters.items()):
+        if isinstance(count, int) and count > 0:
+            suffix = "" if count == 1 else "s"
+            details.append(f"{count} {counter_type} counter{suffix}")
+    if seat_id == game_state.local_seat_id:
+        return f"You (seat {seat_id}, {', '.join(details)})" if details else f"You (seat {seat_id})"
+    opp_name = str(getattr(game_state, "opponent_name", "") or "").strip()
+    if opp_name:
+        return f"Opponent {opp_name} ({', '.join(details)})" if details else f"Opponent {opp_name}"
+    return f"Opponent (seat {seat_id}, {', '.join(details)})" if details else f"Opponent (seat {seat_id})"
+
+
 def _handle_select_n_req(game_state: "GameState", msg: dict) -> bool:
     """Handle SelectNReq messages (scry, discard, choose creature, etc.)."""
     import time as _time
@@ -1049,6 +1071,7 @@ def _handle_select_n_req(game_state: "GameState", msg: dict) -> bool:
     if subtype_ids:
         names = subtype_names()
         option_cards += [names.get(subtype) or f"Creature type #{subtype}" for subtype in subtype_ids]
+    is_instance_id = str(id_type).lower().replace("_", "") in {"instanceid", "idtypeinstanceid"}
     for oid in (
         option_ids[:20]
         if color_ids is None
@@ -1062,6 +1085,12 @@ def _handle_select_n_req(game_state: "GameState", msg: dict) -> bool:
         obj = game_state.game_objects.get(oid)
         if obj and obj.grp_id:
             grp_id = obj.grp_id
+        elif obj is None and is_instance_id:
+            player_label = _format_player_option_label(game_state, oid)
+            if player_label:
+                option_cards.append(player_label)
+                continue
+            grp_id = oid
         else:
             grp_id = oid
 
