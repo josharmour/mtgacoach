@@ -12,6 +12,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from arenamcp.opponent_model import OpponentModel
+
 logger = logging.getLogger(__name__)
 
 DIRECTIVE_KINDS: frozenset[str] = frozenset(
@@ -21,7 +23,7 @@ VALID_ZONES: frozenset[str] = frozenset(
     {"hand", "battlefield", "graveyard", "exile", "command", "library", "stack"}
 )
 SOFT_DIRECTIVE_CAP = 8
-MAX_DIRECTIVES = 12
+MAX_DIRECTIVES = 50
 _STABLE_KINDS: frozenset[str] = frozenset({"general", "mulligan", "commander"})
 
 BLANK_STRATEGY_TEMPLATE_EN = """# Deck Strategy Template (MTGA Coach)
@@ -209,8 +211,37 @@ _MATCHUP_SCOPE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         re.compile(r"\b(?:commander[- ]centric)\b|統率者依存", re.I),
     ),
 )
+MATCHUP_TAGS = {
+    config["pilot_tag"]: name.removeprefix("Standard ")
+    for name, config in OpponentModel.ARCHETYPE_SIGNATURES.items()
+    if "pilot_tag" in config
+}
+MATCHUP_TAGS.update({key: label for key, label, _ in _MATCHUP_SCOPE_PATTERNS})
 _VS_PHRASE_RE = re.compile(r"\b(?:against|versus|vs\.?)\s+([^,.;:!?\n：:]{2,64})", re.I)
 _VS_JP_RE = re.compile(r"(?:^|[\s・\-])対(?!戦|象|策|応|処|峙)\s*([^\s、。，,:：!！?？\n]{2,32})")
+
+
+def with_matchup_tags(directive: dict[str, Any], tags: list[str]) -> dict[str, Any]:
+    """Replace inferred scope without rewriting the rule, its decision window or its guards."""
+    if (
+        not isinstance(tags, list)
+        or len(tags) > 4
+        or any(not isinstance(key, str) or key not in MATCHUP_TAGS for key in tags)
+    ):
+        raise ValueError("Choose up to four listed matchup tags.")
+    updated = dict(directive, updated_at=time.time())
+    updated.pop("opponent_style", None)
+    updated.pop("opponent_classes", None)
+    if tags:
+        keys = [key for key in MATCHUP_TAGS if key in tags]
+        updated["opponent_classes"] = keys
+        label = ", ".join(MATCHUP_TAGS[key] for key in keys)
+        if len(label) > 80:
+            label = ", ".join(MATCHUP_TAGS[key].split(" / ")[0] for key in keys)
+        updated["opponent_style"] = label
+    elif updated.get("kind") == "matchup":
+        updated["kind"] = "general"
+    return updated
 
 
 def infer_matchup_scope(user_text: str) -> tuple[str, list[str]]:
@@ -686,7 +717,7 @@ _BATCH_COMPILER_SYSTEM_PROMPT = (
     "You translate a Magic: The Gathering player's multi-rule Deck Strategy Template (written in English, "
     "Japanese, or mixed language) into a list of crisp, Oracle-grounded English directives for MTGA Coach.\n\n"
     "Follow these rules for EVERY item in the template:\n"
-    "1. Produce one concise directive per numbered template rule (up to 12 total), preserving the player's "
+    f"1. Produce one concise directive per numbered template rule (up to {MAX_DIRECTIVES} total), preserving the player's "
     "intent and section context (Win Condition/Combo, Mulligan, Sequencing/Mana, Matchup Pivots, Hate/Recovery).\n"
     "2. Link every deck card referenced by exact grp_id in `cards` and exact English name in `card_names` "
     "(resolving Japanese names or shorthand against the COMPLETE DECK ORACLE REFERENCE). Keep `cards` restricted "
@@ -1067,7 +1098,11 @@ def compile_strategy_template(
                 )
                 compiled_directives = []
 
-    if not compiled_directives:
+    # A partial model reply must never silently drop the rest of a long import.
+    if len(compiled_directives) != len(items):
+        compiled_directives.clear()
+        summary_diff.clear()
+        all_warnings.clear()
         seen_ids = set(existing_ids)
         offline_warn = backend is not None
         for item in items:
@@ -1131,7 +1166,9 @@ def apply_user_directives_batch(
         raise ValueError("Batch contained no valid directives.")
 
     if replace_existing:
-        final_list = normalized_batch[:MAX_DIRECTIVES]
+        if len(normalized_batch) > MAX_DIRECTIVES:
+            raise ValueError(f"Import would exceed the {MAX_DIRECTIVES}-note cap.")
+        final_list = normalized_batch
     else:
         existing_id_set = {
             str(item.get("id") or "") for item in existing if isinstance(item, dict) and item.get("id")
@@ -1362,7 +1399,7 @@ def apply_user_directive(playbook: Any, directive: dict[str, Any]) -> Any:
     if not replaced:
         if len(updated) >= MAX_DIRECTIVES:
             raise ValueError(
-                f"Maximum of {MAX_DIRECTIVES} pilot notes per deck reached; remove or disable one first."
+                f"Maximum of {MAX_DIRECTIVES} pilot notes per deck reached. Delete a note first."
             )
         updated.insert(0, norm)
     return _with_directives(playbook, updated, snapshot_prev=True)
@@ -1463,6 +1500,7 @@ __all__ = [
     "BLANK_STRATEGY_TEMPLATE_EN",
     "BLANK_STRATEGY_TEMPLATE_JP",
     "DIRECTIVE_KINDS",
+    "MATCHUP_TAGS",
     "MAX_DIRECTIVES",
     "SOFT_DIRECTIVE_CAP",
     "VALID_ZONES",
@@ -1482,4 +1520,5 @@ __all__ = [
     "reset_user_directives",
     "toggle_user_directive",
     "undo_user_directives",
+    "with_matchup_tags",
 ]

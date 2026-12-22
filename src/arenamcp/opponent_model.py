@@ -57,6 +57,7 @@ class OpponentModel:
     # Metagame Archetype Signatures
     ARCHETYPE_SIGNATURES: dict[str, dict[str, Any]] = {
         "Standard Mono-Red Aggro": {
+            "pilot_tag": "mono_red_aggro",
             "colors": ["R"],
             "signatures": {
                 "monastery swiftspear",
@@ -79,6 +80,7 @@ class OpponentModel:
             "combat_tricks": "High risk of +2/+0 pump and trample tricks on unblocked attackers.",
         },
         "Standard Dimir / Golgari Midrange": {
+            "pilot_tag": "dimir_golgari_midrange",
             "colors": ["B", "U", "G"],
             "signatures": {
                 "cut down",
@@ -104,6 +106,7 @@ class OpponentModel:
             "combat_tricks": "Low combat trick threat; heavy targeted instant removal.",
         },
         "Standard Azorius / UW Control": {
+            "pilot_tag": "azorius_control",
             "colors": ["W", "U"],
             "signatures": {
                 "no more lies",
@@ -134,6 +137,7 @@ class OpponentModel:
             "combat_tricks": "Flash Wandering Emperor or instant removal on attackers.",
         },
         "Standard Boros / White Convoke": {
+            "pilot_tag": "boros_convoke",
             "colors": ["W", "R"],
             "signatures": {
                 "novice inspector",
@@ -153,6 +157,7 @@ class OpponentModel:
             "combat_tricks": "Imodane's Recruiter (+1/+0 team haste) and Convoke surge plays.",
         },
         "Standard Domain / 5C Ramp": {
+            "pilot_tag": "domain_ramp",
             "colors": ["W", "U", "B", "R", "G"],
             "signatures": {
                 "topiary stomper",
@@ -173,6 +178,18 @@ class OpponentModel:
             "combat_tricks": "Archangel of Wrath kicker burn and Atraxa ETB refill.",
         },
     }
+
+    @classmethod
+    def pilot_matchup(cls, public_names: set[str]) -> str | None:
+        """Only apply a player's named-deck rules on distinct, unambiguous public evidence."""
+        scores = [
+            (len(public_names & cfg["signatures"]), cfg["pilot_tag"])
+            for cfg in cls.ARCHETYPE_SIGNATURES.values()
+            if "pilot_tag" in cfg
+        ]
+        best = max((score for score, _ in scores), default=0)
+        winners = [tag for score, tag in scores if score == best]
+        return winners[0] if best >= 2 and len(winners) == 1 else None
 
     @classmethod
     def classify(cls, game_state: dict[str, Any]) -> OpponentProfile:

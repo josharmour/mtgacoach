@@ -921,9 +921,12 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
                 pass
             pb_data = getattr(self._deck_playbook, "data", None)
             if isinstance(pb_data, dict):
-                directives = pb_data.get("user_directives")
-                if directives:
-                    texts.append(str(directives))
+                from arenamcp.deck_strategy import DeckPlaybook
+
+                stable, triggered = DeckPlaybook.select_user_directives(
+                    pb_data.get("user_directives"), game_state, kinds={"mulligan"}
+                )
+                texts.extend(d["rule_text"] for d in stable + triggered)
         return any(self._text_requests_draw_first(t) for t in texts)
 
     def deterministic_advice(
