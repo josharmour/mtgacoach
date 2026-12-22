@@ -1467,7 +1467,11 @@ class RulesEngine:
         is_main_phase = "Main" in phase
 
         if is_active_player and is_main_phase and is_stack_empty:
-            if local_player.get("lands_played", 0) < 1:
+            # recorded game: budget-aware — extra-drop grants (Icetill
+            # Explorer) raise the per-turn allowance above one.
+            from arenamcp.land_drop_budget import land_drop_budget
+
+            if local_player.get("lands_played", 0) < land_drop_budget(game_state, local_seat):
                 # Check hand for lands
                 hand = game_state.get("hand", [])
                 for card in hand:

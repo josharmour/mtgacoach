@@ -86,6 +86,7 @@ from arenamcp.game_plan import (
     is_unavailable_text,
     llm_available,
 )
+from arenamcp.land_drop_budget import land_drop_budget, land_drop_note
 from arenamcp.mana import (
     get_local_seat_id,
     has_autotap_solution,
@@ -2286,7 +2287,14 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
             lands_played_count = max(lands_played_count, lands_entered_this_turn)
 
         _stack = game_state.get("stack", [])
-        has_land_drop = is_my_turn and "Main" in phase and len(_stack) == 0 and lands_played_count == 0
+        # recorded game: budget-aware — an unspent extra drop (Icetill
+        # Explorer) still unlocks the post-land planning lines.
+        has_land_drop = (
+            is_my_turn
+            and "Main" in phase
+            and len(_stack) == 0
+            and lands_played_count < land_drop_budget(game_state, local_seat)
+        )
         if not (has_land_drop and valid_moves):
             return lines
 
@@ -4179,7 +4187,11 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         local_player = next((p for p in game_state.get("players", []) if p.get("is_local")), None)
         lands_played = local_player.get("lands_played", 0) if local_player else 0
         stack = game_state.get("stack", [])
-        can_play_land = (lands_played == 0) and is_my_turn and "Main" in phase and len(stack) == 0
+        # recorded game: budget-aware — extra-drop grants (Icetill Explorer)
+        # keep hand lands marked LAND past the first drop instead of HOLD.
+        can_play_land = (
+            lands_played < land_drop_budget(game_state) and is_my_turn and "Main" in phase and len(stack) == 0
+        )
         hand_name_counts = Counter(c.get("name", "Unknown") for c in hand)
         hand_name_seen: dict[str, int] = {}
         hand_rules_shown: set[tuple[str, str]] = set()
@@ -5371,13 +5383,26 @@ class CoachEngine(_AdvicePostprocessMixin, _CoachAnalysisMixin):
         # lags for seconds after a drop — the CURRENT window's menu is the
         # authority. "Land: AVAILABLE" with no "Play Land:" entry produced
         # play_land hallucinations (Forest #3, 2026-07-05 22:50).
+        # recorded game: the menu stays authoritative past the first drop when
+        # a card grants more (Icetill Explorer): the binary lands_played==0
+        # check printed "Land: USED (1)" while three Play Land options were
+        # still legal, and the typed decision passed the drop away.
         lands_played = local_player.get("lands_played", 0) if local_player else 0
         has_land_entry = any(
             str(la).strip().lower().startswith(("play land:", "action: playmdfc"))
             for la in (game_state.get("legal_actions") or [])
         )
-        if is_your_turn and lands_played == 0 and has_land_entry:
-            lines.append("Land: AVAILABLE")
+        if is_your_turn and has_land_entry:
+            if lands_played == 0:
+                lines.append("Land: AVAILABLE")
+            else:
+                note = land_drop_note(game_state, local_seat)
+                if note:
+                    lines.append(f"Land: AVAILABLE ({note}; {lands_played} already played)")
+                else:
+                    lines.append(
+                        f"Land: AVAILABLE ({lands_played} already played; a further land play is still legal)"
+                    )
         elif is_your_turn and lands_played == 0:
             lines.append("Land: not playable in this window (no Play Land action)")
         elif is_your_turn:
