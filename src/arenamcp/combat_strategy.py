@@ -1599,7 +1599,7 @@ class _Doomed:
     shield: int  # extra damage the rest of the attack gets through while ``group`` eats it
     gained: int  # the opponent's lifelink gain from the block
     deficit: int  # its own damage minus what it buys (the larger, the worse the attack)
-    kind: str = "fed"  # "fed": dies for nothing; "bounce" / "engine": see _wasted_attack
+    kind: str = "fed"  # "fed": dies for nothing; "bounce" / "engine" / "keep_engine": see _wasted_attack
     note: str = ""  # bounce: their trick exposure; engine: the burn spell that kills the blocker
 
 
@@ -1608,6 +1608,27 @@ _CAST_ENGINE = re.compile(
     r"\bprowess\b|\bmagecraft\b|\bwhenever you cast (?:a|an|your first|your second) "
     r"(?:noncreature|instant|sorcery|instant or sorcery)\b|\bwhenever you cast a spell\b"
 )
+
+
+# A creature that adds mana whenever we tap a creature for mana (Badgermole Cub): the
+# engine an attack taps out of its own mana job.
+_TAP_ENGINE = re.compile(r"\bwhenever you tap a creature for mana,?\s*add\b")
+
+
+def _lone_mana_engine(attacker: dict, rest: list[dict]) -> bool:
+    """recorded game: whether a free bounce should hold a lone mana engine attacker.
+
+    True only for a non-vigilant engine ("whenever you tap a creature for mana,
+    add ...") attacking alone (``rest`` empty) that gains no life from the
+    block (lifelink): the attack buys nothing else, and tapping it would
+    forfeit the mana it could have added. Called only with known trick
+    exposure; a live exposure whose trick kills is already a "bounce" hold.
+    """
+    if rest or _has(attacker, "vigilance"):
+        return False
+    if not _TAP_ENGINE.search(_rules_text(attacker)):
+        return False
+    return not _lifelink_gain(attacker)
 
 
 def _hand_burn(state: dict) -> list[tuple[str, int]]:
@@ -1654,6 +1675,11 @@ def _wasted_attack(
       magecraft, "whenever you cast...") is not traded for a blocker with no
       bigger a body (power + toughness) that burn in hand (``burn``,
       unkicked) kills.
+    - "keep_engine" (recorded game, 2026-12-23 T6): a lone Badgermole Cub 2/2
+      bounced for free by an untapped Strict Proctor 1/3 with the opponent
+      tapped out. A non-vigilant mana engine ("whenever you tap a creature for
+      mana, add ...") attacking alone gains no life from the block, and no
+      trick of theirs kills it, so the attack buys nothing: keep it untapped.
 
     Only without an attack trigger (``payoff``), a pump of ours for it, or an
     affordable removal trick that changes the combat, and only when the rest of
@@ -1674,12 +1700,17 @@ def _wasted_attack(
         if outcome.damage_through:
             continue
         if not outcome.attacker_died and not outcome.blockers_died:
-            if exposure is None or not exposure.live:
-                continue
+            if exposure is None:
+                continue  # unknown exposure: a trick might still turn the bounce into a kill
             tricked = _pumped(blocker, combat_solver.TRICK_PUMP, combat_solver.TRICK_PUMP)
-            if not _resolve_attacker(attacker, [tricked]).attacker_died:
+            if exposure.live and _resolve_attacker(attacker, [tricked]).attacker_died:
+                kind, note = "bounce", exposure.describe()
+            elif _lone_mana_engine(attacker, rest):
+                # recorded game: with no trick able to kill it the empty bounce buys the
+                # engine nothing too; attacking would only tap it out of its mana job.
+                kind, note = "keep_engine", ""
+            else:
                 continue
-            kind, note = "bounce", exposure.describe()
         elif outcome.attacker_died and len(outcome.blockers_died) == 1 and engine:
             # Bodies, not _material: that prices the Gourmand's card draw and not our prowess.
             if int(blocker["power"]) + int(blocker["toughness"]) > int(attacker["power"]) + int(
@@ -2071,8 +2102,10 @@ def losing_attackers(
         gets through, with flying/reach, menace, first strike, deathtouch,
         trample and indestructible modelled by the combat solver; or one
         blocker absorbs it with nothing dying while their open mana and hand
-        make a trick the kill, or it is a creature our spells grow trading
-        evenly with a blocker our burn in hand kills (``_wasted_attack``);
+        make a trick the kill, a lone non-vigilant mana engine bounces for
+        free with no trick that can kill it, or it is a creature our spells
+        grow trading evenly with a blocker our burn in hand kills
+        (``_wasted_attack``);
       - what it buys is less than its own damage: the rest of the attack
         gets fewer extra points through their best blocks while that group
         is busy, minus the group's lifelink gain (``_doomed``);
@@ -2522,6 +2555,11 @@ def _losing_reason(
         reason = (
             f"{blocked_by} can block {name} {body} for free: neither dies and nothing gets through, "
             f"while their {verdict.note} make a trick on that block a kill"
+        )
+    elif verdict.kind == "keep_engine":
+        reason = (
+            f"{blocked_by} can block {name} {body} for free: neither dies and nothing gets through, "
+            "so keep the mana engine untapped"
         )
     elif verdict.kind == "engine":
         reason = (
