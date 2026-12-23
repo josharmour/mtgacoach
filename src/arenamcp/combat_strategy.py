@@ -52,21 +52,29 @@ def unproductive_attackers(state: dict, pending: dict | None = None) -> set[int]
     """Known zero-power choices with no visible non-damage reason to attack.
 
     Preserve mandatory attacks and abstain when rules text offers an attack
-    payoff, a pump trick, or damage based on toughness. Unknown power is not zero.
+    payoff, a pump trick, or damage based on toughness. Unknown power is not
+    zero. Pump text only abstains while it can still reach the attacker
+    (recorded game). A "this creature gets +" pump on another known
+    positive-power source feeds only itself; an ambiguous "it" subject may
+    name the pump's target and is not read as self; and an until-end-of-turn
+    enters-trigger pump is spent once the card has outlived its entry turn.
+    None of those excuse a different zero-power creature.
     """
     local = next((p.get("seat_id") for p in state.get("players", []) if p.get("is_local")), None)
     if local is None:
         return set()
     battlefield = state.get("battlefield") or []
+    try:
+        turn = int((state.get("turn") or {}).get("turn_number"))
+    except (TypeError, ValueError):
+        turn = None
     for card in battlefield:
         text = (card.get("oracle_text") or "").lower()
         if "combat damage" in text and "toughness" in text:
             return set()
-        if card.get("controller_seat_id", card.get("owner_seat_id")) == local and re.search(
-            r"\battack(?:s|ing|ed|ers?)?\b|\b(?:exert|exalted|annihilator|battle cry|myriad|melee)\b"
-            r"|gets?\s+\+|base power",
-            text,
-        ):
+        if card.get("controller_seat_id", card.get("owner_seat_id")) != local:
+            continue
+        if _ATTACK_WORD_PAYOFF.search(text) or _pump_reaches_zero_power(card, text, turn):
             return set()
     for card in state.get("hand") or []:
         text = (card.get("oracle_text") or "").lower()
@@ -87,6 +95,108 @@ def unproductive_attackers(state: dict, pending: dict | None = None) -> set[int]
         except (ValueError, TypeError):
             continue
     return result
+
+
+# recorded game: the zero-power guard stood aside for a 0/1 Birds of Paradise on
+# two pumps that could never reach it: Aberrant Manawurm's "this creature gets
+# +X/+0" (a self-pump on a known positive-power source) and Nylea's Oracle's
+# "When this creature enters, ... creatures you control get +X/+X ... until end
+# of turn" (a one-shot trigger that resolved turns before the attack). Attack-
+# trigger and keyword text still abstains the whole guard, as before; only pump
+# text is judged on whether it can actually reach a different creature: a
+# zero-power candidate may pump itself, an ambiguous "it" subject may name the
+# pump's target, and a spent pump must be an until-end-of-turn effect that
+# belongs to an enters trigger the card has outlived (never one on a later
+# line, since oracle text puts each ability on its own line).
+_ATTACK_WORD_PAYOFF = re.compile(
+    r"\battack(?:s|ing|ed|ers?)?\b|\b(?:exert|exalted|annihilator|battle cry|myriad|melee)\b"
+)
+_PUMP_TEXT = re.compile(r"gets?\s+\+|base power")
+# "it" is deliberately absent: "Choose target creature. It gets +2/+0" may
+# refer to the target, so only an explicit "this creature"/"~" subject proves
+# the pump feeds its own card.
+_SELF_PUMP_SUBJECT = re.compile(r"\b(?:this creature|~)(?:'s)?\s+$")
+_ENTERS_TRIGGER = re.compile(r"\bwhen(?:ever)?\s+(?:this creature|~)\s+enters\b")
+_THEN_CONTINUATION = re.compile(r"^then\b")
+_END_OF_TURN_DURATION = re.compile(r"\buntil end of turn\b")
+
+
+def _pump_reaches_zero_power(card: dict, text: str, turn: int | None) -> bool:
+    """Whether any pump on this card could still reach a zero-power attacker."""
+    for match in _PUMP_TEXT.finditer(text):
+        if _SELF_PUMP_SUBJECT.search(text[: match.start()]) and _pump_source_is_other(card):
+            continue  # "this creature gets +X/+0" on another creature feeds only itself
+        if _spent_enters_pump(card, text, turn, match.start()):
+            continue  # the enters trigger resolved; its "until end of turn" pump is gone
+        return True
+    return False
+
+
+def _pump_source_is_other(card: dict) -> bool:
+    """True when a self-pump sits on a different known positive-power source.
+
+    A zero-power (or unknown-power) creature that pumps itself can still
+    reach a zero-power attacker — itself — so only a known positive-power
+    source makes "this creature gets +" feed nobody the guard cares about.
+    """
+    power = card.get("power")
+    if power is None:
+        return False  # unknown power: conservative, the pump may still matter
+    try:
+        return int(power) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _spent_enters_pump(card: dict, text: str, turn: int | None, pos: int) -> bool:
+    """True when the pump lives inside an enters trigger the card has outlived.
+
+    An "until end of turn" pump from a one-shot enters trigger is spent once
+    the next turn begins, so it only excuses a zero-power attacker while the
+    trigger can still be live: the creature entered this turn, or the state
+    does not say when it entered. The pump must itself be an until-end-of-
+    turn effect (a permanent pump never expires), and it counts as part of
+    the trigger when its sentence is the trigger itself or a "Then ..."
+    continuation of it. A separate static or activated ability — including
+    one on its own line after the trigger — keeps the guard abstaining.
+    """
+    if not _ENTERS_TRIGGER.search(text):
+        return False
+    try:
+        entered = int(card.get("turn_entered_battlefield"))
+    except (TypeError, ValueError):
+        return False  # unknown entry turn: assume the trigger may still be live
+    if turn is None or entered < 0 or entered >= turn:
+        return False
+    spans = _sentence_spans(text)
+    index = max(i for i, (start, _) in enumerate(spans) if start <= pos)
+    pump_sentence = text[spans[index][0] : spans[index][1]]
+    if not _END_OF_TURN_DURATION.search(pump_sentence):
+        return False  # a pump without an end-of-turn duration never expires
+    while True:
+        sentence = text[spans[index][0] : spans[index][1]].strip()
+        if _ENTERS_TRIGGER.search(sentence):
+            return True
+        if index > 0 and _THEN_CONTINUATION.match(sentence):
+            index -= 1
+            continue
+        return False
+
+
+def _sentence_spans(text: str) -> list[tuple[int, int]]:
+    """(start, end) spans of the sentences in ``text``.
+
+    Splits on ". " AND on newlines: oracle text puts each ability on its own
+    line, so an enters trigger must never swallow a separate ability that
+    follows it across a line break.
+    """
+    spans = []
+    start = 0
+    for match in re.finditer(r"\.\s+|\n", text):
+        spans.append((start, match.start()))
+        start = match.end()
+    spans.append((start, len(text)))
+    return spans
 
 
 @dataclass
