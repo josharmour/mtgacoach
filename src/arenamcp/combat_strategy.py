@@ -52,21 +52,26 @@ def unproductive_attackers(state: dict, pending: dict | None = None) -> set[int]
     """Known zero-power choices with no visible non-damage reason to attack.
 
     Preserve mandatory attacks and abstain when rules text offers an attack
-    payoff, a pump trick, or damage based on toughness. Unknown power is not zero.
+    payoff, a pump trick, or damage based on toughness. Unknown power is not
+    zero. Pump text only abstains while it can still reach the attacker: a
+    self-pump ("this creature gets +X/+0") and an enters-trigger pump the card
+    has outlived do not excuse a different zero-power creature (recorded game).
     """
     local = next((p.get("seat_id") for p in state.get("players", []) if p.get("is_local")), None)
     if local is None:
         return set()
     battlefield = state.get("battlefield") or []
+    try:
+        turn = int((state.get("turn") or {}).get("turn_number"))
+    except (TypeError, ValueError):
+        turn = None
     for card in battlefield:
         text = (card.get("oracle_text") or "").lower()
         if "combat damage" in text and "toughness" in text:
             return set()
-        if card.get("controller_seat_id", card.get("owner_seat_id")) == local and re.search(
-            r"\battack(?:s|ing|ed|ers?)?\b|\b(?:exert|exalted|annihilator|battle cry|myriad|melee)\b"
-            r"|gets?\s+\+|base power",
-            text,
-        ):
+        if card.get("controller_seat_id", card.get("owner_seat_id")) != local:
+            continue
+        if _ATTACK_WORD_PAYOFF.search(text) or _pump_reaches_zero_power(card, text, turn):
             return set()
     for card in state.get("hand") or []:
         text = (card.get("oracle_text") or "").lower()
@@ -87,6 +92,68 @@ def unproductive_attackers(state: dict, pending: dict | None = None) -> set[int]
         except (ValueError, TypeError):
             continue
     return result
+
+
+# recorded game: the zero-power guard stood aside for a 0/1 Birds of Paradise on
+# two pumps that could never reach it: Aberrant Manawurm's "this creature gets
+# +X/+0" (a self-pump) and Nylea's Oracle's "When this creature enters, ...
+# creatures you control get +X/+X ... until end of turn" (a one-shot trigger
+# that resolved turns before the attack). Attack-trigger and keyword text still
+# abstains the whole guard, as before; only pump text is judged on whether it
+# can actually reach a different creature.
+_ATTACK_WORD_PAYOFF = re.compile(
+    r"\battack(?:s|ing|ed|ers?)?\b|\b(?:exert|exalted|annihilator|battle cry|myriad|melee)\b"
+)
+_PUMP_TEXT = re.compile(r"gets?\s+\+|base power")
+_SELF_PUMP_SUBJECT = re.compile(r"\b(?:this creature|~|it)(?:'s)?\s+$")
+_ENTERS_TRIGGER = re.compile(r"\bwhen(?:ever)?\s+(?:this creature|~)\s+enters\b")
+_THEN_CONTINUATION = re.compile(r"^then\b")
+
+
+def _pump_reaches_zero_power(card: dict, text: str, turn: int | None) -> bool:
+    """Whether any pump on this card could still reach a zero-power attacker."""
+    for match in _PUMP_TEXT.finditer(text):
+        if _SELF_PUMP_SUBJECT.search(text[: match.start()]):
+            continue  # "this creature gets +X/+0" feeds only its own card
+        if _spent_enters_pump(card, text, turn, match.start()):
+            continue  # the enters trigger resolved; its "until end of turn" pump is gone
+        return True
+    return False
+
+
+def _spent_enters_pump(card: dict, text: str, turn: int | None, pos: int) -> bool:
+    """True when the pump lives inside an enters trigger the card has outlived.
+
+    An "until end of turn" pump from a one-shot enters trigger is spent once
+    the next turn begins, so it only excuses a zero-power attacker while the
+    trigger can still be live: the creature entered this turn, or the state
+    does not say when it entered. The pump counts as part of the trigger when
+    its sentence is the trigger itself or a "Then ..." continuation of it; a
+    separate static or activated ability sentence keeps the guard abstaining.
+    """
+    if not _ENTERS_TRIGGER.search(text):
+        return False
+    try:
+        entered = int(card.get("turn_entered_battlefield"))
+    except (TypeError, ValueError):
+        return False  # unknown entry turn: assume the trigger may still be live
+    if turn is None or entered < 0 or entered >= turn:
+        return False
+    sentences = text.split(". ")
+    starts = []
+    offset = 0
+    for part in sentences:
+        starts.append(offset)
+        offset += len(part) + 2
+    index = max(i for i, start in enumerate(starts) if start <= pos)
+    while True:
+        sentence = sentences[index].strip()
+        if _ENTERS_TRIGGER.search(sentence):
+            return True
+        if index > 0 and _THEN_CONTINUATION.match(sentence):
+            index -= 1
+            continue
+        return False
 
 
 @dataclass
